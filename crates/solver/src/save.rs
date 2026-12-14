@@ -1,8 +1,8 @@
 //! Save/load of solved spots:
 //! - Legacy `GTOSOLVE2\n` / `GTOSOLVE3\n`: JSON header line followed by raw f32 arenas.
 //! - Native v4 `GTOSOLVE4\n`: JSON header line followed by a zstd-compressed stream of
-//!   16-bit quantized canonical action-node arenas (`SaveMode::Full` or `SaveMode::Small`),
-//!   plus optional Turn-leaf CFVs for `SaveMode::Small` so Flop/Turn EVs are exact immediately.
+//!   either quantized 16-bit canonical action-node arenas (`SaveMode::Full` / `SaveMode::Small`),
+//!   or maximum-compression strategy-only full-tree data (`SaveMode::Compact`).
 
 use std::{
     collections::HashMap,
@@ -32,6 +32,10 @@ const MAGIC_ICM: &[u8] = b"GTOSOLVE3\n";
 /// supporting both Full and Small (no river arenas + turn-leaf EVs) modes.
 const MAGIC_V4: &[u8] = b"GTOSOLVE4\n";
 
+/// Reach threshold below which a hand is treated as unreached on the River
+/// in `SaveMode::Compact`.
+const COMPACT_ZERO_REACH_EPS: f32 = 1e-7;
+
 /// Save mode for native `GTOSOLVE4` saves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SaveMode {
@@ -40,6 +44,9 @@ pub enum SaveMode {
     /// Flop + Turn canonical action-node arenas (quantized + zstd) plus
     /// Turn-leaf CFVs; River action arenas are omitted and re-solved on demand.
     Small,
+    /// Maximum-compression full tree (strategy-only, no regrets): omits Action 0,
+    /// uses u16 on Flop/Turn and u8 + zero-reach pruning on River, with zstd level 6.
+    Compact,
 }
 
 /// Streaming progress reported during `Solver::save_v4`.
@@ -98,6 +105,9 @@ struct HeaderV4 {
     positions: Option<[String; 2]>,
     #[serde(default)]
     has_turn_leaf_evs: bool,
+    /// Compact payload format version (`0` for Full/Small, `1` for Compact).
+    #[serde(default)]
+    compact_format: u8,
 }
 
 struct CountingWriter<W> {
@@ -226,6 +236,53 @@ fn collect_canonical_action_nodes(
     }
     dfs(spot, 0, Dealt::default(), iso_folded, mode, &mut out);
     out
+}
+
+/// Count canonical (orbit-representative) action nodes across all streets
+/// without allocating an index vector.
+fn count_canonical_action_nodes(spot: &Spot, iso_folded: bool) -> u64 {
+    fn dfs(spot: &Spot, node_idx: u32, dealt: Dealt, iso_folded: bool, count: &mut u64) {
+        let node = &spot.tree.nodes[node_idx as usize];
+        match node.kind {
+            KIND_ACTION => {
+                *count += 1;
+                for a in 0..node.num_children as usize {
+                    let child = spot.tree.children[node.children_start as usize + a];
+                    dfs(spot, child, dealt, iso_folded, count);
+                }
+            }
+            KIND_CHANCE => {
+                let valid_perms = if iso_folded {
+                    spot.perms_fixing(&dealt)
+                } else {
+                    Vec::new()
+                };
+                for c in 0..52u8 {
+                    let child = spot.tree.children[node.children_start as usize + c as usize];
+                    if child == SENTINEL || dealt.contains(c) {
+                        continue;
+                    }
+                    if iso_folded {
+                        let mut rep = c;
+                        for &k in &valid_perms {
+                            let pc = crate::cards::permute_card(c, &spot.suit_perms[k]);
+                            if pc < rep {
+                                rep = pc;
+                            }
+                        }
+                        if c != rep {
+                            continue;
+                        }
+                    }
+                    dfs(spot, child, dealt.push(c), iso_folded, count);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut count = 0u64;
+    dfs(spot, 0, Dealt::default(), iso_folded, &mut count);
+    count
 }
 
 /// Compute counterfactual value vectors `[cfv_oop, cfv_ip]` at every canonical
@@ -520,23 +577,38 @@ impl Solver {
         buf
     }
 
-    /// Write the solved spot in compact native `GTOSOLVE4\n` format with
-    /// streaming zstd compression (level 3) and progress callbacks.
+    /// Write the solved spot to `path`.
     ///
     /// Takes `&self` and does NOT call `ensure_symmetric()`: suit isomorphism
     /// is preserved by serializing only canonical/representative branches.
+    /// Uses `zstd` level 6 for `SaveMode::Compact` and level 3 for `Full`/`Small`.
     /// Returns the total compressed file size in bytes.
     pub fn save_v4<F: FnMut(SaveProgress)>(
         &self,
         path: &str,
         mode: SaveMode,
+        on_progress: F,
+    ) -> Result<u64, String> {
+        let level = if mode == SaveMode::Compact { 6 } else { 3 };
+        self.save_v4_with_level(path, mode, level, on_progress)
+    }
+
+    /// Write the solved spot in `GTOSOLVE4\n` format with an explicit `zstd`
+    /// compression level and streaming progress callbacks.
+    pub fn save_v4_with_level<F: FnMut(SaveProgress)>(
+        &self,
+        path: &str,
+        mode: SaveMode,
+        zstd_level: i32,
         mut on_progress: F,
     ) -> Result<u64, String> {
         let tmp = format!("{path}.tmp");
-        let res = self.write_save_v4(&tmp, mode, &mut on_progress).and_then(|bytes| {
-            std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-            Ok(bytes)
-        });
+        let res = self
+            .write_save_v4(&tmp, mode, zstd_level, &mut on_progress)
+            .and_then(|bytes| {
+                std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+                Ok(bytes)
+            });
         if res.is_err() {
             std::fs::remove_file(&tmp).ok();
         }
@@ -547,12 +619,18 @@ impl Solver {
         &self,
         path: &str,
         mode: SaveMode,
+        zstd_level: i32,
         on_progress: &mut F,
     ) -> Result<u64, String> {
         let spot = &*self.spot;
         let iso_folded = self.use_isomorphism && spot.suit_perms.len() > 1;
-        let action_nodes = collect_canonical_action_nodes(spot, iso_folded, mode);
-        let nodes_total = action_nodes.len() as u64;
+        let (action_nodes, nodes_total) = if mode == SaveMode::Compact {
+            (Vec::new(), count_canonical_action_nodes(spot, iso_folded))
+        } else {
+            let nodes = collect_canonical_action_nodes(spot, iso_folded, mode);
+            let total = nodes.len() as u64;
+            (nodes, total)
+        };
 
         // For Small Save, precompute Turn-leaf CFVs so Flop/Turn EVs are exact on load.
         let turn_leaf_evs = if mode == SaveMode::Small {
@@ -608,6 +686,7 @@ impl Solver {
             lock_labels,
             positions: self.positions.clone(),
             has_turn_leaf_evs: turn_leaf_evs.is_some(),
+            compact_format: if mode == SaveMode::Compact { 1 } else { 0 },
         };
         let hjson = serde_json::to_string(&header).map_err(|e| e.to_string())?;
         cw.write_all(hjson.as_bytes()).map_err(|e| e.to_string())?;
@@ -621,96 +700,108 @@ impl Solver {
             nodes_total,
         });
 
-        let mut enc = zstd::stream::write::Encoder::new(cw, 3).map_err(|e| e.to_string())?;
-        enc.write_all(&nodes_total.to_le_bytes())
-            .map_err(|e| e.to_string())?;
+        let mut enc =
+            zstd::stream::write::Encoder::new(cw, zstd_level).map_err(|e| e.to_string())?;
 
-        let mut tmp_i16: Vec<i16> = Vec::new();
-        let mut tmp_u16: Vec<u16> = Vec::new();
-
-        for (done_idx, &node_idx) in action_nodes.iter().enumerate() {
-            let node = &spot.tree.nodes[node_idx as usize];
-            let p = node.player as usize;
-            let n = node.num_children as usize * spot.hands[p].len();
-            let off = node.data_offset;
-
-            enc.write_all(&node_idx.to_le_bytes())
+        if mode == SaveMode::Compact {
+            self.write_compact_stream(
+                &mut enc,
+                iso_folded,
+                nodes_total,
+                &bytes_counter,
+                on_progress,
+            )?;
+        } else {
+            enc.write_all(&nodes_total.to_le_bytes())
                 .map_err(|e| e.to_string())?;
 
-            // Regrets: write native i16 + scale directly, or quantize f32 on-the-fly.
-            match &self.regrets[p] {
-                Store::I16 { q, scale } => {
-                    let sc = unsafe { scale.read_at(node_idx as usize) };
-                    let qs = unsafe { q.slice(off, n) };
-                    enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
-                    let bytes: &[u8] = unsafe {
-                        std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
-                    };
-                    enc.write_all(bytes).map_err(|e| e.to_string())?;
-                }
-                Store::F32(b) => {
-                    tmp_i16.resize(n, 0);
-                    let src = unsafe { b.slice(off, n) };
-                    let sc = encode_i16(src, &mut tmp_i16);
-                    enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
-                    let bytes: &[u8] = unsafe {
-                        std::slice::from_raw_parts(tmp_i16.as_ptr() as *const u8, n * 2)
-                    };
-                    enc.write_all(bytes).map_err(|e| e.to_string())?;
-                }
-                Store::U16 { .. } => unreachable!("regrets store cannot be U16"),
-            }
+            let mut tmp_i16: Vec<i16> = Vec::new();
+            let mut tmp_u16: Vec<u16> = Vec::new();
 
-            // Strategy sums: write native u16 + scale directly, or quantize f32 on-the-fly.
-            match &self.strat[p] {
-                Store::U16 { q, scale } => {
-                    let sc = unsafe { scale.read_at(node_idx as usize) };
-                    let qs = unsafe { q.slice(off, n) };
-                    enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
-                    let bytes: &[u8] = unsafe {
-                        std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
-                    };
-                    enc.write_all(bytes).map_err(|e| e.to_string())?;
-                }
-                Store::F32(b) => {
-                    tmp_u16.resize(n, 0);
-                    let src = unsafe { b.slice(off, n) };
-                    let sc = encode_u16(src, &mut tmp_u16);
-                    enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
-                    let bytes: &[u8] = unsafe {
-                        std::slice::from_raw_parts(tmp_u16.as_ptr() as *const u8, n * 2)
-                    };
-                    enc.write_all(bytes).map_err(|e| e.to_string())?;
-                }
-                Store::I16 { .. } => unreachable!("strat store cannot be I16"),
-            }
+            for (done_idx, &node_idx) in action_nodes.iter().enumerate() {
+                let node = &spot.tree.nodes[node_idx as usize];
+                let p = node.player as usize;
+                let n = node.num_children as usize * spot.hands[p].len();
+                let off = node.data_offset;
 
-            let done = (done_idx + 1) as u64;
-            if done % 64 == 0 || done == nodes_total {
-                on_progress(SaveProgress {
-                    phase: "arenas",
-                    bytes_written: bytes_counter.load(Ordering::Relaxed),
-                    nodes_done: done,
-                    nodes_total,
-                });
-            }
-        }
-
-        // Write Turn-leaf EVs section if present (Small Save).
-        if let Some(evs) = &turn_leaf_evs {
-            enc.write_all(&(evs.len() as u64).to_le_bytes())
-                .map_err(|e| e.to_string())?;
-            for (leaf_idx, [cfv0, cfv1]) in evs {
-                enc.write_all(&leaf_idx.to_le_bytes())
+                enc.write_all(&node_idx.to_le_bytes())
                     .map_err(|e| e.to_string())?;
-                let b0: &[u8] = unsafe {
-                    std::slice::from_raw_parts(cfv0.as_ptr() as *const u8, cfv0.len() * 4)
-                };
-                let b1: &[u8] = unsafe {
-                    std::slice::from_raw_parts(cfv1.as_ptr() as *const u8, cfv1.len() * 4)
-                };
-                enc.write_all(b0).map_err(|e| e.to_string())?;
-                enc.write_all(b1).map_err(|e| e.to_string())?;
+
+                // Regrets: write native i16 + scale directly, or quantize f32 on-the-fly.
+                match &self.regrets[p] {
+                    Store::I16 { q, scale } => {
+                        let sc = unsafe { scale.read_at(node_idx as usize) };
+                        let qs = unsafe { q.slice(off, n) };
+                        enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                        let bytes: &[u8] = unsafe {
+                            std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
+                        };
+                        enc.write_all(bytes).map_err(|e| e.to_string())?;
+                    }
+                    Store::F32(b) => {
+                        tmp_i16.resize(n, 0);
+                        let src = unsafe { b.slice(off, n) };
+                        let sc = encode_i16(src, &mut tmp_i16);
+                        enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                        let bytes: &[u8] = unsafe {
+                            std::slice::from_raw_parts(tmp_i16.as_ptr() as *const u8, n * 2)
+                        };
+                        enc.write_all(bytes).map_err(|e| e.to_string())?;
+                    }
+                    Store::U16 { .. } => unreachable!("regrets store cannot be U16"),
+                }
+
+                // Strategy sums: write native u16 + scale directly, or quantize f32 on-the-fly.
+                match &self.strat[p] {
+                    Store::U16 { q, scale } => {
+                        let sc = unsafe { scale.read_at(node_idx as usize) };
+                        let qs = unsafe { q.slice(off, n) };
+                        enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                        let bytes: &[u8] = unsafe {
+                            std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
+                        };
+                        enc.write_all(bytes).map_err(|e| e.to_string())?;
+                    }
+                    Store::F32(b) => {
+                        tmp_u16.resize(n, 0);
+                        let src = unsafe { b.slice(off, n) };
+                        let sc = encode_u16(src, &mut tmp_u16);
+                        enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                        let bytes: &[u8] = unsafe {
+                            std::slice::from_raw_parts(tmp_u16.as_ptr() as *const u8, n * 2)
+                        };
+                        enc.write_all(bytes).map_err(|e| e.to_string())?;
+                    }
+                    Store::I16 { .. } => unreachable!("strat store cannot be I16"),
+                }
+
+                let done = (done_idx + 1) as u64;
+                if done % 64 == 0 || done == nodes_total {
+                    on_progress(SaveProgress {
+                        phase: "arenas",
+                        bytes_written: bytes_counter.load(Ordering::Relaxed),
+                        nodes_done: done,
+                        nodes_total,
+                    });
+                }
+            }
+
+            // Write Turn-leaf EVs section if present (Small Save).
+            if let Some(evs) = &turn_leaf_evs {
+                enc.write_all(&(evs.len() as u64).to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                for (leaf_idx, [cfv0, cfv1]) in evs {
+                    enc.write_all(&leaf_idx.to_le_bytes())
+                        .map_err(|e| e.to_string())?;
+                    let b0: &[u8] = unsafe {
+                        std::slice::from_raw_parts(cfv0.as_ptr() as *const u8, cfv0.len() * 4)
+                    };
+                    let b1: &[u8] = unsafe {
+                        std::slice::from_raw_parts(cfv1.as_ptr() as *const u8, cfv1.len() * 4)
+                    };
+                    enc.write_all(b0).map_err(|e| e.to_string())?;
+                    enc.write_all(b1).map_err(|e| e.to_string())?;
+                }
             }
         }
 
@@ -727,6 +818,220 @@ impl Solver {
         });
 
         Ok(total_bytes)
+    }
+
+    fn write_compact_stream<W: Write, F: FnMut(SaveProgress)>(
+        &self,
+        enc: &mut W,
+        iso_folded: bool,
+        nodes_total: u64,
+        bytes_counter: &Arc<AtomicU64>,
+        on_progress: &mut F,
+    ) -> Result<(), String> {
+        struct CompactCtx<'a, W: Write, F: FnMut(SaveProgress)> {
+            solver: &'a Solver,
+            enc: &'a mut W,
+            iso_folded: bool,
+            nodes_total: u64,
+            nodes_done: u64,
+            bytes_counter: &'a Arc<AtomicU64>,
+            on_progress: &'a mut F,
+            q16_buf: Vec<u16>,
+            q8_buf: Vec<u8>,
+        }
+
+        fn dfs<W: Write, F: FnMut(SaveProgress)>(
+            ctx: &mut CompactCtx<'_, W, F>,
+            node_idx: u32,
+            dealt: Dealt,
+            reach0: &[f32],
+            reach1: &[f32],
+        ) -> Result<(), String> {
+            let spot = &*ctx.solver.spot;
+            let node = &spot.tree.nodes[node_idx as usize];
+            match node.kind {
+                KIND_ACTION => {
+                    let p = node.player as usize;
+                    let na = node.num_children as usize;
+                    let nh = spot.hands[p].len();
+                    let active_reach = if p == 0 { reach0 } else { reach1 };
+
+                    if node.street == 2
+                        && !active_reach.iter().any(|&r| r > COMPACT_ZERO_REACH_EPS)
+                    {
+                        return Ok(());
+                    }
+
+                    let mut sigma = vec![0f32; na * nh];
+                    ctx.solver.average_strategy_into(node_idx, node, &mut sigma);
+
+                    if na > 1 {
+                        ctx.enc
+                            .write_all(&node_idx.to_le_bytes())
+                            .map_err(|e| e.to_string())?;
+                        let stored_len = (na - 1) * nh;
+                        if node.street < 2 {
+                            ctx.q16_buf.resize(stored_len, 0);
+                            for i in 0..nh {
+                                let mut sum = 0u32;
+                                for a in 1..na {
+                                    let q = (sigma[a * nh + i].clamp(0.0, 1.0) * 65535.0)
+                                        .round() as u32;
+                                    ctx.q16_buf[(a - 1) * nh + i] = q as u16;
+                                    sum += q;
+                                }
+                                while sum > 65535 {
+                                    let mut max_a = 1;
+                                    let mut max_v = 0u16;
+                                    for a in 1..na {
+                                        let v = ctx.q16_buf[(a - 1) * nh + i];
+                                        if v >= max_v {
+                                            max_v = v;
+                                            max_a = a;
+                                        }
+                                    }
+                                    ctx.q16_buf[(max_a - 1) * nh + i] = max_v - 1;
+                                    sum -= 1;
+                                }
+                            }
+                            let bytes: &[u8] = if cfg!(target_endian = "little") {
+                                unsafe {
+                                    std::slice::from_raw_parts(
+                                        ctx.q16_buf.as_ptr() as *const u8,
+                                        stored_len * 2,
+                                    )
+                                }
+                            } else {
+                                ctx.q8_buf.clear();
+                                ctx.q8_buf.reserve(stored_len * 2);
+                                for &v in &ctx.q16_buf[..stored_len] {
+                                    ctx.q8_buf.extend_from_slice(&v.to_le_bytes());
+                                }
+                                &ctx.q8_buf[..stored_len * 2]
+                            };
+                            ctx.enc.write_all(bytes).map_err(|e| e.to_string())?;
+                        } else {
+                            ctx.q8_buf.resize(stored_len, 0);
+                            ctx.q8_buf.fill(0);
+                            for i in 0..nh {
+                                if active_reach[i] <= COMPACT_ZERO_REACH_EPS {
+                                    continue;
+                                }
+                                let mut sum = 0u32;
+                                for a in 1..na {
+                                    let q = (sigma[a * nh + i].clamp(0.0, 1.0) * 255.0)
+                                        .round() as u32;
+                                    ctx.q8_buf[(a - 1) * nh + i] = q as u8;
+                                    sum += q;
+                                }
+                                while sum > 255 {
+                                    let mut max_a = 1;
+                                    let mut max_v = 0u8;
+                                    for a in 1..na {
+                                        let v = ctx.q8_buf[(a - 1) * nh + i];
+                                        if v >= max_v {
+                                            max_v = v;
+                                            max_a = a;
+                                        }
+                                    }
+                                    ctx.q8_buf[(max_a - 1) * nh + i] = max_v - 1;
+                                    sum -= 1;
+                                }
+                            }
+                            ctx.enc
+                                .write_all(&ctx.q8_buf[..stored_len])
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+
+                    ctx.nodes_done += 1;
+                    if ctx.nodes_done % 64 == 0 || ctx.nodes_done == ctx.nodes_total {
+                        (ctx.on_progress)(SaveProgress {
+                            phase: "arenas",
+                            bytes_written: ctx.bytes_counter.load(Ordering::Relaxed),
+                            nodes_done: ctx.nodes_done,
+                            nodes_total: ctx.nodes_total,
+                        });
+                    }
+
+                    let mut child_reach_p = vec![0f32; nh];
+                    for a in 0..na {
+                        let sig = &sigma[a * nh..(a + 1) * nh];
+                        for i in 0..nh {
+                            child_reach_p[i] = active_reach[i] * sig[i];
+                        }
+                        let child = spot.tree.children[node.children_start as usize + a];
+                        if p == 0 {
+                            dfs(ctx, child, dealt, &child_reach_p, reach1)?;
+                        } else {
+                            dfs(ctx, child, dealt, reach0, &child_reach_p)?;
+                        }
+                    }
+                    Ok(())
+                }
+                KIND_CHANCE => {
+                    let valid_perms = if ctx.iso_folded {
+                        spot.perms_fixing(&dealt)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut next_r0 = reach0.to_vec();
+                    let mut next_r1 = reach1.to_vec();
+                    for c in 0..52u8 {
+                        let child = spot.tree.children[node.children_start as usize + c as usize];
+                        if child == SENTINEL || dealt.contains(c) {
+                            continue;
+                        }
+                        if ctx.iso_folded {
+                            let mut rep = c;
+                            for &k in &valid_perms {
+                                let pc = crate::cards::permute_card(c, &spot.suit_perms[k]);
+                                if pc < rep {
+                                    rep = pc;
+                                }
+                            }
+                            if c != rep {
+                                continue;
+                            }
+                        }
+                        let cm = 1u64 << c;
+                        for (dst, (&src, h)) in next_r0
+                            .iter_mut()
+                            .zip(reach0.iter().zip(spot.hands[0].iter()))
+                        {
+                            *dst = if h.mask & cm != 0 { 0.0 } else { src };
+                        }
+                        for (dst, (&src, h)) in next_r1
+                            .iter_mut()
+                            .zip(reach1.iter().zip(spot.hands[1].iter()))
+                        {
+                            *dst = if h.mask & cm != 0 { 0.0 } else { src };
+                        }
+                        dfs(ctx, child, dealt.push(c), &next_r0, &next_r1)?;
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+
+        let mut ctx = CompactCtx {
+            solver: self,
+            enc,
+            iso_folded,
+            nodes_total,
+            nodes_done: 0,
+            bytes_counter,
+            on_progress,
+            q16_buf: Vec::new(),
+            q8_buf: Vec::new(),
+        };
+        let spot = &*self.spot;
+        dfs(&mut ctx, 0, Dealt::default(), &spot.weights[0], &spot.weights[1])?;
+        ctx.enc
+            .write_all(&u32::MAX.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// Write the solved spot to `path`.
@@ -948,6 +1253,133 @@ impl Solver {
         solver.is_small_save = header.mode == SaveMode::Small;
 
         let mut dec = zstd::stream::read::Decoder::new(r).map_err(|e| e.to_string())?;
+
+        if header.mode == SaveMode::Compact {
+            if header.compact_format != 1 {
+                return Err(format!(
+                    "unsupported compact format version {}",
+                    header.compact_format
+                ));
+            }
+            let mut tmp_u16: Vec<u16> = Vec::new();
+            let mut tmp_u8: Vec<u8> = Vec::new();
+            let mut u32_buf = [0u8; 4];
+
+            loop {
+                dec.read_exact(&mut u32_buf).map_err(|e| e.to_string())?;
+                let node_idx = u32::from_le_bytes(u32_buf);
+                if node_idx == u32::MAX {
+                    break;
+                }
+                let node = solver
+                    .spot
+                    .tree
+                    .nodes
+                    .get(node_idx as usize)
+                    .ok_or_else(|| format!("v4 compact node_idx {node_idx} out of range"))?;
+                if node.kind != KIND_ACTION {
+                    return Err(format!("v4 compact node_idx {node_idx} is not an action node"));
+                }
+                let p = node.player as usize;
+                let na = node.num_children as usize;
+                let nh = solver.spot.hands[p].len();
+                let off = node.data_offset;
+                if na <= 1 {
+                    continue;
+                }
+                let stored_len = (na - 1) * nh;
+                if node.street < 2 {
+                    tmp_u16.resize(stored_len, 0);
+                    if cfg!(target_endian = "little") {
+                        let bytes: &mut [u8] = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                tmp_u16.as_mut_ptr() as *mut u8,
+                                stored_len * 2,
+                            )
+                        };
+                        dec.read_exact(bytes).map_err(|e| e.to_string())?;
+                    } else {
+                        tmp_u8.resize(stored_len * 2, 0);
+                        dec.read_exact(&mut tmp_u8[..stored_len * 2])
+                            .map_err(|e| e.to_string())?;
+                        for (dst, chunk) in tmp_u16.iter_mut().zip(tmp_u8.chunks_exact(2)) {
+                            *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+                        }
+                    }
+                    match &solver.strat[p] {
+                        Store::U16 { q, scale } => {
+                            unsafe {
+                                scale.write_at(node_idx as usize, 1.0);
+                            }
+                            let dst = unsafe { q.slice(off, na * nh) };
+                            for i in 0..nh {
+                                let mut sum = 0u32;
+                                for a in 1..na {
+                                    let v = tmp_u16[(a - 1) * nh + i];
+                                    dst[a * nh + i] = v;
+                                    sum += v as u32;
+                                }
+                                dst[i] = 65535u32.saturating_sub(sum) as u16;
+                            }
+                        }
+                        Store::F32(b) => {
+                            let dst = unsafe { b.slice(off, na * nh) };
+                            for i in 0..nh {
+                                let mut sum = 0u32;
+                                for a in 1..na {
+                                    let v = tmp_u16[(a - 1) * nh + i];
+                                    dst[a * nh + i] = v as f32 / 65535.0;
+                                    sum += v as u32;
+                                }
+                                dst[i] = 65535u32.saturating_sub(sum) as f32 / 65535.0;
+                            }
+                        }
+                        Store::I16 { .. } => unreachable!(),
+                    }
+                } else {
+                    tmp_u8.resize(stored_len, 0);
+                    dec.read_exact(&mut tmp_u8[..stored_len])
+                        .map_err(|e| e.to_string())?;
+                    match &solver.strat[p] {
+                        Store::U16 { q, scale } => {
+                            unsafe {
+                                scale.write_at(node_idx as usize, 1.0);
+                            }
+                            let dst = unsafe { q.slice(off, na * nh) };
+                            for i in 0..nh {
+                                let mut sum = 0u32;
+                                for a in 1..na {
+                                    let v = tmp_u8[(a - 1) * nh + i];
+                                    dst[a * nh + i] = (v as u16) * 257;
+                                    sum += v as u32;
+                                }
+                                dst[i] = (255u32.saturating_sub(sum) as u16) * 257;
+                            }
+                        }
+                        Store::F32(b) => {
+                            let dst = unsafe { b.slice(off, na * nh) };
+                            for i in 0..nh {
+                                let mut sum = 0u32;
+                                for a in 1..na {
+                                    let v = tmp_u8[(a - 1) * nh + i];
+                                    dst[a * nh + i] = v as f32 / 255.0;
+                                    sum += v as u32;
+                                }
+                                dst[i] = 255u32.saturating_sub(sum) as f32 / 255.0;
+                            }
+                        }
+                        Store::I16 { .. } => unreachable!(),
+                    }
+                }
+            }
+
+            if header.iso_folded || !solver.locks.is_empty() {
+                solver.mark_sym_dirty();
+                solver.ensure_symmetric();
+            }
+
+            return Ok(solver);
+        }
 
         let mut u64_buf = [0u8; 8];
         dec.read_exact(&mut u64_buf).map_err(|e| e.to_string())?;

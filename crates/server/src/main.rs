@@ -5426,7 +5426,7 @@ fn sanitize_name(name: &str) -> Result<String, ApiError> {
 struct SaveRequest {
     #[serde(default)]
     name: String,
-    /// Save format/mode: "full_gto" (default), "small_gto", "full_cfr", "small_cfr".
+    /// Save format/mode: "full_gto" (default), "compact_gto", "small_gto", "full_cfr", "small_cfr".
     #[serde(default)]
     mode: Option<String>,
     /// Optional custom output file path (overrides saves/<name>.<ext>).

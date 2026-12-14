@@ -5,6 +5,7 @@ export const SAVE_MODES = [
   { value: 'full_cfr', label: 'Full .cfr (Pio)', ext: '.cfr' },
   { value: 'small_gto', label: 'Small .gto (compact, no river)', ext: '.gto' },
   { value: 'full_gto', label: 'Full .gto (compact + zstd)', ext: '.gto' },
+  { value: 'compact_gto', label: 'Compact Full .gto (max compression, all streets)', ext: '.gto' },
 ];
 
 const VALID_RANKS = new Set('23456789TJQKA');

@@ -49,7 +49,7 @@ assert.equal(formatDuration(3660), '1h 1m');
 assert.equal(formatEta(60, 2, 10), '~4m left');
 assert.equal(formatEta(60, 0, 10), '—');
 assert.equal(defaultOutputDir('BTN vs BB SRP'), 'saves/BTN vs BB SRP');
-assert.equal(SAVE_MODES.length, 4);
+assert.equal(SAVE_MODES.length, 5);
 
 // buildBatchRequest with custom flops
 {
@@ -90,6 +90,24 @@ assert.equal(SAVE_MODES.length, 4);
   assert.equal(req.flops, undefined);
   assert.equal(req.output_dir, 'saves/srp95');
   assert.equal(req.skip_existing, false);
+}
+
+// buildBatchRequest with compact_gto
+{
+  const spot = { board: 'AsKd7c', range_oop: 'AA', range_ip: 'KK', starting_pot: 60, effective_stack: 970 };
+  const req = buildBatchRequest({
+    name: 'compact95',
+    subset: '95',
+    flopsText: '',
+    outputDir: '',
+    saveMode: 'compact_gto',
+    targetExploit: 0.35,
+    maxIterations: 600,
+    skipExisting: true,
+    spot,
+  });
+  assert.equal(req.save_mode, 'compact_gto');
+  assert.equal(req.subset, 95);
 }
 
 // Validation errors

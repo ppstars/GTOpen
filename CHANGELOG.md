@@ -2,6 +2,11 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.44.0 - 2026-12-15
+
+- **Compact Full `.gto` save mode.** Added a maximum-compression full-tree `.gto` save option (`Compact Full .gto`) in both Postflop saving and the Batch Solve Queue. It keeps all flop, turn, and river strategies for immediate browsing while shrinking full saves dramatically by omitting solver resume regrets, storing `n - 1` actions, using 8-bit river precision with zero-reach pruning, and raising compression.
+- This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
+
 ## 1.43.0 - 2026-12-14
 
 - **PioSOLVER 3 `.cfr` saving and loading.** Postflop solves can now be saved as Small (no river) or Full `.cfr` files that open directly in PioViewer 3 / PioSOLVER 3, and existing `.cfr` files can be loaded back into GTOpen from `saves/` or any folder path on your computer.

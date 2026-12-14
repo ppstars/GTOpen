@@ -412,3 +412,230 @@ fn legacy_v2_and_v3_still_load() {
     assert!(loaded_v3.spot.config.tree.icm.is_some());
     let _ = std::fs::remove_file(&path_v3);
 }
+
+#[test]
+fn compact_full_save_v4_roundtrip_size_and_fidelity() {
+    let spot = make_flop_spot(None);
+    assert!(
+        spot.suit_perms.len() > 1,
+        "test board should have non-trivial suit isomorphism"
+    );
+
+    let mut solver = Solver::with_storage(spot.clone(), Storage::Compressed);
+    solver.positions = Some(["BB".to_string(), "BTN".to_string()]);
+    for _ in 0..80 {
+        solver.iterate();
+    }
+    solver
+        .lock_node(&[], LockMode::Freeze, "Flop root".to_string())
+        .expect("lock root");
+
+    let path_v2 = temp_path("cmp_compact_v2");
+    let path_full = temp_path("cmp_compact_full");
+    let path_compact = temp_path("cmp_compact");
+    let path_small = temp_path("cmp_compact_small");
+
+    // Save Compact BEFORE calling ensure_symmetric() to verify iso-folded streaming.
+    let mut progress_log: Vec<SaveProgress> = Vec::new();
+    let compact_bytes = solver
+        .save_v4(&path_compact, SaveMode::Compact, |p| progress_log.push(p))
+        .expect("save_v4 Compact");
+
+    assert!(progress_log.iter().any(|p| p.phase == "header"));
+    assert!(progress_log.iter().any(|p| p.phase == "arenas"));
+    let last = progress_log.last().expect("progress events");
+    assert_eq!(last.phase, "finish");
+    assert_eq!(last.bytes_written, compact_bytes);
+    assert_eq!(last.nodes_done, last.nodes_total);
+    assert!(last.nodes_total > 0);
+    assert_eq!(
+        compact_bytes,
+        std::fs::metadata(&path_compact).unwrap().len()
+    );
+
+    let full_bytes = solver
+        .save_v4(&path_full, SaveMode::Full, |_| {})
+        .expect("save_v4 Full");
+    let small_bytes = solver
+        .save_v4(&path_small, SaveMode::Small, |_| {})
+        .expect("save_v4 Small");
+    solver.save(&path_v2).expect("legacy save");
+    let v2_bytes = std::fs::metadata(&path_v2).unwrap().len();
+
+    eprintln!(
+        "[compact_v4] v2: {:.2} MB -> Full v4: {:.2} MB -> Compact v4: {:.2} MB ({:.1}x vs Full, {:.1}x vs v2) -> Small v4: {:.2} MB",
+        v2_bytes as f64 / 1e6,
+        full_bytes as f64 / 1e6,
+        compact_bytes as f64 / 1e6,
+        full_bytes as f64 / compact_bytes as f64,
+        v2_bytes as f64 / compact_bytes as f64,
+        small_bytes as f64 / 1e6,
+    );
+    assert!(
+        compact_bytes * 2 < full_bytes,
+        "expected Compact v4 ({compact_bytes}) to be >2x smaller than Full v4 ({full_bytes})"
+    );
+    assert!(
+        small_bytes < compact_bytes,
+        "expected Small v4 ({small_bytes}) < Compact Full v4 ({compact_bytes})"
+    );
+
+    // Reload into both Compressed and F32 storage and verify accuracy on all streets.
+    for storage in [Storage::Compressed, Storage::F32] {
+        let loaded =
+            Solver::load_with_storage(&path_compact, storage).expect("load Compact v4");
+        assert!(!loaded.is_small_save);
+        assert_eq!(loaded.iteration, solver.iteration);
+        assert_eq!(loaded.positions, solver.positions);
+        assert_eq!(loaded.use_isomorphism, solver.use_isomorphism);
+        assert_eq!(loaded.locks.len(), 1);
+        assert_eq!(
+            loaded.lock_labels.get(&0).map(String::as_str),
+            Some("Flop root")
+        );
+
+        let flop_turn_paths: Vec<Vec<PathStep>> = vec![
+            vec![],
+            vec![
+                PathStep::Action { index: 0 },
+                PathStep::Action { index: 0 },
+                PathStep::Card {
+                    card: "2h".to_string(),
+                },
+            ],
+        ];
+        for path in &flop_turn_paths {
+            let orig_v = solver.node_view(path).expect("orig flop/turn");
+            let load_v = loaded.node_view(path).expect("loaded flop/turn");
+            let ev_diff_0 = (avg_range_ev(&orig_v, 0) - avg_range_ev(&load_v, 0)).abs();
+            let ev_diff_1 = (avg_range_ev(&orig_v, 1) - avg_range_ev(&load_v, 1)).abs();
+            assert!(
+                ev_diff_0 < 1e-2 && ev_diff_1 < 1e-2,
+                "Flop/Turn EV mismatch on {path:?}: OOP {ev_diff_0}, IP {ev_diff_1}"
+            );
+            if let Some(p) = orig_v.player {
+                let sd = max_strat_diff(&orig_v, &load_v, p as usize);
+                assert!(sd < 1e-3, "Flop/Turn strategy mismatch {sd} on {path:?}");
+            }
+        }
+
+        let river_paths: Vec<Vec<PathStep>> = vec![
+            vec![
+                PathStep::Action { index: 0 },
+                PathStep::Action { index: 0 },
+                PathStep::Card {
+                    card: "2h".to_string(),
+                },
+                PathStep::Action { index: 0 },
+                PathStep::Action { index: 0 },
+                PathStep::Card {
+                    card: "3c".to_string(),
+                },
+            ],
+            vec![
+                PathStep::Action { index: 0 },
+                PathStep::Action { index: 0 },
+                PathStep::Card {
+                    card: "2h".to_string(),
+                },
+                PathStep::Action { index: 0 },
+                PathStep::Action { index: 0 },
+                PathStep::Card {
+                    card: "3c".to_string(),
+                },
+                PathStep::Action { index: 0 },
+            ],
+        ];
+        for path in &river_paths {
+            let orig_v = solver.node_view(path).expect("orig river");
+            let load_v = loaded.node_view(path).expect("loaded river");
+            let ev_diff_0 = (avg_range_ev(&orig_v, 0) - avg_range_ev(&load_v, 0)).abs();
+            let ev_diff_1 = (avg_range_ev(&orig_v, 1) - avg_range_ev(&load_v, 1)).abs();
+            assert!(
+                ev_diff_0 < 5e-2 && ev_diff_1 < 5e-2,
+                "River EV mismatch on {path:?}: OOP {ev_diff_0}, IP {ev_diff_1}"
+            );
+            if let Some(p) = orig_v.player {
+                let sd = max_strat_diff(&orig_v, &load_v, p as usize);
+                assert!(sd < 5e-3, "River strategy mismatch {sd} on {path:?}");
+            }
+        }
+
+        let expl = loaded
+            .exploit_view(&river_paths[0], 0)
+            .expect("exploit_view on Compact river");
+        assert!(expl.avg_br_ev.is_some());
+        assert!(expl.avg_cur_ev.is_some());
+        assert!(expl.avg_gain.is_some());
+    }
+
+    // Dead-branch pruning safety: force Flop root 100% Check (action 0), so Bet subtree has zero reach.
+    let mut dead_solver = Solver::with_storage(spot.clone(), Storage::Compressed);
+    let root_na = spot.tree.nodes[0].num_children as usize;
+    let mut always_check = vec![0.0f32; root_na];
+    always_check[0] = 1.0;
+    dead_solver
+        .lock_node(
+            &[],
+            LockMode::Range {
+                freqs: always_check,
+            },
+            "Always check".to_string(),
+        )
+        .expect("lock always check");
+    for _ in 0..10 {
+        dead_solver.iterate();
+    }
+    let path_dead = temp_path("cmp_compact_dead");
+    dead_solver
+        .save_v4(&path_dead, SaveMode::Compact, |_| {})
+        .expect("save Compact with dead branch");
+    let loaded_dead =
+        Solver::load_with_storage(&path_dead, Storage::Compressed).expect("load dead Compact");
+    // Querying into the dead Bet -> Call -> 2c -> x -> x -> 3d river branch should not panic or NaN.
+    let dead_river_view = loaded_dead
+        .node_view(&[
+            PathStep::Action { index: 1 },
+            PathStep::Action { index: 1 },
+            PathStep::Card {
+                card: "2c".to_string(),
+            },
+            PathStep::Action { index: 0 },
+            PathStep::Action { index: 0 },
+            PathStep::Card {
+                card: "3d".to_string(),
+            },
+        ])
+        .expect("dead river query stays valid");
+    assert!(dead_river_view.actions.len() >= 2);
+    let _ = std::fs::remove_file(&path_dead);
+
+    // ICM preservation under Compact mode.
+    let icm = PostflopIcm {
+        payouts: vec![50.0, 30.0, 20.0],
+        behind: Some(vec![40.0, 60.0]),
+        others: vec![35.0],
+        field_groups: vec![],
+    };
+    let spot_icm = make_flop_spot(Some(icm.clone()));
+    let mut solver_icm = Solver::with_storage(spot_icm, Storage::F32);
+    for _ in 0..30 {
+        solver_icm.iterate();
+    }
+    let path_icm = temp_path("cmp_compact_icm");
+    solver_icm
+        .save_v4(&path_icm, SaveMode::Compact, |_| {})
+        .expect("save Compact ICM");
+    let loaded_icm =
+        Solver::load_with_storage(&path_icm, Storage::Compressed).expect("load Compact ICM");
+    assert_eq!(loaded_icm.spot.config.tree.icm, Some(icm));
+    let orig_icm_v = solver_icm.node_view(&[]).unwrap();
+    let load_icm_v = loaded_icm.node_view(&[]).unwrap();
+    assert!((avg_range_ev(&orig_icm_v, 0) - avg_range_ev(&load_icm_v, 0)).abs() < 2e-2);
+    let _ = std::fs::remove_file(&path_icm);
+
+    let _ = std::fs::remove_file(&path_v2);
+    let _ = std::fs::remove_file(&path_full);
+    let _ = std::fs::remove_file(&path_compact);
+    let _ = std::fs::remove_file(&path_small);
+}

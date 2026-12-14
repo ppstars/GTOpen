@@ -96,7 +96,7 @@ pub struct BatchStartRequest {
     /// Output directory (defaults to `saves/<name>/`; also accepts absolute paths).
     #[serde(default)]
     pub output_dir: Option<String>,
-    /// "small_cfr" (default), "full_cfr", "small_gto", "full_gto"
+    /// "small_cfr" (default), "full_cfr", "small_gto", "full_gto", "compact_gto"
     #[serde(default)]
     pub save_mode: Option<String>,
     #[serde(default = "default_target")]
@@ -711,6 +711,102 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(final_st2["skipped"], 1, "expected skip on resume: {final_st2}");
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[tokio::test]
+    async fn compact_gto_save_load_and_batch_work() {
+        let state = Arc::new(AppState::default());
+        let app = Router::new()
+            .route("/api/spot", post(crate::build_spot))
+            .route("/api/save", post(crate::save_solve))
+            .route("/api/load", post(crate::load_solve))
+            .route("/api/batch/start", post(start))
+            .route("/api/batch/status", get(status))
+            .with_state(state.clone());
+
+        let spot = serde_json::json!({
+            "board": "Ks7h2d3c4s",
+            "range_oop": "AA,KK",
+            "range_ip": "QQ,JJ",
+            "starting_pot": 100.0,
+            "effective_stack": 100.0,
+            "oop": [{"bet":"","raise":"","donk":""},{"bet":"","raise":"","donk":""},{"bet":"50","raise":"","donk":""}],
+            "ip": [{"bet":"","raise":"","donk":""},{"bet":"","raise":"","donk":""},{"bet":"50","raise":"","donk":""}]
+        });
+        let (st, resp) = post_json(app.clone(), "/api/spot", spot).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "gtopen-compact-save-test-{}.gto",
+            std::process::id()
+        ));
+        let tmp_str = tmp.to_string_lossy().to_string();
+
+        let (st, resp) = post_json(
+            app.clone(),
+            "/api/save",
+            serde_json::json!({
+                "path": tmp_str,
+                "mode": "compact_gto",
+                "async": false
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let resp_json: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(resp_json["mode"], "compact_gto");
+        assert!(resp_json["bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(tmp.exists());
+
+        let (st, resp) = post_json(
+            app.clone(),
+            "/api/load",
+            serde_json::json!({ "path": tmp_str }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let _ = std::fs::remove_file(&tmp);
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "gtopen-compact-batch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let req = serde_json::json!({
+            "name": "compact_batch",
+            "spot": {
+                "board": "AhKs2d",
+                "range_oop": "AA,KK",
+                "range_ip": "QQ,JJ",
+                "starting_pot": 100.0,
+                "effective_stack": 100.0,
+                "oop": [{"bet":"50","raise":"","donk":""},{"bet":"","raise":"","donk":""},{"bet":"","raise":"","donk":""}],
+                "ip": [{"bet":"50","raise":"","donk":""},{"bet":"","raise":"","donk":""},{"bet":"","raise":"","donk":""}]
+            },
+            "flops": ["Qs9d4c"],
+            "output_dir": out_dir.to_string_lossy().to_string(),
+            "save_mode": "compact_gto",
+            "target_exploit_pct": 5.0,
+            "max_iterations": 10,
+            "skip_existing": false
+        });
+        let (st, resp) = post_json(app.clone(), "/api/batch/start", req).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let mut final_st = serde_json::Value::Null;
+        for _ in 0..300 {
+            let (s, v) = get_json(app.clone(), "/api/batch/status").await;
+            assert_eq!(s, StatusCode::OK);
+            if !v["running"].as_bool().unwrap_or(true) {
+                final_st = v;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(final_st["current_phase"], "done", "batch status: {final_st}");
+        assert_eq!(final_st["save_mode"], "compact_gto");
+        assert_eq!(final_st["done"], 1);
+        assert!(out_dir.join("Qs9d4c.gto").exists());
         let _ = std::fs::remove_dir_all(&out_dir);
     }
 }

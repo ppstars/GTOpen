@@ -23,17 +23,19 @@ pub enum DispatchSaveMode {
     FullCfr,
     SmallGto,
     FullGto,
+    CompactGto,
 }
 
 impl DispatchSaveMode {
     pub fn parse(raw: Option<&str>) -> Result<Self, String> {
         match raw.map(str::trim).filter(|s| !s.is_empty()) {
             None | Some("full_gto") => Ok(Self::FullGto),
+            Some("compact_gto") => Ok(Self::CompactGto),
             Some("small_gto") => Ok(Self::SmallGto),
             Some("small_cfr") => Ok(Self::SmallCfr),
             Some("full_cfr") => Ok(Self::FullCfr),
             Some(other) => Err(format!(
-                "unknown save mode {other:?} (expected small_cfr, full_cfr, small_gto, or full_gto)"
+                "unknown save mode {other:?} (expected small_cfr, full_cfr, small_gto, full_gto, or compact_gto)"
             )),
         }
     }
@@ -41,7 +43,7 @@ impl DispatchSaveMode {
     pub fn extension(self) -> &'static str {
         match self {
             Self::SmallCfr | Self::FullCfr => "cfr",
-            Self::SmallGto | Self::FullGto => "gto",
+            Self::SmallGto | Self::FullGto | Self::CompactGto => "gto",
         }
     }
 
@@ -51,6 +53,7 @@ impl DispatchSaveMode {
             Self::FullCfr => "full_cfr",
             Self::SmallGto => "small_gto",
             Self::FullGto => "full_gto",
+            Self::CompactGto => "compact_gto",
         }
     }
 }
@@ -147,6 +150,14 @@ pub fn save_with_progress<F: FnMut(DispatchProgress)>(
             });
         }),
         DispatchSaveMode::FullGto => solver.save_v4(path, SaveMode::Full, |p| {
+            on_progress(DispatchProgress {
+                phase: p.phase,
+                bytes_written: p.bytes_written,
+                nodes_done: p.nodes_done,
+                nodes_total: p.nodes_total,
+            });
+        }),
+        DispatchSaveMode::CompactGto => solver.save_v4(path, SaveMode::Compact, |p| {
             on_progress(DispatchProgress {
                 phase: p.phase,
                 bytes_written: p.bytes_written,
