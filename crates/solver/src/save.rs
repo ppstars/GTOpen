@@ -1,27 +1,55 @@
-//! Save/load of solved spots: a JSON header line followed by raw f32 arenas.
-//!
-//! The on-disk format is always full-precision f32 regardless of the in-RAM
-//! storage mode, so files written by compressed and uncompressed solvers are
-//! interchangeable (and older saves keep loading).
+//! Save/load of solved spots:
+//! - Legacy `GTOSOLVE2\n` / `GTOSOLVE3\n`: JSON header line followed by raw f32 arenas.
+//! - Native v4 `GTOSOLVE4\n`: JSON header line followed by a zstd-compressed stream of
+//!   16-bit quantized canonical action-node arenas (`SaveMode::Full` or `SaveMode::Small`),
+//!   plus optional Turn-leaf CFVs for `SaveMode::Small` so Flop/Turn EVs are exact immediately.
 
 use std::{
+    collections::HashMap,
     io::{BufReader, BufWriter, Read, Write},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     cfr::{Algorithm, Solver},
-    game::{Spot, SpotConfig},
-    store::{Storage, Store},
-    tree::KIND_ACTION,
+    game::{Dealt, Spot, SpotConfig},
+    scratch::Buf,
+    store::{decode_i16, decode_u16, encode_i16, encode_u16, Storage, Store},
+    tree::{KIND_ACTION, KIND_CHANCE, SENTINEL},
 };
 
 const MAGIC: &[u8] = b"GTOSOLVE2\n";
 /// Tournament (ICM) saves: older binaries refuse them instead of continuing
 /// the arenas as a chip-EV game.
 const MAGIC_ICM: &[u8] = b"GTOSOLVE3\n";
+/// Compact v4 saves: quantized 16-bit canonical arenas + streaming zstd,
+/// supporting both Full and Small (no river arenas + turn-leaf EVs) modes.
+const MAGIC_V4: &[u8] = b"GTOSOLVE4\n";
+
+/// Save mode for native `GTOSOLVE4` saves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveMode {
+    /// Flop + Turn + River canonical action-node arenas (quantized + zstd).
+    Full,
+    /// Flop + Turn canonical action-node arenas (quantized + zstd) plus
+    /// Turn-leaf CFVs; River action arenas are omitted and re-solved on demand.
+    Small,
+}
+
+/// Streaming progress reported during `Solver::save_v4`.
+#[derive(Debug, Clone)]
+pub struct SaveProgress {
+    pub phase: &'static str,
+    pub bytes_written: u64,
+    pub nodes_done: u64,
+    pub nodes_total: u64,
+}
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -47,6 +75,46 @@ struct Header {
     // save without names keeps the header it always had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     positions: Option<[String; 2]>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HeaderV4 {
+    config: SpotConfig,
+    iteration: u32,
+    #[serde(default)]
+    algo: Option<String>,
+    #[serde(default)]
+    use_isomorphism: Option<bool>,
+    /// True when only canonical/representative suit-isomorphism branches are
+    /// serialized in the payload.
+    #[serde(default)]
+    iso_folded: bool,
+    mode: SaveMode,
+    #[serde(default)]
+    locks: Vec<(u32, Vec<f32>)>,
+    #[serde(default)]
+    lock_labels: Vec<(u32, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    positions: Option<[String; 2]>,
+    #[serde(default)]
+    has_turn_leaf_evs: bool,
+}
+
+struct CountingWriter<W> {
+    inner: W,
+    count: Arc<AtomicU64>,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.count.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Validate saved lock entries against the tree a [`Spot`] built.
@@ -93,6 +161,347 @@ pub fn validate_locks(spot: &Spot, locks: &[(u32, Vec<f32>)]) -> Result<(), Stri
     Ok(())
 }
 
+/// Collect canonical (orbit-representative) action node indices in deterministic
+/// DFS order. When `mode == SaveMode::Small`, River (`street == 2`) action nodes
+/// are skipped.
+fn collect_canonical_action_nodes(
+    spot: &Spot,
+    iso_folded: bool,
+    mode: SaveMode,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    fn dfs(
+        spot: &Spot,
+        node_idx: u32,
+        dealt: Dealt,
+        iso_folded: bool,
+        mode: SaveMode,
+        out: &mut Vec<u32>,
+    ) {
+        let node = &spot.tree.nodes[node_idx as usize];
+        match node.kind {
+            KIND_ACTION => {
+                if mode == SaveMode::Full || node.street < 2 {
+                    out.push(node_idx);
+                }
+                if mode == SaveMode::Small && node.street >= 2 {
+                    return;
+                }
+                for a in 0..node.num_children as usize {
+                    let child = spot.tree.children[node.children_start as usize + a];
+                    dfs(spot, child, dealt, iso_folded, mode, out);
+                }
+            }
+            KIND_CHANCE => {
+                if mode == SaveMode::Small && node.street == 2 {
+                    return;
+                }
+                let valid_perms = if iso_folded {
+                    spot.perms_fixing(&dealt)
+                } else {
+                    Vec::new()
+                };
+                for c in 0..52u8 {
+                    let child = spot.tree.children[node.children_start as usize + c as usize];
+                    if child == SENTINEL || dealt.contains(c) {
+                        continue;
+                    }
+                    if iso_folded {
+                        let mut rep = c;
+                        for &k in &valid_perms {
+                            let pc = crate::cards::permute_card(c, &spot.suit_perms[k]);
+                            if pc < rep {
+                                rep = pc;
+                            }
+                        }
+                        if c != rep {
+                            continue;
+                        }
+                    }
+                    dfs(spot, child, dealt.push(c), iso_folded, mode, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    dfs(spot, 0, Dealt::default(), iso_folded, mode, &mut out);
+    out
+}
+
+/// Compute counterfactual value vectors `[cfv_oop, cfv_ip]` at every canonical
+/// Turn->River chance node (`KIND_CHANCE`, `street == 2`, non-allin) so a loaded
+/// Small Save can display exact Flop and Turn EVs immediately.
+fn compute_turn_leaf_evs(solver: &Solver, iso_folded: bool) -> Vec<(u32, [Vec<f32>; 2])> {
+    let spot = &*solver.spot;
+    let mut leaves: Vec<(u32, [Vec<f32>; 2], Dealt)> = Vec::new();
+
+    fn collect_leaves(
+        solver: &Solver,
+        node_idx: u32,
+        reach: &[Vec<f32>; 2],
+        dealt: Dealt,
+        iso_folded: bool,
+        leaves: &mut Vec<(u32, [Vec<f32>; 2], Dealt)>,
+    ) {
+        let spot = &*solver.spot;
+        let node = &spot.tree.nodes[node_idx as usize];
+        match node.kind {
+            KIND_ACTION => {
+                if node.street >= 2 {
+                    return;
+                }
+                let p = node.player as usize;
+                let na = node.num_children as usize;
+                let nh = spot.hands[p].len();
+                let sigma = solver.average_strategy(node_idx, node);
+                let mut child_reach = reach.clone();
+                for a in 0..na {
+                    let sig = &sigma[a * nh..(a + 1) * nh];
+                    for i in 0..nh {
+                        child_reach[p][i] = reach[p][i] * sig[i];
+                    }
+                    let child = spot.tree.children[node.children_start as usize + a];
+                    collect_leaves(solver, child, &child_reach, dealt, iso_folded, leaves);
+                }
+            }
+            KIND_CHANCE => {
+                if node.street == 2 {
+                    if !solver.action_free_runout(node) {
+                        leaves.push((node_idx, reach.clone(), dealt));
+                    }
+                    return;
+                }
+                let valid_perms = if iso_folded {
+                    spot.perms_fixing(&dealt)
+                } else {
+                    Vec::new()
+                };
+                for c in 0..52u8 {
+                    let child = spot.tree.children[node.children_start as usize + c as usize];
+                    if child == SENTINEL || dealt.contains(c) {
+                        continue;
+                    }
+                    if iso_folded {
+                        let mut rep = c;
+                        for &k in &valid_perms {
+                            let pc = crate::cards::permute_card(c, &spot.suit_perms[k]);
+                            if pc < rep {
+                                rep = pc;
+                            }
+                        }
+                        if c != rep {
+                            continue;
+                        }
+                    }
+                    let cm = 1u64 << c;
+                    let mut child_reach = reach.clone();
+                    for p in 0..2 {
+                        for (i, h) in spot.hands[p].iter().enumerate() {
+                            if h.mask & cm != 0 {
+                                child_reach[p][i] = 0.0;
+                            }
+                        }
+                    }
+                    collect_leaves(
+                        solver,
+                        child,
+                        &child_reach,
+                        dealt.push(c),
+                        iso_folded,
+                        leaves,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let root_reach = [spot.weights[0].clone(), spot.weights[1].clone()];
+    collect_leaves(solver, 0, &root_reach, Dealt::default(), iso_folded, &mut leaves);
+
+    // If re-saving an already-loaded Small Save, reuse its stored turn_leaf_evs.
+    if solver.is_small_save {
+        if let Some(existing) = &solver.turn_leaf_evs {
+            let mut out: Vec<(u32, [Vec<f32>; 2])> = leaves
+                .iter()
+                .filter_map(|(idx, _, _)| existing.get(idx).map(|v| (*idx, v.clone())))
+                .collect();
+            out.sort_unstable_by_key(|(idx, _)| *idx);
+            return out;
+        }
+        return Vec::new();
+    }
+
+    let mut out: Vec<(u32, [Vec<f32>; 2])> = leaves
+        .par_iter()
+        .map(|(idx, reach, dealt)| {
+            let cfv0 = solver.traverse_avg(*idx, 0, &reach[1], *dealt);
+            let cfv1 = solver.traverse_avg(*idx, 1, &reach[0], *dealt);
+            (*idx, [cfv0, cfv1])
+        })
+        .collect();
+    out.sort_unstable_by_key(|(idx, _)| *idx);
+    out
+}
+
+/// Symmetrize Flop/Turn (`street < 2`) action arenas and Turn-leaf EVs from
+/// canonical turn branches onto their isomorphic turn siblings (without touching
+/// omitted river nodes).
+fn symmetrize_small_save(
+    solver: &mut Solver,
+    turn_evs: &mut Option<HashMap<u32, [Vec<f32>; 2]>>,
+) {
+    if !solver.use_isomorphism || solver.spot.suit_perms.len() < 2 {
+        return;
+    }
+    let spot = solver.spot.clone();
+
+    fn copy_turn_branch(
+        solver: &mut Solver,
+        spot: &Spot,
+        src_idx: u32,
+        dst_idx: u32,
+        k: usize,
+        turn_evs: &mut Option<HashMap<u32, [Vec<f32>; 2]>>,
+    ) {
+        let src = &spot.tree.nodes[src_idx as usize];
+        let dst = &spot.tree.nodes[dst_idx as usize];
+        debug_assert_eq!(src.kind, dst.kind);
+        match src.kind {
+            KIND_ACTION => {
+                if src.street >= 2 {
+                    return;
+                }
+                let p = src.player as usize;
+                let nh = spot.hands[p].len();
+                let na = src.num_children as usize;
+                let n = na * nh;
+                let tbl = &spot.hand_perm[p][k];
+                let lock = solver.locks.get(&src_idx).cloned();
+                let mut src_r = Buf::zeroed(n);
+                let mut src_s = Buf::zeroed(n);
+                unsafe {
+                    solver.regrets[p].read_f32(src_idx, src.data_offset, n, &mut src_r);
+                    solver.strat[p].read_f32(src_idx, src.data_offset, n, &mut src_s);
+                }
+                let mut dst_r = Buf::zeroed(n);
+                let mut dst_s = Buf::zeroed(n);
+                for a in 0..na {
+                    for i in 0..nh {
+                        let j = tbl[i] as usize;
+                        dst_r[a * nh + i] = src_r[a * nh + j];
+                        dst_s[a * nh + i] = match &lock {
+                            Some(l) => l[a * nh + j],
+                            None => src_s[a * nh + j],
+                        };
+                    }
+                }
+                unsafe {
+                    solver.regrets[p].write_f32(dst_idx, dst.data_offset, n, &dst_r);
+                    solver.strat[p].write_f32(dst_idx, dst.data_offset, n, &dst_s);
+                }
+                for a in 0..na {
+                    let sc = spot.tree.children[src.children_start as usize + a];
+                    let dc = spot.tree.children[dst.children_start as usize + a];
+                    copy_turn_branch(solver, spot, sc, dc, k, turn_evs);
+                }
+            }
+            KIND_CHANCE => {
+                if src.street == 2 {
+                    // Permute turn-leaf EVs from src_idx -> dst_idx.
+                    if let Some(map) = turn_evs.as_mut() {
+                        if let Some(src_ev) = map.get(&src_idx).cloned() {
+                            let mut dst_ev = [
+                                vec![0f32; spot.hands[0].len()],
+                                vec![0f32; spot.hands[1].len()],
+                            ];
+                            for p in 0..2 {
+                                let tbl = &spot.hand_perm[p][k];
+                                for i in 0..spot.hands[p].len() {
+                                    dst_ev[p][i] = src_ev[p][tbl[i] as usize];
+                                }
+                            }
+                            map.insert(dst_idx, dst_ev);
+                        }
+                    }
+                    return;
+                }
+                for x in 0..52u8 {
+                    let dc = spot.tree.children[dst.children_start as usize + x as usize];
+                    if dc == SENTINEL {
+                        continue;
+                    }
+                    let sx = crate::cards::permute_card(x, &spot.suit_perms[k]);
+                    let sc = spot.tree.children[src.children_start as usize + sx as usize];
+                    copy_turn_branch(solver, spot, sc, dc, k, turn_evs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk(
+        solver: &mut Solver,
+        spot: &Spot,
+        node_idx: u32,
+        dealt: Dealt,
+        turn_evs: &mut Option<HashMap<u32, [Vec<f32>; 2]>>,
+    ) {
+        let node = &spot.tree.nodes[node_idx as usize];
+        match node.kind {
+            KIND_ACTION => {
+                if node.street >= 2 {
+                    return;
+                }
+                for a in 0..node.num_children as usize {
+                    let child = spot.tree.children[node.children_start as usize + a];
+                    walk(solver, spot, child, dealt, turn_evs);
+                }
+            }
+            KIND_CHANCE => {
+                if node.street == 2 {
+                    return;
+                }
+                let valid = spot.perms_fixing(&dealt);
+                let mut orbit: Vec<(u8, u8, usize)> = Vec::new();
+                for c in 0..52u8 {
+                    if spot.tree.children[node.children_start as usize + c as usize] == SENTINEL
+                        || dealt.contains(c)
+                    {
+                        continue;
+                    }
+                    let mut rep = c;
+                    let mut k_rep = 0usize;
+                    for &k in &valid {
+                        let pc = crate::cards::permute_card(c, &spot.suit_perms[k]);
+                        if pc < rep {
+                            rep = pc;
+                            k_rep = k;
+                        }
+                    }
+                    orbit.push((c, rep, k_rep));
+                }
+                for &(c, rep, _) in &orbit {
+                    if c == rep {
+                        let child = spot.tree.children[node.children_start as usize + c as usize];
+                        walk(solver, spot, child, dealt.push(c), turn_evs);
+                    }
+                }
+                for &(c, rep, k) in &orbit {
+                    if c != rep {
+                        let src = spot.tree.children[node.children_start as usize + rep as usize];
+                        let dst = spot.tree.children[node.children_start as usize + c as usize];
+                        copy_turn_branch(solver, spot, src, dst, k, turn_evs);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    walk(solver, &spot, 0, Dealt::default(), turn_evs);
+}
+
 impl Solver {
     /// Decode one whole arena (player `p`'s action-node blocks) to f32.
     pub(crate) fn arena_to_f32(&self, store: &Store, p: usize) -> Vec<f32> {
@@ -109,6 +518,215 @@ impl Solver {
             }
         }
         buf
+    }
+
+    /// Write the solved spot in compact native `GTOSOLVE4\n` format with
+    /// streaming zstd compression (level 3) and progress callbacks.
+    ///
+    /// Takes `&self` and does NOT call `ensure_symmetric()`: suit isomorphism
+    /// is preserved by serializing only canonical/representative branches.
+    /// Returns the total compressed file size in bytes.
+    pub fn save_v4<F: FnMut(SaveProgress)>(
+        &self,
+        path: &str,
+        mode: SaveMode,
+        mut on_progress: F,
+    ) -> Result<u64, String> {
+        let tmp = format!("{path}.tmp");
+        let res = self.write_save_v4(&tmp, mode, &mut on_progress).and_then(|bytes| {
+            std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+            Ok(bytes)
+        });
+        if res.is_err() {
+            std::fs::remove_file(&tmp).ok();
+        }
+        res
+    }
+
+    fn write_save_v4<F: FnMut(SaveProgress)>(
+        &self,
+        path: &str,
+        mode: SaveMode,
+        on_progress: &mut F,
+    ) -> Result<u64, String> {
+        let spot = &*self.spot;
+        let iso_folded = self.use_isomorphism && spot.suit_perms.len() > 1;
+        let action_nodes = collect_canonical_action_nodes(spot, iso_folded, mode);
+        let nodes_total = action_nodes.len() as u64;
+
+        // For Small Save, precompute Turn-leaf CFVs so Flop/Turn EVs are exact on load.
+        let turn_leaf_evs = if mode == SaveMode::Small {
+            on_progress(SaveProgress {
+                phase: "turn_evs",
+                bytes_written: 0,
+                nodes_done: 0,
+                nodes_total,
+            });
+            let evs = compute_turn_leaf_evs(self, iso_folded);
+            if evs.is_empty() {
+                None
+            } else {
+                Some(evs)
+            }
+        } else {
+            None
+        };
+
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let bytes_counter = Arc::new(AtomicU64::new(0));
+        let mut cw = CountingWriter {
+            inner: BufWriter::with_capacity(256 * 1024, file),
+            count: Arc::clone(&bytes_counter),
+        };
+
+        on_progress(SaveProgress {
+            phase: "header",
+            bytes_written: 0,
+            nodes_done: 0,
+            nodes_total,
+        });
+
+        cw.write_all(MAGIC_V4).map_err(|e| e.to_string())?;
+        let mut locks: Vec<(u32, Vec<f32>)> =
+            self.locks.iter().map(|(k, v)| (*k, v.clone())).collect();
+        locks.sort_unstable_by_key(|(idx, _)| *idx);
+        let mut lock_labels: Vec<(u32, String)> = self
+            .lock_labels
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        lock_labels.sort_unstable_by_key(|(idx, _)| *idx);
+
+        let header = HeaderV4 {
+            config: spot.config.clone(),
+            iteration: self.iteration,
+            algo: Some(self.algo.name().to_string()),
+            use_isomorphism: Some(self.use_isomorphism),
+            iso_folded,
+            mode,
+            locks,
+            lock_labels,
+            positions: self.positions.clone(),
+            has_turn_leaf_evs: turn_leaf_evs.is_some(),
+        };
+        let hjson = serde_json::to_string(&header).map_err(|e| e.to_string())?;
+        cw.write_all(hjson.as_bytes()).map_err(|e| e.to_string())?;
+        cw.write_all(b"\n").map_err(|e| e.to_string())?;
+        cw.flush().map_err(|e| e.to_string())?;
+
+        on_progress(SaveProgress {
+            phase: "arenas",
+            bytes_written: bytes_counter.load(Ordering::Relaxed),
+            nodes_done: 0,
+            nodes_total,
+        });
+
+        let mut enc = zstd::stream::write::Encoder::new(cw, 3).map_err(|e| e.to_string())?;
+        enc.write_all(&nodes_total.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+
+        let mut tmp_i16: Vec<i16> = Vec::new();
+        let mut tmp_u16: Vec<u16> = Vec::new();
+
+        for (done_idx, &node_idx) in action_nodes.iter().enumerate() {
+            let node = &spot.tree.nodes[node_idx as usize];
+            let p = node.player as usize;
+            let n = node.num_children as usize * spot.hands[p].len();
+            let off = node.data_offset;
+
+            enc.write_all(&node_idx.to_le_bytes())
+                .map_err(|e| e.to_string())?;
+
+            // Regrets: write native i16 + scale directly, or quantize f32 on-the-fly.
+            match &self.regrets[p] {
+                Store::I16 { q, scale } => {
+                    let sc = unsafe { scale.read_at(node_idx as usize) };
+                    let qs = unsafe { q.slice(off, n) };
+                    enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                    let bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
+                    };
+                    enc.write_all(bytes).map_err(|e| e.to_string())?;
+                }
+                Store::F32(b) => {
+                    tmp_i16.resize(n, 0);
+                    let src = unsafe { b.slice(off, n) };
+                    let sc = encode_i16(src, &mut tmp_i16);
+                    enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                    let bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(tmp_i16.as_ptr() as *const u8, n * 2)
+                    };
+                    enc.write_all(bytes).map_err(|e| e.to_string())?;
+                }
+                Store::U16 { .. } => unreachable!("regrets store cannot be U16"),
+            }
+
+            // Strategy sums: write native u16 + scale directly, or quantize f32 on-the-fly.
+            match &self.strat[p] {
+                Store::U16 { q, scale } => {
+                    let sc = unsafe { scale.read_at(node_idx as usize) };
+                    let qs = unsafe { q.slice(off, n) };
+                    enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                    let bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
+                    };
+                    enc.write_all(bytes).map_err(|e| e.to_string())?;
+                }
+                Store::F32(b) => {
+                    tmp_u16.resize(n, 0);
+                    let src = unsafe { b.slice(off, n) };
+                    let sc = encode_u16(src, &mut tmp_u16);
+                    enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                    let bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(tmp_u16.as_ptr() as *const u8, n * 2)
+                    };
+                    enc.write_all(bytes).map_err(|e| e.to_string())?;
+                }
+                Store::I16 { .. } => unreachable!("strat store cannot be I16"),
+            }
+
+            let done = (done_idx + 1) as u64;
+            if done % 64 == 0 || done == nodes_total {
+                on_progress(SaveProgress {
+                    phase: "arenas",
+                    bytes_written: bytes_counter.load(Ordering::Relaxed),
+                    nodes_done: done,
+                    nodes_total,
+                });
+            }
+        }
+
+        // Write Turn-leaf EVs section if present (Small Save).
+        if let Some(evs) = &turn_leaf_evs {
+            enc.write_all(&(evs.len() as u64).to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            for (leaf_idx, [cfv0, cfv1]) in evs {
+                enc.write_all(&leaf_idx.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                let b0: &[u8] = unsafe {
+                    std::slice::from_raw_parts(cfv0.as_ptr() as *const u8, cfv0.len() * 4)
+                };
+                let b1: &[u8] = unsafe {
+                    std::slice::from_raw_parts(cfv1.as_ptr() as *const u8, cfv1.len() * 4)
+                };
+                enc.write_all(b0).map_err(|e| e.to_string())?;
+                enc.write_all(b1).map_err(|e| e.to_string())?;
+            }
+        }
+
+        let mut cw = enc.finish().map_err(|e| e.to_string())?;
+        cw.flush().map_err(|e| e.to_string())?;
+        cw.inner.get_ref().sync_all().map_err(|e| e.to_string())?;
+        let total_bytes = bytes_counter.load(Ordering::Relaxed);
+
+        on_progress(SaveProgress {
+            phase: "finish",
+            bytes_written: total_bytes,
+            nodes_done: nodes_total,
+            nodes_total,
+        });
+
+        Ok(total_bytes)
     }
 
     /// Write the solved spot to `path`.
@@ -198,9 +816,12 @@ impl Solver {
 
     pub fn load_with_storage(path: &str, storage: Storage) -> Result<Solver, String> {
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        let mut r = BufReader::new(file);
+        let mut r = BufReader::with_capacity(256 * 1024, file);
         let mut magic = [0u8; 10];
         r.read_exact(&mut magic).map_err(|e| e.to_string())?;
+        if magic == MAGIC_V4 {
+            return Self::load_v4(&mut r, storage);
+        }
         if magic != MAGIC && magic != MAGIC_ICM {
             return Err("not a solver save file".to_string());
         }
@@ -289,6 +910,163 @@ impl Solver {
                 }
             }
         }
+        Ok(solver)
+    }
+
+    fn load_v4<R: Read>(r: &mut R, storage: Storage) -> Result<Solver, String> {
+        let mut header_line = Vec::new();
+        loop {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b).map_err(|e| e.to_string())?;
+            if b[0] == b'\n' {
+                break;
+            }
+            header_line.push(b[0]);
+        }
+        let header: HeaderV4 =
+            serde_json::from_slice(&header_line).map_err(|e| format!("bad v4 header: {e}"))?;
+
+        let mut config = header.config;
+        config
+            .tree
+            .carry_aggressor_through_checks
+            .get_or_insert(true);
+        let spot = Spot::new_lenient(config)?;
+        validate_locks(&spot, &header.locks).map_err(|e| format!("bad lock section: {e}"))?;
+
+        let mut solver = Solver::with_storage(Arc::new(spot), storage);
+        solver.iteration = header.iteration;
+        if let Some(tag) = &header.algo {
+            solver.algo = Algorithm::parse(tag).map_err(|e| format!("bad v4 header: {e}"))?;
+        }
+        if let Some(use_isomorphism) = header.use_isomorphism {
+            solver.use_isomorphism = use_isomorphism;
+        }
+        solver.locks = header.locks.into_iter().collect();
+        solver.lock_labels = header.lock_labels.into_iter().collect();
+        solver.positions = header.positions;
+        solver.is_small_save = header.mode == SaveMode::Small;
+
+        let mut dec = zstd::stream::read::Decoder::new(r).map_err(|e| e.to_string())?;
+
+        let mut u64_buf = [0u8; 8];
+        dec.read_exact(&mut u64_buf).map_err(|e| e.to_string())?;
+        let num_nodes = u64::from_le_bytes(u64_buf);
+
+        let mut tmp_i16: Vec<i16> = Vec::new();
+        let mut tmp_u16: Vec<u16> = Vec::new();
+
+        for _ in 0..num_nodes {
+            let mut u32_buf = [0u8; 4];
+            dec.read_exact(&mut u32_buf).map_err(|e| e.to_string())?;
+            let node_idx = u32::from_le_bytes(u32_buf);
+            let node = solver
+                .spot
+                .tree
+                .nodes
+                .get(node_idx as usize)
+                .ok_or_else(|| format!("v4 node_idx {node_idx} out of range"))?;
+            if node.kind != KIND_ACTION {
+                return Err(format!("v4 node_idx {node_idx} is not an action node"));
+            }
+            let p = node.player as usize;
+            let n = node.num_children as usize * solver.spot.hands[p].len();
+            let off = node.data_offset;
+
+            // Read regrets (f32 scale + i16[n]).
+            let mut sc_buf = [0u8; 4];
+            dec.read_exact(&mut sc_buf).map_err(|e| e.to_string())?;
+            let r_scale = f32::from_le_bytes(sc_buf);
+            match &solver.regrets[p] {
+                Store::I16 { q, scale } => {
+                    let dst = unsafe { q.slice(off, n) };
+                    let bytes: &mut [u8] = unsafe {
+                        std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * 2)
+                    };
+                    dec.read_exact(bytes).map_err(|e| e.to_string())?;
+                    unsafe {
+                        scale.write_at(node_idx as usize, r_scale);
+                    }
+                }
+                Store::F32(b) => {
+                    tmp_i16.resize(n, 0);
+                    let bytes: &mut [u8] = unsafe {
+                        std::slice::from_raw_parts_mut(tmp_i16.as_mut_ptr() as *mut u8, n * 2)
+                    };
+                    dec.read_exact(bytes).map_err(|e| e.to_string())?;
+                    let dst = unsafe { b.slice(off, n) };
+                    decode_i16(&tmp_i16, r_scale, dst);
+                }
+                Store::U16 { .. } => unreachable!(),
+            }
+
+            // Read strategy sums (f32 scale + u16[n]).
+            dec.read_exact(&mut sc_buf).map_err(|e| e.to_string())?;
+            let s_scale = f32::from_le_bytes(sc_buf);
+            match &solver.strat[p] {
+                Store::U16 { q, scale } => {
+                    let dst = unsafe { q.slice(off, n) };
+                    let bytes: &mut [u8] = unsafe {
+                        std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * 2)
+                    };
+                    dec.read_exact(bytes).map_err(|e| e.to_string())?;
+                    unsafe {
+                        scale.write_at(node_idx as usize, s_scale);
+                    }
+                }
+                Store::F32(b) => {
+                    tmp_u16.resize(n, 0);
+                    let bytes: &mut [u8] = unsafe {
+                        std::slice::from_raw_parts_mut(tmp_u16.as_mut_ptr() as *mut u8, n * 2)
+                    };
+                    dec.read_exact(bytes).map_err(|e| e.to_string())?;
+                    let dst = unsafe { b.slice(off, n) };
+                    decode_u16(&tmp_u16, s_scale, dst);
+                }
+                Store::I16 { .. } => unreachable!(),
+            }
+        }
+
+        let mut turn_evs: Option<HashMap<u32, [Vec<f32>; 2]>> = if header.has_turn_leaf_evs {
+            dec.read_exact(&mut u64_buf).map_err(|e| e.to_string())?;
+            let num_leaves = u64::from_le_bytes(u64_buf) as usize;
+            let nh0 = solver.spot.hands[0].len();
+            let nh1 = solver.spot.hands[1].len();
+            let mut map = HashMap::with_capacity(num_leaves);
+            for _ in 0..num_leaves {
+                let mut u32_buf = [0u8; 4];
+                dec.read_exact(&mut u32_buf).map_err(|e| e.to_string())?;
+                let leaf_idx = u32::from_le_bytes(u32_buf);
+                let mut cfv0 = vec![0f32; nh0];
+                let mut cfv1 = vec![0f32; nh1];
+                let b0: &mut [u8] = unsafe {
+                    std::slice::from_raw_parts_mut(cfv0.as_mut_ptr() as *mut u8, nh0 * 4)
+                };
+                let b1: &mut [u8] = unsafe {
+                    std::slice::from_raw_parts_mut(cfv1.as_mut_ptr() as *mut u8, nh1 * 4)
+                };
+                dec.read_exact(b0).map_err(|e| e.to_string())?;
+                dec.read_exact(b1).map_err(|e| e.to_string())?;
+                map.insert(leaf_idx, [cfv0, cfv1]);
+            }
+            Some(map)
+        } else {
+            None
+        };
+
+        if header.iso_folded || !solver.locks.is_empty() {
+            if solver.is_small_save {
+                symmetrize_small_save(&mut solver, &mut turn_evs);
+            } else {
+                solver.mark_sym_dirty();
+                solver.ensure_symmetric();
+            }
+        }
+
+        if let Some(map) = turn_evs {
+            solver.turn_leaf_evs = Some(Arc::new(map));
+        }
+
         Ok(solver)
     }
 }

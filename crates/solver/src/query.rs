@@ -433,7 +433,7 @@ impl Solver {
     }
 
     /// One HistoryStep per node along the path, plus the current node.
-    fn build_history(&self, path: &[PathStep]) -> Result<Vec<HistoryStep>, String> {
+    pub(crate) fn build_history(&self, path: &[PathStep]) -> Result<Vec<HistoryStep>, String> {
         let spot = &*self.spot;
         let config = &spot.tree.config;
         let stack_of = |node: &crate::tree::Node, p: usize| {
@@ -527,7 +527,161 @@ impl Solver {
             .collect()
     }
 
+    /// Average-strategy counterfactual value traversal for UI queries.
+    /// On a normal solve this delegates directly to `traverse_avg`.
+    /// On a Small Save (`is_small_save == true`), Turn->River chance nodes are
+    /// served from precomputed `turn_leaf_evs` (or exact showdown for all-in
+    /// runouts); if `turn_leaf_evs` is absent (e.g. a Pio `.cfr` Small Save),
+    /// returns `None` so queries can still serve strategies and equities
+    /// without panicking.
+    pub(crate) fn traverse_avg_query(
+        &self,
+        node_idx: u32,
+        p: usize,
+        reach_o: &[f32],
+        dealt: Dealt,
+    ) -> Option<Vec<f32>> {
+        if !self.is_small_save {
+            return Some(self.traverse_avg(node_idx, p, reach_o, dealt));
+        }
+        let mut out = vec![0f32; self.spot.hands[p].len()];
+        let ok = std::sync::atomic::AtomicBool::new(true);
+        self.traverse_avg_small_into(node_idx, p, reach_o, dealt, &ok, &mut out);
+        if ok.load(std::sync::atomic::Ordering::Relaxed) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn traverse_avg_small_into(
+        &self,
+        node_idx: u32,
+        p: usize,
+        reach_o: &[f32],
+        dealt: Dealt,
+        ok: &std::sync::atomic::AtomicBool,
+        out: &mut [f32],
+    ) {
+        if !ok.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if reach_o.iter().all(|&r| r <= 0.0) {
+            return;
+        }
+        let spot = &*self.spot;
+        let node = &spot.tree.nodes[node_idx as usize];
+        let nh = spot.hands[p].len();
+        match node.kind {
+            KIND_TERM_FOLD => {
+                let amount = spot.fold_payoff(node_idx, node, p);
+                crate::game::fold_cfv(
+                    &spot.hands[p],
+                    &spot.hands[1 - p],
+                    reach_o,
+                    &spot.same_combo[p],
+                    amount,
+                    out,
+                );
+            }
+            KIND_TERM_SHOWDOWN => {
+                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(node_idx, node, p);
+                crate::game::showdown_cfv(
+                    spot.river.get(&dealt),
+                    p,
+                    &spot.hands[p],
+                    &spot.hands[1 - p],
+                    reach_o,
+                    &spot.same_combo[p],
+                    t_win,
+                    t_lose,
+                    t_tie,
+                    out,
+                );
+            }
+            KIND_CHANCE => {
+                if node.street == 2 {
+                    if self.action_free_runout(node) {
+                        let cfv = self.traverse_avg(node_idx, p, reach_o, dealt);
+                        out.copy_from_slice(&cfv);
+                        return;
+                    }
+                    if let Some(map) = &self.turn_leaf_evs {
+                        if let Some(cfvs) = map.get(&node_idx) {
+                            out.copy_from_slice(&cfvs[p]);
+                            return;
+                        }
+                    }
+                    ok.store(false, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                let reach_p_dummy = crate::scratch::Buf::filled(nh, 1.0);
+                self.chance_node(
+                    node,
+                    p,
+                    &reach_p_dummy,
+                    reach_o,
+                    dealt,
+                    out,
+                    |s, c, _rp, ro, d, o| s.traverse_avg_small_into(c, p, ro, d, ok, o),
+                );
+            }
+            KIND_ACTION => {
+                if node.street >= 2 {
+                    ok.store(false, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                let na = node.num_children as usize;
+                if node.player as usize == p {
+                    let mut sigma = crate::scratch::Buf::for_overwrite(na * nh);
+                    self.average_strategy_into(node_idx, node, &mut sigma);
+                    let mut vals = crate::scratch::Buf::for_overwrite(nh);
+                    for a in 0..na {
+                        let child = spot.tree.children[node.children_start as usize + a];
+                        vals.fill(0.0);
+                        self.traverse_avg_small_into(child, p, reach_o, dealt, ok, &mut vals);
+                        if !ok.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        let sig = &sigma[a * nh..(a + 1) * nh];
+                        for i in 0..nh {
+                            out[i] += sig[i] * vals[i];
+                        }
+                    }
+                } else {
+                    let o_pl = 1 - p;
+                    let nh_o = spot.hands[o_pl].len();
+                    let mut sigma = crate::scratch::Buf::for_overwrite(na * nh_o);
+                    self.average_strategy_into(node_idx, node, &mut sigma);
+                    let mut reach_buf = crate::scratch::Buf::for_overwrite(nh_o);
+                    let mut vals = crate::scratch::Buf::for_overwrite(nh);
+                    for a in 0..na {
+                        let sig = &sigma[a * nh_o..(a + 1) * nh_o];
+                        for j in 0..nh_o {
+                            reach_buf[j] = reach_o[j] * sig[j];
+                        }
+                        let child = spot.tree.children[node.children_start as usize + a];
+                        vals.fill(0.0);
+                        self.traverse_avg_small_into(child, p, &reach_buf, dealt, ok, &mut vals);
+                        if !ok.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        for i in 0..nh {
+                            out[i] += vals[i];
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
     pub fn node_view(&self, path: &[PathStep]) -> Result<NodeView, String> {
+        if self.is_small_save {
+            if let Some(crossing) = crate::river_solve::find_river_crossing(self, path)? {
+                return crate::river_solve::river_node_view(self, path, &crossing);
+            }
+        }
         let spot = &*self.spot;
         let walk = self.walk_path(path)?;
         let node = &spot.tree.nodes[walk.node_idx as usize];
@@ -576,55 +730,51 @@ impl Solver {
                 let sigma = self.average_strategy(walk.node_idx, node);
                 let mut evs: Vec<Vec<Option<f32>>> = vec![vec![None; na]; nh];
                 let mut total = vec![0f64; nh];
+                let mut all_ok = true;
                 for a in 0..na {
                     let child = spot.tree.children[node.children_start as usize + a];
-                    let cfv = self.traverse_avg(child, p, reach_o, walk.dealt);
-                    for i in 0..nh {
-                        if valid[i] > 1e-9 {
-                            let ev = cfv[i] as f64 / valid[i] + node.put[p];
-                            evs[i][a] = Some(ev as f32);
-                            total[i] += sigma[a * nh + i] as f64 * ev;
+                    if let Some(cfv) = self.traverse_avg_query(child, p, reach_o, walk.dealt) {
+                        for i in 0..nh {
+                            if valid[i] > 1e-9 {
+                                let ev = cfv[i] as f64 / valid[i] + node.put[p];
+                                evs[i][a] = Some(ev as f32);
+                                total[i] += sigma[a * nh + i] as f64 * ev;
+                            }
                         }
+                    } else {
+                        all_ok = false;
                     }
                 }
                 (
-                    total
-                        .iter()
-                        .zip(valid.iter())
-                        .map(|(&t, &v)| if v > 1e-9 { Some(t as f32) } else { None })
-                        .collect::<Vec<_>>(),
+                    if all_ok {
+                        total
+                            .iter()
+                            .zip(valid.iter())
+                            .map(|(&t, &v)| if v > 1e-9 { Some(t as f32) } else { None })
+                            .collect::<Vec<_>>()
+                    } else {
+                        vec![None; nh]
+                    },
                     Some(evs),
                     Some(sigma),
                 )
-            } else if node.kind == KIND_TERM_FOLD || node.kind == KIND_TERM_SHOWDOWN {
-                let cfv = self.traverse_avg(walk.node_idx, p, reach_o, walk.dealt);
-                (
-                    cfv.iter()
-                        .zip(valid.iter())
-                        .map(|(&c, &v)| {
-                            if v > 1e-9 {
-                                Some((c as f64 / v + node.put[p]) as f32)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                    None,
-                    None,
-                )
             } else {
-                let cfv = self.traverse_avg(walk.node_idx, p, reach_o, walk.dealt);
+                let cfv_opt = self.traverse_avg_query(walk.node_idx, p, reach_o, walk.dealt);
                 (
-                    cfv.iter()
-                        .zip(valid.iter())
-                        .map(|(&c, &v)| {
-                            if v > 1e-9 {
-                                Some((c as f64 / v + node.put[p]) as f32)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
+                    match cfv_opt {
+                        Some(cfv) => cfv
+                            .iter()
+                            .zip(valid.iter())
+                            .map(|(&c, &v)| {
+                                if v > 1e-9 {
+                                    Some((c as f64 / v + node.put[p]) as f32)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect(),
+                        None => vec![None; nh],
+                    },
                     None,
                     None,
                 )
@@ -931,6 +1081,11 @@ impl Solver {
         if p > 1 {
             return Err("exploiter must be 0 (OOP) or 1 (IP)".to_string());
         }
+        if self.is_small_save {
+            if let Some(crossing) = crate::river_solve::find_river_crossing(self, path)? {
+                return crate::river_solve::river_exploit_view(self, &crossing, p);
+            }
+        }
         let spot = &*self.spot;
         let (canon, perm) = self.canonical_path_with_perm(path);
         let walk = self.walk_path(&canon)?;
@@ -1166,18 +1321,23 @@ impl Solver {
                 } else {
                     None
                 };
-                let cfv = self.traverse_avg(child_idx, p, &reach[1 - p], dealt2);
-                let (mut n, mut d) = (0f64, 0f64);
-                for i in 0..spot.hands[p].len() {
-                    if valid[i] > 1e-9 && reach[p][i] > 0.0 {
-                        let ev = cfv[i] as f64 / valid[i] + child.put[p];
-                        let w = reach[p][i] as f64 * valid[i];
-                        n += w * ev;
-                        d += w;
+                ev_avg[p] = if let Some(cfv) =
+                    self.traverse_avg_query(child_idx, p, &reach[1 - p], dealt2)
+                {
+                    let (mut n, mut d) = (0f64, 0f64);
+                    for i in 0..spot.hands[p].len() {
+                        if valid[i] > 1e-9 && reach[p][i] > 0.0 {
+                            let ev = cfv[i] as f64 / valid[i] + child.put[p];
+                            let w = reach[p][i] as f64 * valid[i];
+                            n += w * ev;
+                            d += w;
+                        }
                     }
-                }
-                ev_avg[p] = if d > 1e-12 {
-                    Some((n / d) as f32)
+                    if d > 1e-12 {
+                        Some((n / d) as f32)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };

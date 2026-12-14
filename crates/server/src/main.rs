@@ -26,10 +26,12 @@ use solver::{
 
 type ApiError = (StatusCode, String);
 
+mod batch_solve;
 mod hands;
 mod multiway_api;
 mod rangelab;
 mod report_queue;
+mod save_dispatch;
 mod share;
 mod sweep;
 mod version;
@@ -145,6 +147,10 @@ struct AppState {
     hands: hands::HandsState,
     /// SHARE SOLVES: the opt-in gift of studied flops to the public pool.
     share: share::ShareState,
+    /// Live progress of the most recent async/sync postflop save (`/api/save/status`).
+    save_status: Arc<Mutex<save_dispatch::SaveStatus>>,
+    /// Sequential Batch Solve Queue (`/api/batch/*`).
+    batch: batch_solve::BatchState,
 }
 
 /// A report's per-board line summaries (see solver::report), in memory.
@@ -3559,6 +3565,12 @@ fn claim_report(state: &AppState, name: &str, total: usize) -> Result<(), ApiErr
             "My Hands is checking hands; a report can start when it ends".into(),
         ));
     }
+    if state.batch.running() {
+        return Err((
+            StatusCode::CONFLICT,
+            "a batch solve is running; a report can start when it ends".into(),
+        ));
+    }
     state.report_stop.store(false, Ordering::Relaxed);
     *r = ReportStatus {
         running: true,
@@ -5412,7 +5424,28 @@ fn sanitize_name(name: &str) -> Result<String, ApiError> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SaveRequest {
+    #[serde(default)]
     name: String,
+    /// Save format/mode: "full_gto" (default), "small_gto", "full_cfr", "small_cfr".
+    #[serde(default)]
+    mode: Option<String>,
+    /// Optional custom output file path (overrides saves/<name>.<ext>).
+    #[serde(default)]
+    path: Option<String>,
+    /// When true, runs in the background and returns immediately; poll
+    /// `GET /api/save/status` for live progress.
+    #[serde(default, rename = "async")]
+    run_async: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoadRequest {
+    #[serde(default)]
+    name: String,
+    /// Optional custom file path (`.gto` or `.cfr`, absolute or relative).
+    #[serde(default)]
+    path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -5440,6 +5473,16 @@ async fn set_positions(
     Ok(Json(serde_json::json!({ "positions": positions })))
 }
 
+async fn get_save_status(
+    State(state): State<Arc<AppState>>,
+) -> Json<save_dispatch::SaveStatus> {
+    let mut st = lock_unpoisoned(&state.save_status).clone();
+    if st.state.is_empty() {
+        st.state = "idle".to_string();
+    }
+    Json(st)
+}
+
 async fn save_solve(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SaveRequest>,
@@ -5453,7 +5496,23 @@ async fn save_solve(
             "stop the solve before saving (mid-solve saves can checkpoint stale data)".to_string(),
         ));
     }
-    let name = sanitize_name(&req.name)?;
+    let mode = save_dispatch::DispatchSaveMode::parse(req.mode.as_deref()).map_err(bad_request)?;
+    let path_str = if let Some(custom) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        custom.to_string()
+    } else {
+        let name = sanitize_name(&req.name)?;
+        let ext = mode.extension();
+        let filename = if name.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
+            name
+        } else {
+            format!("{name}.{ext}")
+        };
+        let path = saves_dir().join(filename);
+        path.to_str()
+            .ok_or_else(|| bad_request("bad path"))?
+            .to_string()
+    };
     let solver = {
         let guard = state.session.lock().unwrap();
         guard
@@ -5461,20 +5520,93 @@ async fn save_solve(
             .map(|s| s.solver.clone())
             .ok_or_else(|| bad_request("no spot built yet"))?
     };
-    let path = saves_dir().join(format!("{name}.gto"));
-    let path_str = path.to_str().unwrap().to_string();
+    // Reject overlapping saves.
+    {
+        let mut st = lock_unpoisoned(&state.save_status);
+        if st.state == "saving" {
+            return Err((
+                StatusCode::CONFLICT,
+                "a save is already in progress".to_string(),
+            ));
+        }
+        *st = save_dispatch::SaveStatus {
+            state: "saving".to_string(),
+            phase: "starting".to_string(),
+            mode: mode.as_str().to_string(),
+            path: path_str.clone(),
+            bytes_written: 0,
+            nodes_done: 0,
+            nodes_total: 0,
+            percent: 0.0,
+            elapsed_secs: 0.0,
+            error: String::new(),
+        };
+    }
     // the position names live with the session's spot request
     let positions = (state.status.lock().unwrap().spot_request.as_ref())
         .and_then(|spot| spot.positions.clone());
-    tokio::task::spawn_blocking(move || {
+
+    let save_status = state.save_status.clone();
+    let path_for_worker = path_str.clone();
+    let work = move || -> Result<u64, String> {
+        let t0 = std::time::Instant::now();
         let mut s = lock_unpoisoned(&solver);
         s.positions = positions;
-        s.save(&path_str)
-    })
-    .await
-    .map_err(|e| bad_request(e.to_string()))?
-    .map_err(bad_request)?;
-    Ok(Json(serde_json::json!({"ok": true})))
+        let res = save_dispatch::save_with_progress(&mut s, &path_for_worker, mode, |p| {
+            let mut st = lock_unpoisoned(&save_status);
+            st.phase = p.phase.to_string();
+            st.bytes_written = p.bytes_written;
+            st.nodes_done = p.nodes_done;
+            st.nodes_total = p.nodes_total;
+            st.percent = if p.nodes_total > 0 {
+                (p.nodes_done as f64 / p.nodes_total as f64 * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            st.elapsed_secs = t0.elapsed().as_secs_f64();
+        });
+        let elapsed = t0.elapsed().as_secs_f64();
+        let mut st = lock_unpoisoned(&save_status);
+        st.elapsed_secs = elapsed;
+        match &res {
+            Ok(bytes) => {
+                st.state = "done".to_string();
+                st.phase = "done".to_string();
+                st.bytes_written = *bytes;
+                st.percent = 100.0;
+                st.error.clear();
+            }
+            Err(e) => {
+                st.state = "error".to_string();
+                st.phase = "error".to_string();
+                st.error = e.clone();
+            }
+        }
+        res
+    };
+
+    if req.run_async {
+        std::thread::spawn(move || {
+            let _ = work();
+        });
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "started": true,
+            "path": path_str,
+            "mode": mode.as_str(),
+        })));
+    }
+
+    let bytes = tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| bad_request(e.to_string()))?
+        .map_err(bad_request)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "bytes": bytes,
+        "path": path_str,
+        "mode": mode.as_str(),
+    })))
 }
 
 /// Mirrors solver::save's on-disk magic so a save can be validated without
@@ -5483,6 +5615,8 @@ async fn save_solve(
 const SAVE_MAGIC: &[u8] = b"GTOSOLVE2\n";
 /// Tournament (ICM) saves.
 const SAVE_MAGIC_ICM: &[u8] = b"GTOSOLVE3\n";
+/// Compact v4 (quantized + zstd, Small or Full) saves.
+const SAVE_MAGIC_V4: &[u8] = b"GTOSOLVE4\n";
 
 /// Match the loader's known header fields before replacing a live session;
 /// unknown future fields are still ignored.
@@ -5522,7 +5656,7 @@ fn peek_save(path: &str, cap_mb: f64, storage: Storage) -> Result<Spot, String> 
     let mut r = std::io::BufReader::new(file);
     let mut magic = [0u8; 10];
     r.read_exact(&mut magic).map_err(|e| e.to_string())?;
-    if magic != SAVE_MAGIC && magic != SAVE_MAGIC_ICM {
+    if magic != SAVE_MAGIC && magic != SAVE_MAGIC_ICM && magic != SAVE_MAGIC_V4 {
         return Err("not a solver save file".to_string());
     }
     let mut header_line = Vec::new();
@@ -5557,6 +5691,12 @@ fn peek_save(path: &str, cap_mb: f64, storage: Storage) -> Result<Spot, String> 
     // session is already gone.
     solver::save::validate_locks(&spot, &header.locks)
         .map_err(|e| format!("bad lock section: {e}"))?;
+    // v4 saves store quantized/zstd payloads (and optional Small Save without river
+    // arenas); validate header + tree + locks here, and let load_with_storage
+    // stream-decode the compressed payload.
+    if magic == SAVE_MAGIC_V4 {
+        return Ok(spot);
+    }
     // Four arena sections (regrets x2, strategy x2), each length-prefixed:
     // verify the recorded lengths and the total file size, so a truncated or
     // config-mismatched save is refused BEFORE the current session is lost.
@@ -5586,46 +5726,59 @@ fn peek_save(path: &str, cap_mb: f64, storage: Storage) -> Result<Spot, String> 
 
 async fn load_solve(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<SaveRequest>,
+    Json(req): Json<LoadRequest>,
 ) -> Result<Json<TreeInfo>, ApiError> {
-    let name = sanitize_name(&req.name)?;
-    let path = saves_dir().join(format!("{name}.gto"));
-    let path_str = path
-        .to_str()
-        .ok_or_else(|| bad_request("bad path"))?
-        .to_string();
+    let path_str = if let Some(custom) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        custom.to_string()
+    } else {
+        let name = sanitize_name(&req.name)?;
+        let lower = name.to_ascii_lowercase();
+        let path = if lower.ends_with(".gto") || lower.ends_with(".cfr") {
+            saves_dir().join(&name)
+        } else {
+            let gto = saves_dir().join(format!("{name}.gto"));
+            let cfr = saves_dir().join(format!("{name}.cfr"));
+            if gto.exists() || !cfr.exists() {
+                gto
+            } else {
+                cfr
+            }
+        };
+        path.to_str()
+            .ok_or_else(|| bad_request("bad path"))?
+            .to_string()
+    };
 
-    // Validate-then-swap: fully vet the save (and enforce the same memory
-    // cap the build path enforces) BEFORE dropping the current session, so a
-    // missing/corrupt/oversized file can't destroy unsaved work. Only the
-    // probe spot (tree, no arenas) coexists with the old session; the loaded
-    // arenas are allocated after the old ones are freed.
     let storage = storage_from_env();
-    let cap_mb = mem_cap_mb() + old_arena_credit_mb(&state) + multiway_api::arena_credit_mb();
-    let probe_path = path_str.clone();
-    let probe = tokio::task::spawn_blocking(move || peek_save(&probe_path, cap_mb, storage))
-        .await
-        .map_err(|e| bad_request(e.to_string()))?
-        .map_err(bad_request)?;
-    let probe_arena_mb = probe.arena_bytes_for(storage) as f64 / 1e6;
-    // Gate on the loader's true PEAK, not the steady-state arena size:
-    // load_with_storage allocates all four arenas up front, then decodes each
-    // section through a transient vec![0f32; data_size[p]] staging buffer
-    // while the arenas are fully resident, so the peak is arenas + the larger
-    // player's section as f32 (worst under Compressed, where one section's
-    // staging is roughly half the whole arena footprint). Gating the steady
-    // state alone admits saves that thrash into swap mid-load — after the old
-    // session is already gone.
-    let staging_mb = probe.tree.data_size[0].max(probe.tree.data_size[1]) as f64 * 4.0 / 1e6;
-    let peak_mb = probe_arena_mb + staging_mb;
-    if peak_mb > cap_mb {
-        return Err(bad_request(format!(
-            "save too large to load ({probe_arena_mb:.0} MB of solver data \
-             + {staging_mb:.0} MB load staging = {peak_mb:.0} MB peak, cap {cap_mb:.0} MB); \
-             set SOLVER_MEM_MB to override"
-        )));
+    let is_cfr = save_dispatch::is_cfr_file(&path_str);
+    if is_cfr {
+        if !std::path::Path::new(&path_str).exists() {
+            return Err(bad_request(format!("file not found: {path_str}")));
+        }
+    } else {
+        // Validate-then-swap for .gto files: fully vet the save (and enforce
+        // the same memory cap the build path enforces) BEFORE dropping the
+        // current session, so a missing/corrupt/oversized file can't destroy
+        // unsaved work.
+        let cap_mb = mem_cap_mb() + old_arena_credit_mb(&state) + multiway_api::arena_credit_mb();
+        let probe_path = path_str.clone();
+        let probe = tokio::task::spawn_blocking(move || peek_save(&probe_path, cap_mb, storage))
+            .await
+            .map_err(|e| bad_request(e.to_string()))?
+            .map_err(bad_request)?;
+        let probe_arena_mb = probe.arena_bytes_for(storage) as f64 / 1e6;
+        let staging_mb = probe.tree.data_size[0].max(probe.tree.data_size[1]) as f64 * 4.0 / 1e6;
+        let peak_mb = probe_arena_mb + staging_mb;
+        if peak_mb > cap_mb {
+            return Err(bad_request(format!(
+                "save too large to load ({probe_arena_mb:.0} MB of solver data \
+                 + {staging_mb:.0} MB load staging = {peak_mb:.0} MB peak, cap {cap_mb:.0} MB); \
+                 set SOLVER_MEM_MB to override"
+            )));
+        }
+        drop(probe);
     }
-    drop(probe); // free the probe tree before the real load rebuilds it
 
     // The save is vetted: now stop any running solve and drop the old
     // session (a disk race between the peek and this load remains possible
@@ -5638,10 +5791,11 @@ async fn load_solve(
     })
     .await
     .map_err(|e| bad_request(e.to_string()))?;
-    let solver = tokio::task::spawn_blocking(move || Solver::load_with_storage(&path_str, storage))
-        .await
-        .map_err(|e| bad_request(e.to_string()))?
-        .map_err(bad_request)?;
+    let (solver, _is_small_save) =
+        tokio::task::spawn_blocking(move || save_dispatch::load_any(&path_str, storage))
+            .await
+            .map_err(|e| bad_request(e.to_string()))?
+            .map_err(bad_request)?;
 
     let spot = &solver.spot;
     let info = tree_info(spot, solver.arena_bytes() as f64 / 1e6);
@@ -5718,6 +5872,8 @@ async fn list_saves() -> Json<Vec<String>> {
             if let Some(name) = e.file_name().to_str() {
                 if let Some(stem) = name.strip_suffix(".gto") {
                     names.push(stem.to_string());
+                } else if name.to_ascii_lowercase().ends_with(".cfr") {
+                    names.push(name.to_string());
                 }
             }
         }
@@ -5829,6 +5985,8 @@ async fn main() {
         why: Default::default(),
         hands: Default::default(),
         share: Default::default(),
+        save_status: Arc::new(Mutex::new(save_dispatch::SaveStatus::idle())),
+        batch: Default::default(),
     });
     share::start(state.clone());
 
@@ -5889,8 +6047,12 @@ async fn main() {
         .route("/api/runouts", post(runouts))
         .route("/api/range/parse", post(parse_range))
         .route("/api/save", post(save_solve))
+        .route("/api/save/status", get(get_save_status))
         .route("/api/load", post(load_solve))
         .route("/api/saves", get(list_saves))
+        .route("/api/batch/start", post(batch_solve::start))
+        .route("/api/batch/status", get(batch_solve::status))
+        .route("/api/batch/stop", post(batch_solve::stop))
         .route("/api/presets", get(get_presets))
         .route("/api/preflop/spot", post(pf_build))
         .route("/api/preflop/estimate", post(pf_estimate))

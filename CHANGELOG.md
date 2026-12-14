@@ -2,6 +2,15 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.43.0 - 2026-12-14
+
+- **PioSOLVER 3 `.cfr` saving and loading.** Postflop solves can now be saved as Small (no river) or Full `.cfr` files that open directly in PioViewer 3 / PioSOLVER 3, and existing `.cfr` files can be loaded back into GTOpen from `saves/` or any folder path on your computer.
+- **Much smaller `.gto` saves and instant on-demand river play.** Native `.gto` saves are now compressed and compact (both Full and Small without rivers). When you open a Small save in Browse and click a river card, GTOpen solves that single river on the fly in a fraction of a second and caches it.
+- **Live save progress.** Saving a postflop tree now runs in the background with a progress bar, phase, megabytes written, and completion notice, plus a format selector right beside the Save button.
+- **Save and load Postflop Setup configs as JSON.** Export or import your ranges, board, pot, stack, rake, bet sizes, and ICM setup as a `.json` file at any time, without needing to build or solve the tree first.
+- **Batch Solve Queue.** Solve a pasted list of flops (Pio weights like `AsKd7c:1.0` are stripped automatically) or a built-in 47-, 95-, or 184-flop subset one by one, saving each flop as `.cfr` or `.gto` to any output folder and skipping finished flops if you resume later.
+- This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
+
 ## 1.42.0 - 2026-12-12
 
 - Postflop solves too big for your graphics card's memory now still run on the graphics card, a part at a time, instead of dropping to the much slower CPU. Trees about one and a half to two times bigger than before fit this way. There is nothing to set: GTOpen picks it by itself.

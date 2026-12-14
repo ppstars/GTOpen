@@ -118,6 +118,18 @@ pub struct Solver {
     pub use_isomorphism: bool,
     /// Non-representative branches hold stale data until symmetrize() runs.
     sym_dirty: bool,
+    /// True when loaded from a Small Save (river action arenas omitted; rivers
+    /// are re-solved on demand via `river_solve`).
+    pub is_small_save: bool,
+    /// Precomputed counterfactual value vectors `[cfv_oop, cfv_ip]` at
+    /// Turn->River chance nodes (indexed by chance `node_idx`), populated by
+    /// GTOpen Small Saves so Flop/Turn queries show exact EVs without river
+    /// arenas. `None` when not a small save or loaded from a format without
+    /// turn-leaf EVs (e.g. Pio `.cfr` Small Save).
+    pub turn_leaf_evs: Option<Arc<std::collections::HashMap<u32, [Vec<f32>; 2]>>>,
+    /// Thread-safe LRU cache of on-demand re-solved single-river subgames,
+    /// keyed by `(turn_chance_node_idx, river_card)`.
+    pub(crate) river_cache: Arc<crate::river_solve::RiverCache>,
     #[cfg(test)]
     traversal_visits: std::sync::atomic::AtomicUsize,
 }
@@ -226,6 +238,9 @@ impl Solver {
             average_epoch: 0,
             use_isomorphism: true,
             sym_dirty: false,
+            is_small_save: false,
+            turn_leaf_evs: None,
+            river_cache: Arc::new(crate::river_solve::RiverCache::new()),
             #[cfg(test)]
             traversal_visits: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -264,6 +279,9 @@ impl Solver {
             average_epoch: self.average_epoch,
             use_isomorphism: self.use_isomorphism,
             sym_dirty: self.sym_dirty,
+            is_small_save: self.is_small_save,
+            turn_leaf_evs: self.turn_leaf_evs.clone(),
+            river_cache: Arc::new(crate::river_solve::RiverCache::new()),
             #[cfg(test)]
             traversal_visits: std::sync::atomic::AtomicUsize::new(0),
         })

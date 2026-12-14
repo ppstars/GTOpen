@@ -19,6 +19,10 @@ import { initVersion } from './version.js';
 import { initShare, SHARE_LEVEL } from './share.js';
 import { cleanPositions, tabLabel, withPositions } from './positions.js';
 import { startTab, DEFAULT_TAB, TAB_STORE } from './start_tab.js';
+import { exportTreeConfig, parseTreeConfig, defaultTreeConfigFilename } from './tree_config.js';
+import {
+  parseFlopList, formatBytes, formatDuration, formatEta, defaultOutputDir, buildBatchRequest,
+} from './batch_solve.js';
 
 const $ = id => document.getElementById(id);
 initTooltips();
@@ -1420,27 +1424,91 @@ refreshSaves();
 // stays authoritative (it sanitizes again).
 const sanitizeSaveName = s => String(s).replace(/[^\p{L}\p{N} ._-]/gu, '').trim();
 
+let savePollTimer = null;
+
+function renderSaveProgress(st) {
+  const box = $('save-progress');
+  const bar = $('save-progress-bar');
+  const txt = $('save-progress-text');
+  if (!box || !bar || !txt) return;
+  if (!st || st.state === 'idle') {
+    box.classList.add('hidden');
+    box.classList.remove('error');
+    return;
+  }
+  box.classList.remove('hidden');
+  box.classList.toggle('error', st.state === 'error');
+  const pct = st.state === 'done' ? 100 : Math.max(0, Math.min(100, Number(st.percent) || 0));
+  bar.style.width = `${pct.toFixed(1)}%`;
+  const mb = formatBytes(st.bytes_written || 0);
+  const secs = (Number(st.elapsed_secs) || 0).toFixed(1);
+  if (st.state === 'saving') {
+    const nodes = st.nodes_total ? ` · ${st.nodes_done.toLocaleString()}/${st.nodes_total.toLocaleString()} nodes` : '';
+    txt.textContent = `Saving (${st.phase || 'writing'}) · ${pct.toFixed(0)}% · ${mb}${nodes} · ${secs}s`;
+  } else if (st.state === 'done') {
+    txt.textContent = `Saved ${st.path || ''} (${mb} in ${secs}s)`;
+  } else if (st.state === 'error') {
+    txt.textContent = `Save failed: ${st.error || 'unknown error'}`;
+  }
+}
+
+async function pollSaveProgress() {
+  clearTimeout(savePollTimer);
+  try {
+    const st = await api.saveStatus();
+    renderSaveProgress(st);
+    if (st.state === 'saving') {
+      savePollTimer = setTimeout(pollSaveProgress, 150);
+      return;
+    }
+    $('btn-save').disabled = false;
+    if (st.state === 'done') {
+      clearError();
+      state.saved = true;
+      toast(`Saved ${formatBytes(st.bytes_written || 0)}`);
+      refreshSaves();
+    } else if (st.state === 'error') {
+      reportError(new Error(st.error || 'save failed'), saveSolve);
+    }
+  } catch (e) {
+    $('btn-save').disabled = false;
+    reportError(e, saveSolve);
+  }
+}
+
 async function saveSolve() {
   const name = sanitizeSaveName($('save-name').value);
   if (!name) return reportError(new Error('enter a save name (letters, digits, - _ . space)'));
+  const mode = $('save-mode')?.value || 'full_gto';
+  const ext = mode.endsWith('_cfr') ? '.cfr' : '';
+  const checkName = ext && !name.toLowerCase().endsWith('.cfr') ? `${name}.cfr` : name;
   // two-player and three-player saves are kept apart, so only a save of the
   // loaded spot's kind can be overwritten
-  if (savedSolves.some(sv => sv.name === name && sv.players === spotPlayers()) &&
-      !confirm(`"${name}" already exists — overwrite it?`)) return;
+  if (savedSolves.some(sv => (sv.name === name || sv.name === checkName) && sv.players === spotPlayers()) &&
+      !confirm(`"${checkName}" already exists — overwrite it?`)) return;
   try {
-    await api.save(name);
+    if (spotPlayers() === 3) {
+      await api.save(name);
+      clearError();
+      state.saved = true;
+      toast('saved');
+      refreshSaves();
+      return;
+    }
+    $('btn-save').disabled = true;
+    renderSaveProgress({ state: 'saving', phase: 'starting', percent: 0, bytes_written: 0, elapsed_secs: 0 });
+    await api.save(name, { mode, async: true });
     clearError();
-    state.saved = true;
-    toast('saved');
-    refreshSaves();
-  } catch (e) { reportError(e, saveSolve); }
+    pollSaveProgress();
+  } catch (e) {
+    $('btn-save').disabled = false;
+    renderSaveProgress({ state: 'error', error: normalizeError(e).message });
+    reportError(e, saveSolve);
+  }
 }
 $('btn-save').addEventListener('click', saveSolve);
 
-async function loadSolve() {
-  const pick = savedSolves[+$('load-select').value];
-  if ($('load-select').value === '' || !pick) return reportError(new Error('pick a save'));
-  const name = pick.name;
+async function loadSolveInternal({ name = null, players = 2, customPath = null }) {
   // a running solve is stopped and dropped by the session swap — confirm it
   // (state.solved is false mid-run, so the unsaved check below can't fire)
   if (state.running &&
@@ -1457,7 +1525,7 @@ async function loadSolve() {
     }
   }
   try {
-    await api.load(name, pick.players);
+    await api.load(name, players, customPath);
     clearError();
     state.built = true; state.solved = true;
     state.running = false; // the loaded session is settled, not running
@@ -1482,9 +1550,260 @@ async function loadSolve() {
     } catch (e) { reportError(e, null, 'SETUP not updated'); }
     toast('loaded — go to BROWSE');
     pollStatus(); // also refreshes the memory line under SOLVE from the new session
-  } catch (e) { reportError(e, loadSolve); }
+  } catch (e) { reportError(e); }
+}
+
+async function loadSolve() {
+  const pick = savedSolves[+$('load-select').value];
+  if ($('load-select').value === '' || !pick) return reportError(new Error('pick a save'));
+  await loadSolveInternal({ name: pick.name, players: pick.players });
 }
 $('btn-load').addEventListener('click', loadSolve);
+
+$('btn-load-path')?.addEventListener('click', async () => {
+  const p = ($('load-path-input')?.value || '').trim();
+  if (!p) return reportError(new Error('enter a .cfr or .gto file path'));
+  await loadSolveInternal({ customPath: p, players: 2 });
+});
+
+// ---------------------------------------------------------------------------
+// Tree Config JSON Export / Import (works at any time before Build/Solve)
+// ---------------------------------------------------------------------------
+
+function readCurrentSetupFormForConfig() {
+  let icm = null;
+  try { icm = postflopIcm.request(); } catch { icm = null; }
+  if (setupPlayers === 3) {
+    return {
+      players: 3,
+      board: state.board,
+      seats: seatNames(),
+      ranges: [0, 1, 2].map(i => editor.textFor(THREE_SLOT + i)),
+      starting_pot: +$('cfg-pot').value,
+      stacks: [0, 1, 2].map(i => +$(`cfg-stack-${i}`).value),
+      rake_pct: +$('cfg-rake').value,
+      rake_cap: +$('cfg-rakecap').value,
+      allin_threshold: +$('cfg-allinthr').value,
+      add_allin: $('cfg-addallin').checked,
+      max_raises: +$('cfg-maxraises').value,
+      sizes: collectSizes('all').map(({ bet, raise }) => ({ bet, raise })),
+      icm,
+    };
+  }
+  return {
+    players: 2,
+    board: state.board,
+    positions: positionNames(),
+    range_oop: editor.textFor(0),
+    range_ip: editor.textFor(1),
+    starting_pot: +$('cfg-pot').value,
+    effective_stack: +$('cfg-stack').value,
+    rake_pct: +$('cfg-rake').value,
+    rake_cap: +$('cfg-rakecap').value,
+    allin_threshold: +$('cfg-allinthr').value,
+    add_allin: $('cfg-addallin').checked,
+    max_raises: 10,
+    oop: collectSizes('oop'),
+    ip: collectSizes('ip'),
+    icm,
+  };
+}
+
+$('btn-export-cfg')?.addEventListener('click', () => {
+  try {
+    const cfg = exportTreeConfig(readCurrentSetupFormForConfig());
+    const blob = new Blob([JSON.stringify(cfg, null, 2) + '\n'], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = defaultTreeConfigFilename(cfg);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast(`Exported ${a.download}`);
+  } catch (e) { reportError(e); }
+});
+
+$('btn-import-cfg')?.addEventListener('click', () => {
+  const input = $('import-cfg-file');
+  if (!input) return;
+  input.value = '';
+  input.click();
+});
+
+$('import-cfg-file')?.addEventListener('change', async ev => {
+  const file = ev.target.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const cfg = parseTreeConfig(text);
+    // Clear board explicitly when imported config has no board
+    if (!cfg.board) {
+      state.board = [];
+      renderBoardInput();
+      renderDeckPicker();
+    }
+    await applySpotToSetup(cfg, { ranges: true });
+    clearError();
+    toast(`Imported ${file.name}`);
+  } catch (e) { reportError(e); }
+});
+
+// ---------------------------------------------------------------------------
+// Batch Solve Queue
+// ---------------------------------------------------------------------------
+
+let batchPollTimer = null;
+
+function updateBatchSubsetVisibility() {
+  const subset = $('batch-subset')?.value || 'custom';
+  $('batch-flops-wrap')?.classList.toggle('hidden', subset !== 'custom');
+}
+$('batch-subset')?.addEventListener('change', updateBatchSubsetVisibility);
+updateBatchSubsetVisibility();
+
+function updateBatchFlopHint() {
+  const hint = $('batch-flops-hint');
+  if (!hint) return;
+  const parsed = parseFlopList($('batch-flops')?.value || '');
+  if (!parsed.flops.length && !parsed.invalid.length) {
+    hint.textContent = '';
+    return;
+  }
+  const parts = [`${parsed.flops.length} valid flop${parsed.flops.length === 1 ? '' : 's'}`];
+  if (parsed.duplicates) parts.push(`${parsed.duplicates} duplicate${parsed.duplicates === 1 ? '' : 's'} ignored`);
+  if (parsed.invalid.length) parts.push(`invalid: ${parsed.invalid.slice(0, 5).join(', ')}`);
+  hint.textContent = parts.join(' · ');
+}
+$('batch-flops')?.addEventListener('input', updateBatchFlopHint);
+
+function renderBatchStatus(st) {
+  const box = $('batch-status-box');
+  const bar = $('batch-bar');
+  const summary = $('batch-summary');
+  const list = $('batch-items');
+  const btnStart = $('btn-batch-start');
+  const btnStop = $('btn-batch-stop');
+  if (!box || !st || !st.total) return;
+
+  box.classList.remove('hidden');
+  if (btnStart) btnStart.disabled = !!st.running;
+  if (btnStop) {
+    btnStop.classList.toggle('hidden', !st.running);
+    btnStop.disabled = !!st.stopping;
+    btnStop.textContent = st.stopping ? 'STOPPING…' : 'STOP BATCH';
+  }
+  const pct = st.total ? (st.done / st.total) * 100 : 0;
+  if (bar) bar.style.width = `${pct.toFixed(1)}%`;
+
+  const elapsed = formatDuration(st.elapsed_secs || 0);
+  const eta = st.running ? formatEta(st.elapsed_secs || 0, st.done - (st.skipped || 0), st.total - (st.skipped || 0)) : '';
+  const cur = st.running && st.current_flop
+    ? `${st.current_flop} (${st.current_phase}${st.current_iter ? ` · it ${st.current_iter} · ${st.current_exploit_pct.toFixed(2)}%` : ''})`
+    : st.current_phase;
+  const parts = [
+    `${st.done}/${st.total}`,
+    cur,
+    st.skipped ? `${st.skipped} skipped` : null,
+    st.failed ? `${st.failed} failed` : null,
+    elapsed,
+    eta && eta !== '—' ? eta : null,
+    st.output_dir ? `→ ${st.output_dir}` : null,
+  ].filter(Boolean);
+  if (summary) summary.textContent = parts.join(' · ');
+
+  if (list && Array.isArray(st.items)) {
+    list.innerHTML = '';
+    for (const item of st.items) {
+      const row = document.createElement('div');
+      row.className = `batch-item st-${item.status}`;
+      const detail = item.status === 'done'
+        ? `it ${item.iterations} · ${item.exploit_pct.toFixed(2)}% · ${formatBytes(item.bytes)} · ${formatDuration(item.seconds)}${item.engine ? ` (${item.engine})` : ''}`
+        : item.status === 'skipped'
+          ? `exists (${formatBytes(item.bytes)})`
+          : item.status === 'failed'
+            ? item.error
+            : item.status === 'solving' && item.iterations
+              ? `it ${item.iterations} · ${item.exploit_pct.toFixed(2)}%`
+              : '';
+      row.innerHTML = `<span><b>${item.flop}</b> <span class="dim">${detail}</span></span><span class="b-st">${item.status}</span>`;
+      list.appendChild(row);
+    }
+  }
+}
+
+async function pollBatchStatus() {
+  clearTimeout(batchPollTimer);
+  try {
+    const st = await api.batchStatus();
+    if (st && st.total) renderBatchStatus(st);
+    if (st && st.running) {
+      batchPollTimer = setTimeout(pollBatchStatus, 500);
+    } else if (st && st.total && st.current_phase === 'done') {
+      refreshSaves();
+    }
+  } catch { /* ignore transient poll errors */ }
+}
+
+$('btn-batch-start')?.addEventListener('click', async () => {
+  try {
+    // Build a 2-player SpotRequest from the Setup form (board is overridden per flop)
+    const form = readCurrentSetupFormForConfig();
+    if (form.players === 3) {
+      return reportError(new Error('Batch Solve supports 2-player (heads-up) spots only'));
+    }
+    const spot = {
+      board: 'AhKs2d',
+      range_oop: form.range_oop,
+      range_ip: form.range_ip,
+      starting_pot: form.starting_pot,
+      effective_stack: form.effective_stack,
+      rake_pct: form.rake_pct,
+      rake_cap: form.rake_cap,
+      allin_threshold: allinThresholdRequest(form.allin_threshold),
+      add_allin: form.add_allin,
+      max_raises: form.max_raises,
+      oop: form.oop,
+      ip: form.ip,
+      ...(form.icm ? { icm: form.icm } : {}),
+      ...(serverKeepsPositions && form.positions ? { positions: form.positions } : {}),
+    };
+    const req = buildBatchRequest({
+      name: $('batch-name')?.value || 'batch',
+      subset: $('batch-subset')?.value || 'custom',
+      flopsText: $('batch-flops')?.value || '',
+      outputDir: $('batch-outdir')?.value || '',
+      saveMode: $('batch-mode')?.value || 'small_cfr',
+      targetExploit: +($('batch-target')?.value || 0.3),
+      maxIterations: +($('batch-iters')?.value || 500),
+      skipExisting: !!$('batch-skip')?.checked,
+      spot,
+    });
+    await api.batchStart(req);
+    clearError();
+    toast(`Batch started (${req.subset || req.flops.length} flops → ${req.output_dir})`);
+    pollBatchStatus();
+  } catch (e) { reportError(e); }
+});
+
+$('btn-batch-stop')?.addEventListener('click', async () => {
+  try {
+    await api.batchStop();
+    toast('Stopping batch after current step…');
+    pollBatchStatus();
+  } catch (e) { reportError(e); }
+});
+
+// Resume polling if a batch or save is already running on page reload
+pollBatchStatus();
+api.saveStatus().then(st => {
+  if (st && st.state === 'saving') {
+    $('btn-save').disabled = true;
+    renderSaveProgress(st);
+    pollSaveProgress();
+  }
+}).catch(() => {});
 
 // ---------------------------------------------------------------------------
 // Browser

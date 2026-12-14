@@ -205,13 +205,25 @@ export const api = {
   runouts: path => req('POST', '/api/runouts', { path }),
   parseRange: text => req('POST', '/api/range/parse', { text }),
   presets: () => req('GET', '/api/presets'),
-  save: name => req('POST', mw() ? '/api/mw/save' : '/api/save', { name }),
+  save: (name, opts = {}) => mw()
+    ? req('POST', '/api/mw/save', { name })
+    : req('POST', '/api/save', {
+        name,
+        ...(opts.mode ? { mode: opts.mode } : {}),
+        ...(opts.path ? { path: opts.path } : {}),
+        ...(opts.async ? { async: true } : {}),
+      }),
+  saveStatus: () => req('GET', '/api/save/status'),
   /** Load a saved solve; `n` is how many players it has (from `saves`). */
-  async load(name, n = 2) {
-    const out = await req('POST', n === 3 ? '/api/mw/load' : '/api/load', { name });
+  async load(name, n = 2, customPath = null) {
+    const body = customPath ? { path: customPath } : { name };
+    const out = await req('POST', n === 3 ? '/api/mw/load' : '/api/load', body);
     setSpotPlayers(n);
     return out;
   },
+  batchStart: body => req('POST', '/api/batch/start', body),
+  batchStatus: () => req('GET', '/api/batch/status'),
+  batchStop: () => req('POST', '/api/batch/stop'),
   /** Every saved solve, both kinds: [{ name, players }]. */
   async saves() {
     const [two, three] = await Promise.all([
