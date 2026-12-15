@@ -388,14 +388,31 @@ impl Spot {
     /// Indices into suit_perms that fix every dealt card (the stabilizer of
     /// the cards revealed so far).
     pub fn perms_fixing(&self, dealt: &Dealt) -> Vec<usize> {
-        self.suit_perms
-            .iter()
-            .enumerate()
-            .filter(|(_, pm)| {
-                (0..dealt.len as usize).all(|i| permute_card(dealt.cards[i], pm) == dealt.cards[i])
-            })
-            .map(|(k, _)| k)
-            .collect()
+        let (buf, len) = self.perms_fixing_buf(dealt);
+        buf[..len].to_vec()
+    }
+
+    /// Stack-allocated version of [`Spot::perms_fixing`] for hot traversal
+    /// paths (the 4-suit symmetry group has at most 24 elements).
+    #[inline]
+    pub fn perms_fixing_buf(&self, dealt: &Dealt) -> ([usize; 24], usize) {
+        let mut out = [0usize; 24];
+        let mut len = 0usize;
+        let dlen = dealt.len as usize;
+        for (k, pm) in self.suit_perms.iter().enumerate() {
+            let mut fixes = true;
+            for i in 0..dlen {
+                if permute_card(dealt.cards[i], pm) != dealt.cards[i] {
+                    fixes = false;
+                    break;
+                }
+            }
+            if fixes {
+                out[len] = k;
+                len += 1;
+            }
+        }
+        (out, len)
     }
 
     /// Estimated memory for solver arenas, in bytes (f32 storage).
@@ -577,23 +594,36 @@ pub fn fold_cfv(
     amount: f32,
     out: &mut [f32],
 ) {
+    debug_assert_eq!(hands_opp.len(), reach_opp.len());
+    debug_assert_eq!(hands_me.len(), same_combo_me.len());
+    debug_assert_eq!(hands_me.len(), out.len());
     let mut t = 0f64;
     let mut s = [0f64; 52];
-    for (j, h) in hands_opp.iter().enumerate() {
-        let r = reach_opp[j] as f64;
-        t += r;
-        s[h.c1 as usize] += r;
-        s[h.c2 as usize] += r;
+    for (&r_f32, h) in reach_opp.iter().zip(hands_opp) {
+        if r_f32 != 0.0 {
+            let r = r_f32 as f64;
+            t += r;
+            unsafe {
+                *s.get_unchecked_mut(h.c1 as usize) += r;
+                *s.get_unchecked_mut(h.c2 as usize) += r;
+            }
+        }
     }
-    for (i, h) in hands_me.iter().enumerate() {
-        let same = same_combo_me[i];
-        let same_r = if same != SENTINEL {
-            reach_opp[same as usize]
-        } else {
-            0.0
-        };
-        let valid = (t - s[h.c1 as usize] - s[h.c2 as usize]) as f32 + same_r;
-        out[i] = amount * valid;
+    if t == 0.0 {
+        return;
+    }
+    for ((o, h), &same) in out.iter_mut().zip(hands_me).zip(same_combo_me) {
+        unsafe {
+            let same_r = if same != SENTINEL {
+                *reach_opp.get_unchecked(same as usize)
+            } else {
+                0.0
+            };
+            let valid = (t - *s.get_unchecked(h.c1 as usize) - *s.get_unchecked(h.c2 as usize))
+                as f32
+                + same_r;
+            *o = amount * valid;
+        }
     }
 }
 
@@ -614,36 +644,108 @@ pub fn showdown_cfv(
 ) {
     let mine = &eval.sorted[me];
     let opps = &eval.sorted[1 - me];
+    let n_opps = opps.len();
+
+    // Fast 2-pass path when tie payoff is zero (all rake-free chip-EV pots):
+    // skips full opponent reach sum, same_combo lookup, and tie computation.
+    if tie == 0.0 {
+        // Pass 1 (ascending): strictly weaker opponent reach.
+        {
+            let mut t = 0f64;
+            let mut s = [0f64; 52];
+            let mut j = 0usize;
+            for &(stren, i) in mine {
+                unsafe {
+                    while j < n_opps && opps.get_unchecked(j).0 < stren {
+                        let jj = opps.get_unchecked(j).1 as usize;
+                        let r_f32 = *reach_opp.get_unchecked(jj);
+                        if r_f32 != 0.0 {
+                            let r = r_f32 as f64;
+                            let h = hands_opp.get_unchecked(jj);
+                            t += r;
+                            *s.get_unchecked_mut(h.c1 as usize) += r;
+                            *s.get_unchecked_mut(h.c2 as usize) += r;
+                        }
+                        j += 1;
+                    }
+                    let h = hands_me.get_unchecked(i as usize);
+                    let lo = (t - *s.get_unchecked(h.c1 as usize) - *s.get_unchecked(h.c2 as usize))
+                        as f32;
+                    *out.get_unchecked_mut(i as usize) = win * lo;
+                }
+            }
+        }
+        // Pass 2 (descending): strictly stronger opponent reach.
+        {
+            let mut t = 0f64;
+            let mut s = [0f64; 52];
+            let mut j = n_opps;
+            for &(stren, i) in mine.iter().rev() {
+                unsafe {
+                    while j > 0 && opps.get_unchecked(j - 1).0 > stren {
+                        j -= 1;
+                        let jj = opps.get_unchecked(j).1 as usize;
+                        let r_f32 = *reach_opp.get_unchecked(jj);
+                        if r_f32 != 0.0 {
+                            let r = r_f32 as f64;
+                            let h = hands_opp.get_unchecked(jj);
+                            t += r;
+                            *s.get_unchecked_mut(h.c1 as usize) += r;
+                            *s.get_unchecked_mut(h.c2 as usize) += r;
+                        }
+                    }
+                    let h = hands_me.get_unchecked(i as usize);
+                    let higher =
+                        (t - *s.get_unchecked(h.c1 as usize) - *s.get_unchecked(h.c2 as usize))
+                            as f32;
+                    *out.get_unchecked_mut(i as usize) += lose * higher;
+                }
+            }
+        }
+        return;
+    }
 
     let mut t_all = 0f64;
     let mut s_all = [0f64; 52];
     for &(_, j) in opps {
-        let r = reach_opp[j as usize] as f64;
-        let h = &hands_opp[j as usize];
-        t_all += r;
-        s_all[h.c1 as usize] += r;
-        s_all[h.c2 as usize] += r;
+        unsafe {
+            let r_f32 = *reach_opp.get_unchecked(j as usize);
+            if r_f32 != 0.0 {
+                let r = r_f32 as f64;
+                let h = hands_opp.get_unchecked(j as usize);
+                t_all += r;
+                *s_all.get_unchecked_mut(h.c1 as usize) += r;
+                *s_all.get_unchecked_mut(h.c2 as usize) += r;
+            }
+        }
+    }
+    if t_all == 0.0 {
+        return;
     }
 
     // Pass 1 (ascending): strictly weaker opponent reach for each of my hands.
-    // Each valid hand appears once in mine. Its output slot can hold the
-    // intermediate lower mass until the reverse pass overwrites that slot.
     {
         let mut t = 0f64;
         let mut s = [0f64; 52];
         let mut j = 0usize;
         for &(stren, i) in mine {
-            while j < opps.len() && opps[j].0 < stren {
-                let jj = opps[j].1 as usize;
-                let r = reach_opp[jj] as f64;
-                let h = &hands_opp[jj];
-                t += r;
-                s[h.c1 as usize] += r;
-                s[h.c2 as usize] += r;
-                j += 1;
+            unsafe {
+                while j < n_opps && opps.get_unchecked(j).0 < stren {
+                    let jj = opps.get_unchecked(j).1 as usize;
+                    let r_f32 = *reach_opp.get_unchecked(jj);
+                    if r_f32 != 0.0 {
+                        let r = r_f32 as f64;
+                        let h = hands_opp.get_unchecked(jj);
+                        t += r;
+                        *s.get_unchecked_mut(h.c1 as usize) += r;
+                        *s.get_unchecked_mut(h.c2 as usize) += r;
+                    }
+                    j += 1;
+                }
+                let h = hands_me.get_unchecked(i as usize);
+                *out.get_unchecked_mut(i as usize) =
+                    (t - *s.get_unchecked(h.c1 as usize) - *s.get_unchecked(h.c2 as usize)) as f32;
             }
-            let h = &hands_me[i as usize];
-            out[i as usize] = (t - s[h.c1 as usize] - s[h.c2 as usize]) as f32;
         }
     }
 
@@ -651,30 +753,38 @@ pub fn showdown_cfv(
     {
         let mut t = 0f64;
         let mut s = [0f64; 52];
-        let mut j = opps.len();
-        for k in (0..mine.len()).rev() {
-            let (stren, i) = mine[k];
-            while j > 0 && opps[j - 1].0 > stren {
-                j -= 1;
-                let jj = opps[j].1 as usize;
-                let r = reach_opp[jj] as f64;
-                let h = &hands_opp[jj];
-                t += r;
-                s[h.c1 as usize] += r;
-                s[h.c2 as usize] += r;
+        let mut j = n_opps;
+        for &(stren, i) in mine.iter().rev() {
+            unsafe {
+                while j > 0 && opps.get_unchecked(j - 1).0 > stren {
+                    j -= 1;
+                    let jj = opps.get_unchecked(j).1 as usize;
+                    let r_f32 = *reach_opp.get_unchecked(jj);
+                    if r_f32 != 0.0 {
+                        let r = r_f32 as f64;
+                        let h = hands_opp.get_unchecked(jj);
+                        t += r;
+                        *s.get_unchecked_mut(h.c1 as usize) += r;
+                        *s.get_unchecked_mut(h.c2 as usize) += r;
+                    }
+                }
+                let h = hands_me.get_unchecked(i as usize);
+                let higher = (t - *s.get_unchecked(h.c1 as usize) - *s.get_unchecked(h.c2 as usize))
+                    as f32;
+                let same = *same_combo_me.get_unchecked(i as usize);
+                let same_r = if same != SENTINEL {
+                    *reach_opp.get_unchecked(same as usize)
+                } else {
+                    0.0
+                };
+                let valid = (t_all
+                    - *s_all.get_unchecked(h.c1 as usize)
+                    - *s_all.get_unchecked(h.c2 as usize)) as f32
+                    + same_r;
+                let lo = *out.get_unchecked(i as usize);
+                let ti = valid - lo - higher;
+                *out.get_unchecked_mut(i as usize) = win * lo + lose * higher + tie * ti;
             }
-            let h = &hands_me[i as usize];
-            let higher = (t - s[h.c1 as usize] - s[h.c2 as usize]) as f32;
-            let same = same_combo_me[i as usize];
-            let same_r = if same != SENTINEL {
-                reach_opp[same as usize]
-            } else {
-                0.0
-            };
-            let valid = (t_all - s_all[h.c1 as usize] - s_all[h.c2 as usize]) as f32 + same_r;
-            let lo = out[i as usize];
-            let ti = valid - lo - higher;
-            out[i as usize] = win * lo + lose * higher + tie * ti;
         }
     }
 }

@@ -1,68 +1,34 @@
-//! Thread-local pool of f32 scratch buffers. CFR traversal needs a handful of
-//! short-lived per-node vectors on every node visit across many threads;
-//! pooling them removes the per-visit malloc/free entirely.
+//! Lightweight f32 scratch buffers for CFR and best-response traversals.
+//!
+//! Previously backed by a `thread_local!` pool (`RefCell<Vec<Vec<f32>>>`), which
+//! serialized multi-threaded CPU traversals on `x86_64-pc-windows-gnu` (the
+//! MinGW/winpthreads TLS destructor path contends on a global lock under heavy
+//! per-node acquire/drop traffic). The crate uses `mimalloc` as its global
+//! allocator, whose per-thread free lists are lock-free and faster even on 1
+//! thread while scaling cleanly to 16+ threads.
 
-use std::cell::RefCell;
-
-const MAX_POOLED: usize = 64;
-
-thread_local! {
-    static POOL: RefCell<Vec<Vec<f32>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// A pooled f32 buffer. Returns to the dropping thread's pool on drop, so
-/// buffers may migrate between rayon workers without issue.
-///
-/// Pooled vectors only ever grow (high-water mark) and growth is
-/// zero-initialized, so handing out `for_overwrite` views of stale contents
-/// is safe — just not zeroed.
+/// A scratch f32 buffer backed by the global allocator (`mimalloc`).
 pub struct Buf {
     v: Vec<f32>,
-    len: usize,
 }
 
 impl Buf {
     #[inline]
-    fn acquire(len: usize) -> Vec<f32> {
-        let mut v = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
-        if v.len() < len {
-            v.resize(len, 0.0);
-        }
-        v
-    }
-
-    #[inline]
     pub fn zeroed(len: usize) -> Buf {
-        Buf::filled(len, 0.0)
+        Buf { v: vec![0.0; len] }
     }
 
     #[inline]
     pub fn filled(len: usize, value: f32) -> Buf {
-        let mut v = Buf::acquire(len);
-        v[..len].fill(value);
-        Buf { v, len }
-    }
-
-    /// Contents are arbitrary (stale) — caller must fully overwrite before
-    /// reading.
-    #[inline]
-    pub fn for_overwrite(len: usize) -> Buf {
         Buf {
-            v: Buf::acquire(len),
-            len,
+            v: vec![value; len],
         }
     }
-}
 
-impl Drop for Buf {
-    fn drop(&mut self) {
-        let v = std::mem::take(&mut self.v);
-        POOL.with(|p| {
-            let mut p = p.borrow_mut();
-            if p.len() < MAX_POOLED {
-                p.push(v);
-            }
-        });
+    /// Contents are arbitrary — caller must overwrite before reading.
+    #[inline]
+    pub fn for_overwrite(len: usize) -> Buf {
+        Buf { v: vec![0.0; len] }
     }
 }
 
@@ -70,13 +36,13 @@ impl std::ops::Deref for Buf {
     type Target = [f32];
     #[inline(always)]
     fn deref(&self) -> &[f32] {
-        &self.v[..self.len]
+        &self.v
     }
 }
 
 impl std::ops::DerefMut for Buf {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut [f32] {
-        &mut self.v[..self.len]
+        &mut self.v
     }
 }

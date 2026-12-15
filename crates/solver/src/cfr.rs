@@ -468,6 +468,9 @@ impl Solver {
     /// point locks still do.
     #[inline]
     pub(crate) fn lock_view(&self, node_idx: u32, free: bool) -> Option<&Vec<f32>> {
+        if self.locks.is_empty() {
+            return None;
+        }
         let lock = self.locks.get(&node_idx)?;
         if free && self.is_read_lock(node_idx) {
             None
@@ -591,14 +594,21 @@ impl Solver {
                     Store::F32(b) => unsafe { b.slice(off, n) },
                     _ => unreachable!(),
                 };
-                for a in 0..na {
-                    let base = a * nh;
-                    for i in 0..nh {
-                        let r = regrets[base + i];
-                        let d = if r > 0.0 { disc.pos } else { disc.neg };
-                        regrets[base + i] = r * d + (vals[base + i] - out[i]);
-                        strat[base + i] =
-                            strat[base + i] * disc.strat + reach_p[i] * sigma[base + i];
+                let d_pos = disc.pos;
+                let d_neg = disc.neg;
+                let d_strat = disc.strat;
+                for ((r_row, s_row), (v_row, sig_row)) in regrets
+                    .chunks_exact_mut(nh)
+                    .zip(strat.chunks_exact_mut(nh))
+                    .zip(vals.chunks_exact(nh).zip(sigma.chunks_exact(nh)))
+                {
+                    for ((r, &v), &o) in r_row.iter_mut().zip(v_row).zip(out) {
+                        let rv = *r;
+                        let d = if rv > 0.0 { d_pos } else { d_neg };
+                        *r = rv * d + (v - o);
+                    }
+                    for ((s, &rp), &sig) in s_row.iter_mut().zip(reach_p).zip(sig_row) {
+                        *s = *s * d_strat + rp * sig;
                     }
                 }
                 if let Some(preds) = preds {
@@ -606,10 +616,9 @@ impl Solver {
                         Store::F32(b) => unsafe { b.slice(off, n) },
                         _ => unreachable!(),
                     };
-                    for a in 0..na {
-                        let base = a * nh;
-                        for i in 0..nh {
-                            pr[base + i] = vals[base + i] - out[i];
+                    for (pr_row, v_row) in pr.chunks_exact_mut(nh).zip(vals.chunks_exact(nh)) {
+                        for ((p_dst, &v), &o) in pr_row.iter_mut().zip(v_row).zip(out) {
+                            *p_dst = v - o;
                         }
                     }
                 }
@@ -631,18 +640,33 @@ impl Solver {
                 let mut sbuf = Buf::for_overwrite(n);
                 let mut rmax = 0f32;
                 let mut smax = 0f32;
-                for a in 0..na {
-                    let base = a * nh;
-                    for i in 0..nh {
-                        let qv = rq[base + i];
-                        let d = if qv > 0 { disc.pos } else { disc.neg };
-                        let nr = qv as f32 * kr * d + (vals[base + i] - out[i]);
-                        rbuf[base + i] = nr;
+                let d_pos = disc.pos;
+                let d_neg = disc.neg;
+                for (((rq_row, rb_row), (v_row, sq_row)), (sb_row, sig_row)) in rq
+                    .chunks_exact(nh)
+                    .zip(rbuf.chunks_exact_mut(nh))
+                    .zip(vals.chunks_exact(nh).zip(sq.chunks_exact(nh)))
+                    .zip(sbuf.chunks_exact_mut(nh).zip(sigma.chunks_exact(nh)))
+                {
+                    for (((&qv, rb), &v), &o) in rq_row
+                        .iter()
+                        .zip(rb_row.iter_mut())
+                        .zip(v_row)
+                        .zip(out)
+                    {
+                        let d = if qv > 0 { d_pos } else { d_neg };
+                        let nr = qv as f32 * kr * d + (v - o);
+                        *rb = nr;
                         rmax = rmax.max(nr.abs());
                     }
-                    for i in 0..nh {
-                        let s = sq[base + i] as f32 * kss + reach_p[i] * sigma[base + i];
-                        sbuf[base + i] = s;
+                    for (((&sqv, sb), &rp), &sig) in sq_row
+                        .iter()
+                        .zip(sb_row.iter_mut())
+                        .zip(reach_p)
+                        .zip(sig_row)
+                    {
+                        let s = sqv as f32 * kss + rp * sig;
+                        *sb = s;
                         smax = smax.max(s);
                     }
                 }
@@ -766,8 +790,8 @@ impl Solver {
                     let mut reach_buf = Buf::for_overwrite(nh);
                     for a in 0..na {
                         let sig = &sigma[a * nh..(a + 1) * nh];
-                        for i in 0..nh {
-                            reach_buf[i] = reach_p[i] * sig[i];
+                        for ((dst, &rp), &s) in reach_buf.iter_mut().zip(reach_p).zip(sig) {
+                            *dst = rp * s;
                         }
                         self.cfr(
                             self.child_of(node, a),
@@ -785,11 +809,9 @@ impl Solver {
                             fit.apply(&sigma, reach_p, &mut vals, na, nh);
                         }
                     }
-                    for a in 0..na {
-                        let sig = &sigma[a * nh..(a + 1) * nh];
-                        let val = &vals[a * nh..(a + 1) * nh];
-                        for i in 0..nh {
-                            out[i] += sig[i] * val[i];
+                    for (sig, val) in sigma.chunks_exact(nh).zip(vals.chunks_exact(nh)) {
+                        for ((o, &s), &v) in out.iter_mut().zip(sig).zip(val) {
+                            *o += s * v;
                         }
                     }
                     if !locked {
@@ -807,8 +829,8 @@ impl Solver {
                     let mut child_out = Buf::for_overwrite(nh);
                     for a in 0..na {
                         let sig = &sigma[a * nh_o..(a + 1) * nh_o];
-                        for j in 0..nh_o {
-                            reach_buf[j] = reach_o[j] * sig[j];
+                        for ((dst, &ro), &s) in reach_buf.iter_mut().zip(reach_o).zip(sig) {
+                            *dst = ro * s;
                         }
                         child_out.fill(0.0);
                         self.cfr(
@@ -821,8 +843,8 @@ impl Solver {
                             free,
                             &mut child_out,
                         );
-                        for i in 0..nh {
-                            out[i] += child_out[i];
+                        for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
+                            *dst += v;
                         }
                     }
                 }
@@ -901,26 +923,81 @@ impl Solver {
         // their strategy by construction).
         let mut rep_of = [255u8; 52];
         let mut perm_of = [0usize; 52];
+        let mut has_non_trivial_iso = false;
         if self.use_isomorphism && spot.suit_perms.len() > 1 {
-            let valid = spot.perms_fixing(&dealt);
-            for &c in cards {
-                let mut rep = c;
-                let mut k_rep = 0usize;
-                for &k in &valid {
-                    let pc = crate::cards::permute_card(c, &spot.suit_perms[k]);
-                    if pc < rep {
-                        rep = pc;
-                        k_rep = k;
+            let (valid_arr, valid_len) = spot.perms_fixing_buf(&dealt);
+            if valid_len > 1 {
+                let valid = &valid_arr[..valid_len];
+                for &c in cards {
+                    let mut rep = c;
+                    let mut k_rep = 0usize;
+                    for &k in valid {
+                        let pc = crate::cards::permute_card(c, &spot.suit_perms[k]);
+                        if pc < rep {
+                            rep = pc;
+                            k_rep = k;
+                        }
+                    }
+                    rep_of[c as usize] = rep;
+                    perm_of[c as usize] = k_rep;
+                    if rep != c {
+                        has_non_trivial_iso = true;
                     }
                 }
-                rep_of[c as usize] = rep;
-                perm_of[c as usize] = k_rep;
+            } else {
+                for &c in cards {
+                    rep_of[c as usize] = c;
+                }
             }
         } else {
             for &c in cards {
                 rep_of[c as usize] = c;
             }
         }
+
+        // Parallelize at the outer chance layer (dealt.len == 0), including
+        // flop all-in runouts (49x48 = 2,352 showdowns per all-in line).
+        // Nested Rayon parallelism on Turn->River inside an already-parallel
+        // Flop->Turn sweep is skipped to avoid scheduling/allocation overhead.
+        let parallel = dealt.len == 0 && cards.len() > 1;
+
+        if !parallel && !has_non_trivial_iso {
+            // Fast sequential path with zero Vec allocation: reuse 3 scratch buffers
+            // across all cards and accumulate directly into `out`.
+            let mut rp = Buf::for_overwrite(nh);
+            let mut ro = Buf::for_overwrite(reach_o.len());
+            let mut child_out = Buf::for_overwrite(nh);
+            let hands_p = &spot.hands[p];
+            let hands_o = &spot.hands[1 - p];
+            let children_base = node.children_start as usize;
+            for &c in cards {
+                let child = spot.tree.children[children_base + c as usize];
+                let cm = 1u64 << c;
+                for ((dst, h), &src) in rp.iter_mut().zip(hands_p).zip(reach_p) {
+                    *dst = if h.mask & cm != 0 { 0.0 } else { src };
+                }
+                if nh_o > 0 {
+                    for (dst, src) in ro.chunks_exact_mut(nh_o).zip(reach_o.chunks_exact(nh_o)) {
+                        for ((d, h), &s) in dst.iter_mut().zip(hands_o).zip(src) {
+                            *d = if h.mask & cm != 0 { 0.0 } else { s };
+                        }
+                    }
+                }
+                child_out.fill(0.0);
+                recurse(self, child, &rp, &ro, dealt.push(c), &mut child_out);
+                for ((o, h), &v) in out.iter_mut().zip(hands_p).zip(child_out.iter()) {
+                    if h.mask & cm == 0 {
+                        *o += v;
+                    }
+                }
+            }
+            let inv = 1.0 / divisor;
+            for x in out.iter_mut() {
+                *x *= inv;
+            }
+            return;
+        }
+
         let mut reps_arr = [0u8; 52];
         let mut nreps = 0usize;
         for &c in cards {
@@ -931,29 +1008,20 @@ impl Solver {
         }
         let reps = &reps_arr[..nreps];
 
-        // Parallelize when children start betting rounds (not bare runouts).
-        let parallel = cards
-            .first()
-            .map(|&c| {
-                let child = self.spot.tree.children[node.children_start as usize + c as usize];
-                self.node(child).kind == KIND_ACTION
-            })
-            .unwrap_or(false);
-
         let run_child = |c: u8| -> (u8, Buf) {
             let child = self.spot.tree.children[node.children_start as usize + c as usize];
             let cm = 1u64 << c;
             let mut rp = Buf::for_overwrite(nh);
-            for (i, h) in spot.hands[p].iter().enumerate() {
-                rp[i] = if h.mask & cm != 0 { 0.0 } else { reach_p[i] };
+            for ((dst, h), &src) in rp.iter_mut().zip(spot.hands[p].iter()).zip(reach_p) {
+                *dst = if h.mask & cm != 0 { 0.0 } else { src };
             }
             // `reach_o` may hold several stacked opponent reach blocks
             // (the read and free villains under "trust the read").
             let mut ro = Buf::for_overwrite(reach_o.len());
             if nh_o > 0 {
-                for (dst, src) in ro.chunks_mut(nh_o).zip(reach_o.chunks(nh_o)) {
-                    for (j, h) in spot.hands[1 - p].iter().enumerate() {
-                        dst[j] = if h.mask & cm != 0 { 0.0 } else { src[j] };
+                for (dst, src) in ro.chunks_exact_mut(nh_o).zip(reach_o.chunks_exact(nh_o)) {
+                    for ((d, h), &s) in dst.iter_mut().zip(spot.hands[1 - p].iter()).zip(src) {
+                        *d = if h.mask & cm != 0 { 0.0 } else { s };
                     }
                 }
             }
@@ -977,16 +1045,16 @@ impl Solver {
             let child_out = by_card[rep as usize].expect("orbit rep traversed");
             let cm = 1u64 << c;
             if c == rep {
-                for (i, h) in spot.hands[p].iter().enumerate() {
+                for ((o, h), &v) in out.iter_mut().zip(spot.hands[p].iter()).zip(child_out) {
                     if h.mask & cm == 0 {
-                        out[i] += child_out[i];
+                        *o += v;
                     }
                 }
             } else {
                 let tbl = &spot.hand_perm[p][perm_of[c as usize]];
-                for (i, h) in spot.hands[p].iter().enumerate() {
+                for ((o, h), &idx) in out.iter_mut().zip(spot.hands[p].iter()).zip(tbl) {
                     if h.mask & cm == 0 {
-                        out[i] += child_out[tbl[i] as usize];
+                        *o += child_out[idx as usize];
                     }
                 }
             }
@@ -1247,24 +1315,30 @@ impl Solver {
 }
 
 /// Regret matching: sigma[a][i] = max(r,0)/sum, uniform when all non-positive.
+/// Row-major contiguous passes so LLVM auto-vectorizes with AVX2/FMA.
 pub fn regret_match(regrets: &[f32], na: usize, nh: usize, sigma: &mut [f32]) {
     debug_assert_eq!(regrets.len(), na * nh);
     debug_assert_eq!(sigma.len(), na * nh);
-    for i in 0..nh {
-        let mut sum = 0f32;
-        for a in 0..na {
-            sum += regrets[a * nh + i].max(0.0);
+    if nh == 0 || na == 0 {
+        return;
+    }
+    for (s, &r) in sigma.iter_mut().zip(regrets) {
+        *s = if r > 0.0 { r } else { 0.0 };
+    }
+    let mut denom = Buf::for_overwrite(nh);
+    denom.copy_from_slice(&sigma[..nh]);
+    for row in sigma[nh..].chunks_exact(nh) {
+        for (d, &v) in denom.iter_mut().zip(row) {
+            *d += v;
         }
-        if sum > 1e-12 {
-            let inv = 1.0 / sum;
-            for a in 0..na {
-                sigma[a * nh + i] = regrets[a * nh + i].max(0.0) * inv;
-            }
-        } else {
-            let u = 1.0 / na as f32;
-            for a in 0..na {
-                sigma[a * nh + i] = u;
-            }
+    }
+    let u = 1.0 / na as f32;
+    for d in denom.iter_mut() {
+        *d = if *d > 1e-12 { 1.0 / *d } else { 0.0 };
+    }
+    for row in sigma.chunks_exact_mut(nh) {
+        for (s, &iv) in row.iter_mut().zip(denom.iter()) {
+            *s = if iv > 0.0 { *s * iv } else { u };
         }
     }
 }
@@ -1274,21 +1348,26 @@ pub fn regret_match(regrets: &[f32], na: usize, nh: usize, sigma: &mut [f32]) {
 pub fn regret_match_q(q: &[i16], na: usize, nh: usize, sigma: &mut [f32]) {
     debug_assert_eq!(q.len(), na * nh);
     debug_assert_eq!(sigma.len(), na * nh);
-    for i in 0..nh {
-        let mut sum = 0i32;
-        for a in 0..na {
-            sum += q[a * nh + i].max(0) as i32;
+    if nh == 0 || na == 0 {
+        return;
+    }
+    for (s, &qv) in sigma.iter_mut().zip(q) {
+        *s = if qv > 0 { qv as f32 } else { 0.0 };
+    }
+    let mut denom = Buf::for_overwrite(nh);
+    denom.copy_from_slice(&sigma[..nh]);
+    for row in sigma[nh..].chunks_exact(nh) {
+        for (d, &v) in denom.iter_mut().zip(row) {
+            *d += v;
         }
-        if sum > 0 {
-            let inv = 1.0 / sum as f32;
-            for a in 0..na {
-                sigma[a * nh + i] = q[a * nh + i].max(0) as f32 * inv;
-            }
-        } else {
-            let u = 1.0 / na as f32;
-            for a in 0..na {
-                sigma[a * nh + i] = u;
-            }
+    }
+    let u = 1.0 / na as f32;
+    for d in denom.iter_mut() {
+        *d = if *d > 0.0 { 1.0 / *d } else { 0.0 };
+    }
+    for row in sigma.chunks_exact_mut(nh) {
+        for (s, &iv) in row.iter_mut().zip(denom.iter()) {
+            *s = if iv > 0.0 { *s * iv } else { u };
         }
     }
 }
@@ -1297,21 +1376,28 @@ pub fn regret_match_q(q: &[i16], na: usize, nh: usize, sigma: &mut [f32]) {
 /// regret values; normalized in place.
 pub fn regret_match_inplace(sigma: &mut [f32], na: usize, nh: usize) {
     debug_assert_eq!(sigma.len(), na * nh);
-    for i in 0..nh {
-        let mut sum = 0f32;
-        for a in 0..na {
-            sum += sigma[a * nh + i].max(0.0);
+    if nh == 0 || na == 0 {
+        return;
+    }
+    for s in sigma.iter_mut() {
+        if *s < 0.0 {
+            *s = 0.0;
         }
-        if sum > 1e-12 {
-            let inv = 1.0 / sum;
-            for a in 0..na {
-                sigma[a * nh + i] = sigma[a * nh + i].max(0.0) * inv;
-            }
-        } else {
-            let u = 1.0 / na as f32;
-            for a in 0..na {
-                sigma[a * nh + i] = u;
-            }
+    }
+    let mut denom = Buf::for_overwrite(nh);
+    denom.copy_from_slice(&sigma[..nh]);
+    for row in sigma[nh..].chunks_exact(nh) {
+        for (d, &v) in denom.iter_mut().zip(row) {
+            *d += v;
+        }
+    }
+    let u = 1.0 / na as f32;
+    for d in denom.iter_mut() {
+        *d = if *d > 1e-12 { 1.0 / *d } else { 0.0 };
+    }
+    for row in sigma.chunks_exact_mut(nh) {
+        for (s, &iv) in row.iter_mut().zip(denom.iter()) {
+            *s = if iv > 0.0 { *s * iv } else { u };
         }
     }
 }
