@@ -27,6 +27,7 @@ assert.equal(normalizeFlopToken('AsKd'), null);   // too short
     Tc9c8d 1.5
   `);
   assert.deepEqual(res.flops, ['AsKd7c', 'Qs9d4c', 'Jh8h3s', '2c2d2h', 'Tc9c8d']);
+  assert.deepEqual(res.weights, [1, 0.5, 1, 1, 1.5]);
   assert.deepEqual(res.invalid, []);
   assert.equal(res.duplicates, 1);
 }
@@ -61,12 +62,13 @@ assert.equal(SAVE_MODES.length, 5);
     outputDir: 'C:\\poker\\PioSOLVER 3\\saves\\my_batch',
     saveMode: 'small_cfr',
     targetExploit: 0.3,
-    maxIterations: 500,
+    maxSeconds: 300,
     skipExisting: true,
     spot,
   });
-  assert.deepEqual(req.flops, ['AsKd7c', 'Qs9d4c']);
+  assert.deepEqual(req.flops, ['AsKd7c:1', 'Qs9d4c:0.8']);
   assert.equal(req.subset, undefined);
+  assert.equal(req.max_seconds, 300);
   assert.equal(req.output_dir, 'C:\\poker\\PioSOLVER 3\\saves\\my_batch');
   assert.equal(req.save_mode, 'small_cfr');
   assert.equal(req.skip_existing, true);
@@ -82,12 +84,13 @@ assert.equal(SAVE_MODES.length, 5);
     outputDir: '',
     saveMode: 'full_gto',
     targetExploit: 0.35,
-    maxIterations: 600,
+    maxSeconds: 600,
     skipExisting: false,
     spot,
   });
   assert.equal(req.subset, 95);
   assert.equal(req.flops, undefined);
+  assert.equal(req.max_seconds, 600);
   assert.equal(req.output_dir, 'saves/srp95');
   assert.equal(req.skip_existing, false);
 }
@@ -102,7 +105,7 @@ assert.equal(SAVE_MODES.length, 5);
     outputDir: '',
     saveMode: 'compact_gto',
     targetExploit: 0.35,
-    maxIterations: 600,
+    maxSeconds: 600,
     skipExisting: true,
     spot,
   });

@@ -34,6 +34,7 @@ fn session() -> (Arc<AppState>, Arc<Mutex<Solver>>) {
 async fn solve_until(state: &Arc<AppState>, iterations: u32) {
     let req = SolveRequest {
         max_iterations: 100_000_000,
+        max_seconds: None,
         target_exploit_pct: 0.0,
         check_every: 100_000_000,
         algorithm: None,

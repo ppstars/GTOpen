@@ -85,6 +85,16 @@ pub struct CfrSaveProgress {
     pub nodes_total: u64,
 }
 
+/// Progress reported during `.cfr` loading.
+#[derive(Debug, Clone)]
+pub struct CfrLoadProgress {
+    pub phase: &'static str,
+    pub bytes_read: u64,
+    pub bytes_total: u64,
+    pub nodes_done: u64,
+    pub nodes_total: u64,
+}
+
 /// Optional GTOpen metadata embedded in the `.cfr` info footer (ignored by PioSOLVER)
 /// so GTOpen roundtrips exact `TreeConfig`, chip scaling, iteration, and positions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2022,10 +2032,44 @@ fn pio_deal_perm(
 /// Populate GTOpen's `solver.strat` arenas by walking the parsed `.cfr` tree
 /// in lockstep with `solver.spot.tree`.
 ///
+struct CfrLoadTracker<'a, F: FnMut(CfrLoadProgress)> {
+    bytes_total: u64,
+    nodes_done: u64,
+    nodes_total: u64,
+    on_progress: &'a mut F,
+}
+
+impl<'a, F: FnMut(CfrLoadProgress)> CfrLoadTracker<'a, F> {
+    fn bump(&mut self, data_offset: u64) {
+        self.nodes_done += 1;
+        if self.nodes_done & 0xFF == 0 || self.nodes_done == self.nodes_total {
+            (self.on_progress)(CfrLoadProgress {
+                phase: "reading",
+                bytes_read: data_offset.min(self.bytes_total),
+                bytes_total: self.bytes_total,
+                nodes_done: self.nodes_done,
+                nodes_total: self.nodes_total,
+            });
+        }
+    }
+}
+
+fn count_cfr_action_nodes(node: &CfrNode) -> u64 {
+    let mut n = if node.ntype == TYPE_OOP || node.ntype == TYPE_IP {
+        1
+    } else {
+        0
+    };
+    for ch in &node.children {
+        n += count_cfr_action_nodes(ch);
+    }
+    n
+}
+
 /// Groups GTOpen chance branches by their target `pio_child` so each `.cfr`
 /// subtree is decoded from disk at most once.
 #[allow(clippy::too_many_arguments)]
-fn populate_from_cfr(
+fn populate_from_cfr<F: FnMut(CfrLoadProgress)>(
     f: &mut BufReader<File>,
     solver: &Solver,
     pio_node: &CfrNode,
@@ -2034,6 +2078,7 @@ fn populate_from_cfr(
     in_union: &[bool; NUM_COMBOS],
     river_cache: &mut Option<([u8; 5], Vec<usize>)>,
     is_small_save: &mut bool,
+    tracker: &mut CfrLoadTracker<'_, F>,
 ) -> Result<(), String> {
     if targets.is_empty() {
         return Ok(());
@@ -2043,6 +2088,7 @@ fn populate_from_cfr(
     match pio_node.ntype {
         TYPE_OOP | TYPE_IP => {
             let decoded = decode_node_strategy(f, pio_node, in_union, river_cache)?;
+            tracker.bump(pio_node.data_offset);
             let p = if pio_node.ntype == TYPE_OOP { 0 } else { 1 };
             let nh = spot.hands[p].len();
 
@@ -2146,6 +2192,7 @@ fn populate_from_cfr(
                         in_union,
                         river_cache,
                         is_small_save,
+                        tracker,
                     )?;
                 }
             }
@@ -2209,6 +2256,7 @@ fn populate_from_cfr(
                         in_union,
                         river_cache,
                         is_small_save,
+                        tracker,
                     )?;
                 }
             }
@@ -2224,11 +2272,29 @@ fn populate_from_cfr(
 /// `0x0`, `0x2000`, and `0x8000` (plus `0xA000`), compact river storage (`1081`),
 /// and suit isomorphism. Returns `(solver, is_small_save)`.
 pub fn load_pio_cfr(path: &str, storage: Storage) -> Result<(Solver, bool), String> {
+    load_pio_cfr_with_progress(path, storage, |_| {})
+}
+
+/// Like [`load_pio_cfr`], reporting streaming progress callbacks during tree
+/// parsing and strategy decoding.
+pub fn load_pio_cfr_with_progress<F: FnMut(CfrLoadProgress)>(
+    path: &str,
+    storage: Storage,
+    mut on_progress: F,
+) -> Result<(Solver, bool), String> {
     let file = File::open(path).map_err(|e| format!("failed to open {path}: {e}"))?;
     let file_size = file.metadata().map_err(|e| e.to_string())?.len();
     if file_size < CFR_HEADER_SIZE {
         return Err(format!("file too small ({file_size} bytes) to be a .cfr file"));
     }
+
+    on_progress(CfrLoadProgress {
+        phase: "header",
+        bytes_read: 0,
+        bytes_total: file_size,
+        nodes_done: 0,
+        nodes_total: 0,
+    });
 
     let mut f = BufReader::with_capacity(256 * 1024, file);
     let mut hdr = [0u8; 0x20];
@@ -2329,6 +2395,14 @@ pub fn load_pio_cfr(path: &str, storage: Storage) -> Result<(Solver, bool), Stri
         tree: tree_cfg,
     };
 
+    on_progress(CfrLoadProgress {
+        phase: "tree",
+        bytes_read: 0,
+        bytes_total: file_size,
+        nodes_done: 0,
+        nodes_total: 0,
+    });
+
     let spot = if lenient {
         Spot::new_lenient(spot_cfg)?
     } else {
@@ -2347,7 +2421,21 @@ pub fn load_pio_cfr(path: &str, storage: Storage) -> Result<(Solver, bool), Stri
     }
     let mut river_cache = None;
     let mut is_small_save = (root.flags & FLAG_ROOT_NO_RIVERS) != 0;
+    let nodes_total = count_cfr_action_nodes(&root.children[0]);
+    on_progress(CfrLoadProgress {
+        phase: "reading",
+        bytes_read: 0,
+        bytes_total: file_size,
+        nodes_done: 0,
+        nodes_total,
+    });
     let initial_targets = [(0u32, [0u8, 1, 2, 3], 0u16, Dealt::default())];
+    let mut tracker = CfrLoadTracker {
+        bytes_total: file_size,
+        nodes_done: 0,
+        nodes_total,
+        on_progress: &mut on_progress,
+    };
     populate_from_cfr(
         &mut f,
         &solver,
@@ -2357,9 +2445,17 @@ pub fn load_pio_cfr(path: &str, storage: Storage) -> Result<(Solver, bool), Stri
         &in_union,
         &mut river_cache,
         &mut is_small_save,
+        &mut tracker,
     )?;
 
     solver.is_small_save = is_small_save;
+    on_progress(CfrLoadProgress {
+        phase: "finish",
+        bytes_read: file_size,
+        bytes_total: file_size,
+        nodes_done: nodes_total,
+        nodes_total,
+    });
 
     Ok((solver, is_small_save))
 }

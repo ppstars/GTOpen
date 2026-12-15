@@ -642,7 +642,9 @@ fn run_job(
     let t0 = std::time::Instant::now();
     let (iterations, pct, engine) = if gpu_only {
         match gpu_solve(&mut solver, max_iterations, target, stop, &|_, _| {}) {
-            GpuRun::Done(iterations, pct) => (iterations, pct, "gpu"),
+            GpuRun::Done(iterations, pct) | GpuRun::TimedOut(iterations, pct) => {
+                (iterations, pct, "gpu")
+            }
             GpuRun::Stopped(_) => return Err(JobErr::Stopped),
             GpuRun::Failed(why) => return Err(card_verdict(need_mb, card_mb(), &why)),
         }

@@ -101,6 +101,7 @@
       <div class="cfg-actions">
         <button id="btn-export-cfg" type="button" class="btn ghost sm" data-tip="Save this Setup form (ranges, board, pot, stack, rake, sizings, ICM) to a .json file at any time.">Export Config JSON</button>
         <button id="btn-import-cfg" type="button" class="btn ghost sm" data-tip="Load a saved Setup .json config file into this form.">Import Config JSON</button>
+        <button id="btn-cfg-text" type="button" class="btn ghost sm" data-tip="Copy or paste the Setup config as JSON text directly.">Copy / Paste JSON</button>
         <input type="file" id="import-cfg-file" accept=".json,application/json" class="hidden">
       </div>
       <span class="setup-format">
@@ -190,9 +191,8 @@
         <div class="solve-body">
           <div class="solve-run" id="panel-run">
             <div class="field-grid">
-              <label data-tip="Safety cap: the solve stops earlier when the accuracy target is hit.">max iterations <input type="number" id="run-iters" value="1000" min="10"></label>
               <label data-tip="Stop when a perfect counter-strategy could only gain this much, as % of the pot. 0.5% for quick looks, 0.2–0.3% for serious study.">target exploit % pot <input type="number" id="run-target" value="0.3" min="0.05" step="0.05"></label>
-              <label data-tip="Shorter intervals cost more check time but detect the target sooner.">check every <input type="number" id="run-check" value="10" min="1"></label>
+              <label data-tip="Give up and stop solving if this many seconds pass before the accuracy target is reached.">timeout (sec) <input type="number" id="run-timeout" value="300" min="10" step="10"></label>
             </div>
             <details class="solve-adv only-3" id="solve-adv">
               <summary>Advanced</summary>
@@ -246,6 +246,10 @@
               <input type="text" id="load-path-input" placeholder="or custom path (e.g. C:\poker\saves\AsKd7c.cfr)…">
               <button id="btn-load-path" class="btn ghost">load path</button>
             </div>
+            <div id="load-progress" class="save-progress hidden" aria-live="polite">
+              <div class="prog-track"><div id="load-progress-bar" class="prog-fill" style="width:0%"></div></div>
+              <div id="load-progress-text" class="mono dim"></div>
+            </div>
           </div>
         </div>
       </section>
@@ -274,21 +278,27 @@
                 </select>
               </label>
               <label>Target exploit % <input type="number" id="batch-target" value="0.3" min="0.05" step="0.05"></label>
-              <label>Max iterations <input type="number" id="batch-iters" value="500" min="10"></label>
+              <label data-tip="Abandon a flop and move on to the next one if it has not reached Target exploit % within this many seconds.">Timeout / flop (sec) <input type="number" id="batch-timeout" value="300" min="10" step="10"></label>
               <label class="check"><input type="checkbox" id="batch-skip" checked> skip existing (resume)</label>
             </div>
             <label class="batch-wide">Output directory <span class="dim">(blank = saves/&lt;batch_name&gt;/, or any absolute path)</span>
               <input type="text" id="batch-outdir" placeholder="saves/my_batch or C:\poker\PioSOLVER 3\saves\my_batch">
             </label>
             <div id="batch-flops-wrap" class="batch-wide">
-              <label>Flop list <span class="dim">(one per line / space / comma; Pio weights like AsKd7c:1.0 stripped automatically)</span>
+              <label>Flop list <span class="dim">(one per line / space / comma; weights like AsKd7c:1.0 are saved to weight.txt)</span>
                 <textarea id="batch-flops" rows="3" spellcheck="false" placeholder="AsKd7c:1.0&#10;Qs9d4c:0.8&#10;Jh8h3s"></textarea>
               </label>
               <div id="batch-flops-hint" class="mono dim"></div>
             </div>
             <div class="btn-row">
               <button id="btn-batch-start" type="button" class="btn primary">START BATCH</button>
+              <button id="btn-batch-save-task" type="button" class="btn" data-tip="Save current Setup + Batch settings so you can reload and resume later.">SAVE TASK</button>
               <button id="btn-batch-stop" type="button" class="btn danger hidden">STOP BATCH</button>
+            </div>
+            <div class="btn-row batch-wide">
+              <select id="batch-task-select" aria-label="Saved batch tasks"><option value="">saved batch tasks…</option></select>
+              <button id="btn-batch-load-task" type="button" class="btn">LOAD TASK</button>
+              <button id="btn-batch-delete-task" type="button" class="btn ghost" title="Remove saved task preset (keeps solved files)">delete</button>
             </div>
           </div>
           <div id="batch-status-box" class="batch-status hidden" aria-live="polite">
@@ -574,6 +584,26 @@
     </div>
   </main>
 </div>
+<dialog id="cfg-json-dialog" class="cfg-dialog" closedby="any" aria-labelledby="cfg-json-title">
+  <div class="cfg-dialog-head">
+    <h1 id="cfg-json-title">Setup Config JSON</h1>
+    <button type="button" id="btn-cfg-close" class="btn ghost sm" aria-label="Close">✕</button>
+  </div>
+  <p class="dim cfg-dialog-hint">Copy the current Setup JSON below, or paste JSON text here and click Import JSON.</p>
+  <textarea id="cfg-json-text" rows="16" spellcheck="false" autofocus aria-label="Setup config JSON"></textarea>
+  <div id="cfg-json-err" class="cfg-dialog-err mono hidden" role="alert"></div>
+  <div class="cfg-dialog-foot">
+    <div class="btn-row">
+      <button type="button" id="btn-cfg-copy" class="btn">Copy JSON</button>
+      <span id="cfg-copy-status" class="mono dim" role="status"></span>
+    </div>
+    <div class="btn-row">
+      <button type="button" id="btn-cfg-clear" class="btn ghost">Clear</button>
+      <button type="button" id="btn-cfg-download" class="btn ghost">Download .json</button>
+      <button type="button" id="btn-cfg-apply" class="btn primary">Import JSON</button>
+    </div>
+  </div>
+</dialog>
 <div id="toast"></div>
 
 <script type="module" src="js/app.js"></script>

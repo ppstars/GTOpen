@@ -214,9 +214,11 @@ export const api = {
         ...(opts.async ? { async: true } : {}),
       }),
   saveStatus: () => req('GET', '/api/save/status'),
+  loadStatus: () => req('GET', '/api/load/status'),
   /** Load a saved solve; `n` is how many players it has (from `saves`). */
-  async load(name, n = 2, customPath = null) {
+  async load(name, n = 2, customPath = null, opts = {}) {
     const body = customPath ? { path: customPath } : { name };
+    if (n !== 3 && opts.async) body.async = true;
     const out = await req('POST', n === 3 ? '/api/mw/load' : '/api/load', body);
     setSpotPlayers(n);
     return out;
@@ -224,6 +226,10 @@ export const api = {
   batchStart: body => req('POST', '/api/batch/start', body),
   batchStatus: () => req('GET', '/api/batch/status'),
   batchStop: () => req('POST', '/api/batch/stop'),
+  batchTasks: () => req('GET', '/api/batch/tasks'),
+  batchSaveTask: body => req('POST', '/api/batch/task/save', body),
+  batchLoadTask: body => req('POST', '/api/batch/task/load', body),
+  batchDeleteTask: body => req('POST', '/api/batch/task/delete', body),
   /** Every saved solve, both kinds: [{ name, players }]. */
   async saves() {
     const [two, three] = await Promise.all([

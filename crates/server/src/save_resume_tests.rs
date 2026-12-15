@@ -74,6 +74,7 @@ async fn loaded_pcfr_cap_child() {
         // before it can launch a worker or allocate prediction arenas.
         let req = SolveRequest {
             max_iterations: 1,
+            max_seconds: None,
             target_exploit_pct: 0.0,
             check_every: 1,
             algorithm,
@@ -105,6 +106,7 @@ async fn loaded_pcfr_cap_child() {
     // not allocate. The invalid-trust sentinel still prevents worker launch.
     let req = SolveRequest {
         max_iterations: 1,
+        max_seconds: None,
         target_exploit_pct: 0.0,
         check_every: 1,
         algorithm: Some("dcfr".into()),

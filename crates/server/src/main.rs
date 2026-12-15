@@ -149,6 +149,8 @@ struct AppState {
     share: share::ShareState,
     /// Live progress of the most recent async/sync postflop save (`/api/save/status`).
     save_status: Arc<Mutex<save_dispatch::SaveStatus>>,
+    /// Live progress of the most recent async/sync postflop load (`/api/load/status`).
+    load_status: Arc<Mutex<save_dispatch::LoadStatus>>,
     /// Sequential Batch Solve Queue (`/api/batch/*`).
     batch: batch_solve::BatchState,
 }
@@ -1020,6 +1022,8 @@ async fn build_spot(
 struct SolveRequest {
     #[serde(default = "default_max_iterations")]
     max_iterations: u32,
+    #[serde(default)]
+    max_seconds: Option<f64>,
     #[serde(default = "default_target")]
     target_exploit_pct: f64,
     #[serde(default = "default_check_every")]
@@ -1437,7 +1441,11 @@ fn cpu_solve_loop(
             app.status.lock().unwrap().history.clear();
         }
         let run_it = it.saturating_sub(base);
-        let check = run_it % req.check_every.max(1) == 0 || run_it >= req.max_iterations;
+        let timed_out = req
+            .max_seconds
+            .is_some_and(|lim| lim.is_finite() && lim > 0.0 && level_start.elapsed().as_secs_f64() >= lim);
+        let check =
+            run_it % req.check_every.max(1) == 0 || run_it >= req.max_iterations || timed_out;
         if check {
             let (e, fits, fit_err) = {
                 let s = lock_unpoisoned(&solver);
@@ -1457,7 +1465,10 @@ fn cpu_solve_loop(
             });
             st.fits = fits;
             let on_target = fit_err <= solver::fit::FIT_TOLERANCE;
-            if (pct <= req.target_exploit_pct && on_target) || run_it >= req.max_iterations {
+            if (pct <= req.target_exploit_pct && on_target)
+                || run_it >= req.max_iterations
+                || timed_out
+            {
                 drop(st);
                 let mut s = lock_unpoisoned(&solver);
                 let readout = s.trust_readout().ok();
@@ -1609,7 +1620,11 @@ fn gpu_solve_inner(
         // per-run budget: cumulative counter, per-run termination (like the
         // CPU loop — RE-SOLVE must not exit after one iteration)
         let run_it = it.saturating_sub(base);
-        let check = run_it % req.check_every.max(1) == 0 || run_it >= req.max_iterations;
+        let timed_out = req
+            .max_seconds
+            .is_some_and(|lim| lim.is_finite() && lim > 0.0 && level_start.elapsed().as_secs_f64() >= lim);
+        let check =
+            run_it % req.check_every.max(1) == 0 || run_it >= req.max_iterations || timed_out;
         if check {
             check_n += 1;
             let mut advanced = false;
@@ -1631,8 +1646,9 @@ fn gpu_solve_inner(
                 let on_target = fits
                     .iter()
                     .all(|f| f.max_error as f64 <= solver::fit::FIT_TOLERANCE);
-                let mut finished =
-                    (pct <= req.target_exploit_pct && on_target) || run_it >= req.max_iterations;
+                let mut finished = (pct <= req.target_exploit_pct && on_target)
+                    || run_it >= req.max_iterations
+                    || timed_out;
                 if finished {
                     // readout on the device (~0.04 s); a sweep moves on to
                     // its next level without a download
@@ -4053,6 +4069,8 @@ enum GpuRun {
     Done(u32, f64),
     /// Stopped by the user at this iteration.
     Stopped(u32),
+    /// Exceeded `max_seconds` before reaching the accuracy target.
+    TimedOut(u32, f64),
     /// The card could not take the solve or lost it part way: why.
     Failed(String),
 }
@@ -4068,17 +4086,42 @@ fn gpu_solve(
     stop: &AtomicBool,
     seen: &dyn Fn(u32, f64),
 ) -> GpuRun {
+    gpu_solve_with_options(solver, max_iterations, target, None, stop, &|_| {}, seen)
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_solve_with_options(
+    solver: &mut Solver,
+    max_iterations: u32,
+    target: f64,
+    max_seconds: Option<f64>,
+    stop: &AtomicBool,
+    on_engine: &dyn Fn(&'static str),
+    seen: &dyn Fn(u32, f64),
+) -> GpuRun {
     if !gpu_enabled() {
         return GpuRun::Failed("the graphics card is switched off (SOLVER_GPU=0)".into());
     }
     let pot = solver.spot.tree.config.starting_pot;
     let base = solver.iteration;
-    // Both fresh and profile-adaptation solves can run on the GPU. New
-    // devices upload the current arenas and locks, preserving the baseline.
-    let mut gpu = match solver::gpu::GpuSolver::new(solver) {
+    let cap_mb = gpu_budget().0;
+    // Respect the real VRAM budget and automatically fall back to the
+    // low-memory grouped GPU layout before rejecting to CPU, so Windows
+    // never silently spills oversized allocations into shared system RAM.
+    let mut gpu = match solver::gpu::GpuSolver::new_auto(solver, cap_mb * 1_000_000) {
         Ok(gpu) => gpu,
         Err(e) => return GpuRun::Failed(format!("it does not fit the card: {e}")),
     };
+    if !gpu.groups().is_empty() {
+        println!(
+            "report: {} does not fit the GPU whole; solving it {} parts at a time",
+            solver.spot.config.board,
+            gpu.groups().len()
+        );
+    }
+    on_engine("gpu");
+    let t0 = std::time::Instant::now();
+    let mut last_pct = f64::NAN;
     loop {
         if stop.load(Ordering::Relaxed) {
             let _ = gpu.sync_to_cpu(solver);
@@ -4090,7 +4133,9 @@ fn gpu_solve(
         // max_iterations is an ADDITIONAL iteration budget, just like the
         // CPU path (adaptation starts at a nonzero base).
         let it = gpu.iteration - base;
-        if it % 20 == 0 || it >= max_iterations {
+        let timed_out = max_seconds
+            .is_some_and(|lim| lim.is_finite() && lim > 0.0 && t0.elapsed().as_secs_f64() >= lim);
+        if it % 20 == 0 || it >= max_iterations || timed_out {
             let e = match gpu.exploitability(solver) {
                 Ok(e) => e,
                 Err(e) => {
@@ -4100,6 +4145,7 @@ fn gpu_solve(
                 }
             };
             let pct = e / pot * 100.0;
+            last_pct = pct;
             seen(it, pct);
             if pct <= target || it >= max_iterations {
                 return match gpu.sync_to_cpu(solver) {
@@ -4108,6 +4154,9 @@ fn gpu_solve(
                         "the result could not be read back from the card: {e}"
                     )),
                 };
+            }
+            if timed_out {
+                return GpuRun::TimedOut(gpu.iteration, last_pct);
             }
         }
     }
@@ -4119,6 +4168,19 @@ fn gpu_solve(
     _max_iterations: u32,
     _target: f64,
     _stop: &AtomicBool,
+    _seen: &dyn Fn(u32, f64),
+) -> GpuRun {
+    GpuRun::Failed("this GTOpen was built without the graphics card engine".into())
+}
+
+#[cfg(not(feature = "gpu"))]
+fn gpu_solve_with_options(
+    _solver: &mut Solver,
+    _max_iterations: u32,
+    _target: f64,
+    _max_seconds: Option<f64>,
+    _stop: &AtomicBool,
+    _on_engine: &dyn Fn(&'static str),
     _seen: &dyn Fn(u32, f64),
 ) -> GpuRun {
     GpuRun::Failed("this GTOpen was built without the graphics card engine".into())
@@ -4145,13 +4207,39 @@ fn report_solve_watch(
     stop: &AtomicBool,
     seen: &dyn Fn(u32, f64),
 ) -> (u32, f64, &'static str) {
+    let (iters, pct, engine, _) =
+        report_solve_watch_with_timeout(solver, max_iterations, target, None, stop, &|_| {}, seen);
+    (iters, pct, engine)
+}
+
+/// Like `report_solve_watch`, with an optional per-solve timeout in seconds and
+/// a callback invoked as soon as the active engine ("gpu" or "cpu") is chosen.
+/// Returns `(iterations, exploit_pct, engine, timed_out)`.
+fn report_solve_watch_with_timeout(
+    solver: &mut Solver,
+    max_iterations: u32,
+    target: f64,
+    max_seconds: Option<f64>,
+    stop: &AtomicBool,
+    on_engine: &dyn Fn(&'static str),
+    seen: &dyn Fn(u32, f64),
+) -> (u32, f64, &'static str, bool) {
     let pot = solver.spot.tree.config.starting_pot;
     let base = solver.iteration;
     #[cfg(feature = "gpu")]
     if gpu_enabled() {
-        match gpu_solve(solver, max_iterations, target, stop, seen) {
-            GpuRun::Done(iterations, pct) => return (iterations, pct, "gpu"),
-            GpuRun::Stopped(iterations) => return (iterations, -1.0, "gpu"),
+        match gpu_solve_with_options(
+            solver,
+            max_iterations,
+            target,
+            max_seconds,
+            stop,
+            on_engine,
+            seen,
+        ) {
+            GpuRun::Done(iterations, pct) => return (iterations, pct, "gpu", false),
+            GpuRun::Stopped(iterations) => return (iterations, -1.0, "gpu", false),
+            GpuRun::TimedOut(iterations, pct) => return (iterations, pct, "gpu", true),
             // LOUD fallback: a report silently crawling on CPU because the
             // trees don't fit VRAM is the worst way to lose an afternoon
             GpuRun::Failed(e) => println!(
@@ -4160,17 +4248,24 @@ fn report_solve_watch(
             ),
         }
     }
+    on_engine("cpu");
+    let t0 = std::time::Instant::now();
     loop {
         if stop.load(Ordering::Relaxed) {
-            return (solver.iteration, -1.0, "cpu");
+            return (solver.iteration, -1.0, "cpu", false);
         }
         solver.iterate();
         let it = solver.iteration - base;
-        if it % 20 == 0 || it >= max_iterations {
+        let timed_out = max_seconds
+            .is_some_and(|lim| lim.is_finite() && lim > 0.0 && t0.elapsed().as_secs_f64() >= lim);
+        if it % 20 == 0 || it >= max_iterations || timed_out {
             let pct = solver.exploitability() / pot * 100.0;
             seen(it, pct);
             if pct <= target || it >= max_iterations {
-                return (solver.iteration, pct, "cpu");
+                return (solver.iteration, pct, "cpu", false);
+            }
+            if timed_out {
+                return (solver.iteration, pct, "cpu", true);
             }
         }
     }
@@ -5446,6 +5541,10 @@ struct LoadRequest {
     /// Optional custom file path (`.gto` or `.cfr`, absolute or relative).
     #[serde(default)]
     path: Option<String>,
+    /// When true, runs in the background and returns immediately; poll
+    /// `GET /api/load/status` for live progress.
+    #[serde(default, rename = "async")]
+    run_async: bool,
 }
 
 #[derive(Deserialize)]
@@ -5477,6 +5576,16 @@ async fn get_save_status(
     State(state): State<Arc<AppState>>,
 ) -> Json<save_dispatch::SaveStatus> {
     let mut st = lock_unpoisoned(&state.save_status).clone();
+    if st.state.is_empty() {
+        st.state = "idle".to_string();
+    }
+    Json(st)
+}
+
+async fn get_load_status(
+    State(state): State<Arc<AppState>>,
+) -> Json<save_dispatch::LoadStatus> {
+    let mut st = lock_unpoisoned(&state.load_status).clone();
     if st.state.is_empty() {
         st.state = "idle".to_string();
     }
@@ -5520,7 +5629,13 @@ async fn save_solve(
             .map(|s| s.solver.clone())
             .ok_or_else(|| bad_request("no spot built yet"))?
     };
-    // Reject overlapping saves.
+    // Reject overlapping saves or loads.
+    if lock_unpoisoned(&state.load_status).state == "loading" {
+        return Err((
+            StatusCode::CONFLICT,
+            "a load is already in progress".to_string(),
+        ));
+    }
     {
         let mut st = lock_unpoisoned(&state.save_status);
         if st.state == "saving" {
@@ -5724,10 +5839,38 @@ fn peek_save(path: &str, cap_mb: f64, storage: Storage) -> Result<Spot, String> 
     Ok(spot)
 }
 
+fn load_progress_percent(p: &save_dispatch::DispatchLoadProgress) -> f64 {
+    match p.phase {
+        "header" => 5.0,
+        "tree" => 10.0,
+        "arenas" | "reading" => {
+            let frac = if p.bytes_total > 0 {
+                p.bytes_read as f64 / p.bytes_total as f64
+            } else if p.nodes_total > 0 {
+                p.nodes_done as f64 / p.nodes_total as f64
+            } else {
+                0.5
+            };
+            10.0 + 80.0 * frac.clamp(0.0, 1.0)
+        }
+        "turn_evs" => 92.0,
+        "symmetry" => 95.0,
+        "finish" => 97.0,
+        _ => 10.0,
+    }
+}
+
 async fn load_solve(
     State(state): State<Arc<AppState>>,
     Json(req): Json<LoadRequest>,
-) -> Result<Json<TreeInfo>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if lock_unpoisoned(&state.save_status).state == "saving" {
+        return Err((
+            StatusCode::CONFLICT,
+            "a save is currently in progress".to_string(),
+        ));
+    }
+
     let path_str = if let Some(custom) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
         custom.to_string()
@@ -5750,78 +5893,153 @@ async fn load_solve(
             .to_string()
     };
 
+    let file_size = std::fs::metadata(&path_str).map(|m| m.len()).unwrap_or(0);
+    {
+        let mut st = lock_unpoisoned(&state.load_status);
+        if st.state == "loading" {
+            return Err((
+                StatusCode::CONFLICT,
+                "a load is already in progress".to_string(),
+            ));
+        }
+        *st = save_dispatch::LoadStatus {
+            state: "loading".to_string(),
+            phase: "validating".to_string(),
+            path: path_str.clone(),
+            bytes_read: 0,
+            bytes_total: file_size,
+            nodes_done: 0,
+            nodes_total: 0,
+            percent: 2.0,
+            elapsed_secs: 0.0,
+            error: String::new(),
+        };
+    }
+
     let storage = storage_from_env();
-    let is_cfr = save_dispatch::is_cfr_file(&path_str);
-    if is_cfr {
-        if !std::path::Path::new(&path_str).exists() {
-            return Err(bad_request(format!("file not found: {path_str}")));
+    let state_worker = state.clone();
+    let path_for_worker = path_str.clone();
+    let work = move || -> Result<TreeInfo, String> {
+        let t0 = std::time::Instant::now();
+        let load_status = state_worker.load_status.clone();
+        let res = (|| -> Result<TreeInfo, String> {
+            let is_cfr = save_dispatch::is_cfr_file(&path_for_worker);
+            if is_cfr {
+                if !std::path::Path::new(&path_for_worker).exists() {
+                    return Err(format!("file not found: {path_for_worker}"));
+                }
+            } else {
+                // Validate-then-swap for .gto files: fully vet the save (and enforce
+                // the same memory cap the build path enforces) BEFORE dropping the
+                // current session, so a missing/corrupt/oversized file can't destroy
+                // unsaved work.
+                let cap_mb = mem_cap_mb()
+                    + old_arena_credit_mb(&state_worker)
+                    + multiway_api::arena_credit_mb();
+                let probe = peek_save(&path_for_worker, cap_mb, storage)?;
+                let probe_arena_mb = probe.arena_bytes_for(storage) as f64 / 1e6;
+                let staging_mb =
+                    probe.tree.data_size[0].max(probe.tree.data_size[1]) as f64 * 4.0 / 1e6;
+                let peak_mb = probe_arena_mb + staging_mb;
+                if peak_mb > cap_mb {
+                    return Err(format!(
+                        "save too large to load ({probe_arena_mb:.0} MB of solver data \
+                         + {staging_mb:.0} MB load staging = {peak_mb:.0} MB peak, cap {cap_mb:.0} MB); \
+                         set SOLVER_MEM_MB to override"
+                    ));
+                }
+            }
+
+            // The save is vetted: now stop any running solve and drop the old
+            // session (a disk race between the peek and this load remains possible
+            // but the cheap failure modes are all caught above).
+            stop_current(&state_worker, true);
+            // One postflop spot at a time: a loaded 3-way spot goes too.
+            multiway_api::drop_session();
+
+            let (solver, _is_small_save) =
+                save_dispatch::load_any_with_progress(&path_for_worker, storage, |p| {
+                    let mut st = lock_unpoisoned(&load_status);
+                    st.phase = p.phase.to_string();
+                    st.bytes_read = p.bytes_read;
+                    if p.bytes_total > 0 {
+                        st.bytes_total = p.bytes_total;
+                    }
+                    st.nodes_done = p.nodes_done;
+                    st.nodes_total = p.nodes_total;
+                    st.percent = st.percent.max(load_progress_percent(&p));
+                    st.elapsed_secs = t0.elapsed().as_secs_f64();
+                })?;
+
+            {
+                let mut st = lock_unpoisoned(&load_status);
+                st.phase = "installing".to_string();
+                st.percent = st.percent.max(98.0);
+                st.elapsed_secs = t0.elapsed().as_secs_f64();
+            }
+
+            let spot = &solver.spot;
+            let info = tree_info(spot, solver.arena_bytes() as f64 / 1e6);
+            let iteration = solver.iteration;
+            let mut spot_request = spot_request_from_config(&spot.config);
+            if let Some(req) = spot_request.as_mut() {
+                req.positions = clean_positions(solver.positions.clone());
+            }
+            let session = Session {
+                solver: Arc::new(Mutex::new(solver)),
+                stop: Arc::new(AtomicBool::new(false)),
+                worker: None,
+                lock_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            };
+            let status = StatusInfo {
+                state: "done".to_string(),
+                iteration,
+                tree: Some(info.clone()),
+                spot_request,
+                ..Default::default()
+            };
+            install_session(&state_worker, session, status);
+            Ok(info)
+        })();
+
+        let elapsed = t0.elapsed().as_secs_f64();
+        let mut st = lock_unpoisoned(&load_status);
+        st.elapsed_secs = elapsed;
+        match &res {
+            Ok(_) => {
+                st.state = "done".to_string();
+                st.phase = "done".to_string();
+                if st.bytes_total > 0 {
+                    st.bytes_read = st.bytes_total;
+                }
+                st.percent = 100.0;
+                st.error.clear();
+            }
+            Err(e) => {
+                st.state = "error".to_string();
+                st.phase = "error".to_string();
+                st.error = e.clone();
+            }
         }
-    } else {
-        // Validate-then-swap for .gto files: fully vet the save (and enforce
-        // the same memory cap the build path enforces) BEFORE dropping the
-        // current session, so a missing/corrupt/oversized file can't destroy
-        // unsaved work.
-        let cap_mb = mem_cap_mb() + old_arena_credit_mb(&state) + multiway_api::arena_credit_mb();
-        let probe_path = path_str.clone();
-        let probe = tokio::task::spawn_blocking(move || peek_save(&probe_path, cap_mb, storage))
-            .await
-            .map_err(|e| bad_request(e.to_string()))?
-            .map_err(bad_request)?;
-        let probe_arena_mb = probe.arena_bytes_for(storage) as f64 / 1e6;
-        let staging_mb = probe.tree.data_size[0].max(probe.tree.data_size[1]) as f64 * 4.0 / 1e6;
-        let peak_mb = probe_arena_mb + staging_mb;
-        if peak_mb > cap_mb {
-            return Err(bad_request(format!(
-                "save too large to load ({probe_arena_mb:.0} MB of solver data \
-                 + {staging_mb:.0} MB load staging = {peak_mb:.0} MB peak, cap {cap_mb:.0} MB); \
-                 set SOLVER_MEM_MB to override"
-            )));
-        }
-        drop(probe);
+        res
+    };
+
+    if req.run_async {
+        std::thread::spawn(move || {
+            let _ = work();
+        });
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "started": true,
+            "path": path_str,
+        })));
     }
 
-    // The save is vetted: now stop any running solve and drop the old
-    // session (a disk race between the peek and this load remains possible
-    // but the cheap failure modes are all caught above).
-    let st = state.clone();
-    tokio::task::spawn_blocking(move || {
-        stop_current(&st, true);
-        // One postflop spot at a time: a loaded 3-way spot goes too.
-        multiway_api::drop_session();
-    })
-    .await
-    .map_err(|e| bad_request(e.to_string()))?;
-    let (solver, _is_small_save) =
-        tokio::task::spawn_blocking(move || save_dispatch::load_any(&path_str, storage))
-            .await
-            .map_err(|e| bad_request(e.to_string()))?
-            .map_err(bad_request)?;
-
-    let spot = &solver.spot;
-    let info = tree_info(spot, solver.arena_bytes() as f64 / 1e6);
-    let iteration = solver.iteration;
-    let mut spot_request = spot_request_from_config(&spot.config);
-    if let Some(req) = spot_request.as_mut() {
-        req.positions = clean_positions(solver.positions.clone());
-    }
-    let session = Session {
-        solver: Arc::new(Mutex::new(solver)),
-        stop: Arc::new(AtomicBool::new(false)),
-        worker: None,
-        lock_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-    };
-    let status = StatusInfo {
-        state: "done".to_string(),
-        iteration,
-        tree: Some(info.clone()),
-        spot_request,
-        ..Default::default()
-    };
-    let st = state.clone();
-    tokio::task::spawn_blocking(move || install_session(&st, session, status))
+    let info = tokio::task::spawn_blocking(work)
         .await
-        .map_err(|e| bad_request(e.to_string()))?;
-    Ok(Json(info))
+        .map_err(|e| bad_request(e.to_string()))?
+        .map_err(bad_request)?;
+    Ok(Json(serde_json::to_value(info).map_err(|e| bad_request(e.to_string()))?))
 }
 
 fn sizes_to_string(sizes: &[solver::tree::BetSize]) -> String {
@@ -5986,6 +6204,7 @@ async fn main() {
         hands: Default::default(),
         share: Default::default(),
         save_status: Arc::new(Mutex::new(save_dispatch::SaveStatus::idle())),
+        load_status: Arc::new(Mutex::new(save_dispatch::LoadStatus::idle())),
         batch: Default::default(),
     });
     share::start(state.clone());
@@ -6049,10 +6268,15 @@ async fn main() {
         .route("/api/save", post(save_solve))
         .route("/api/save/status", get(get_save_status))
         .route("/api/load", post(load_solve))
+        .route("/api/load/status", get(get_load_status))
         .route("/api/saves", get(list_saves))
         .route("/api/batch/start", post(batch_solve::start))
         .route("/api/batch/status", get(batch_solve::status))
         .route("/api/batch/stop", post(batch_solve::stop))
+        .route("/api/batch/tasks", get(batch_solve::list_tasks))
+        .route("/api/batch/task/save", post(batch_solve::save_task))
+        .route("/api/batch/task/load", post(batch_solve::load_task))
+        .route("/api/batch/task/delete", post(batch_solve::delete_task))
         .route("/api/presets", get(get_presets))
         .route("/api/preflop/spot", post(pf_build))
         .route("/api/preflop/estimate", post(pf_estimate))

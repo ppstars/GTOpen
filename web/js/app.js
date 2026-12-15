@@ -1160,9 +1160,10 @@ async function startSolve() {
   }
   try {
     await api.solve({
-      max_iterations: +$('run-iters').value,
+      max_iterations: 1000000,
+      max_seconds: +($('run-timeout')?.value || 300),
       target_exploit_pct: +$('run-target').value,
-      check_every: +$('run-check').value,
+      check_every: 10,
       // read by a three-player solve only (the Advanced opener)
       engine: $('run-engine').value,
       algorithm: $('run-algo').value,
@@ -1508,6 +1509,93 @@ async function saveSolve() {
 }
 $('btn-save').addEventListener('click', saveSolve);
 
+let loadPollTimer = null;
+
+function setLoadBusy(busy) {
+  if ($('btn-load')) $('btn-load').disabled = busy;
+  if ($('btn-load-path')) $('btn-load-path').disabled = busy;
+  if ($('btn-save')) $('btn-save').disabled = busy;
+}
+
+function renderLoadProgress(st) {
+  const box = $('load-progress');
+  const bar = $('load-progress-bar');
+  const txt = $('load-progress-text');
+  if (!box || !bar || !txt) return;
+  if (!st || st.state === 'idle') {
+    box.classList.add('hidden');
+    box.classList.remove('error');
+    return;
+  }
+  box.classList.remove('hidden');
+  box.classList.toggle('error', st.state === 'error');
+  const pct = st.state === 'done' ? 100 : Math.max(0, Math.min(100, Number(st.percent) || 0));
+  bar.style.width = `${pct.toFixed(1)}%`;
+  const readMb = formatBytes(st.bytes_read || 0);
+  const totalMb = st.bytes_total ? `/${formatBytes(st.bytes_total)}` : '';
+  const secs = (Number(st.elapsed_secs) || 0).toFixed(1);
+  if (st.state === 'loading') {
+    const nodes = st.nodes_total
+      ? ` · ${st.nodes_done.toLocaleString()}/${st.nodes_total.toLocaleString()} nodes`
+      : st.nodes_done
+        ? ` · ${st.nodes_done.toLocaleString()} nodes`
+        : '';
+    txt.textContent = `Loading (${st.phase || 'reading'}) · ${pct.toFixed(0)}% · ${readMb}${totalMb}${nodes} · ${secs}s`;
+  } else if (st.state === 'done') {
+    txt.textContent = `Loaded ${st.path || ''} (${formatBytes(st.bytes_total || st.bytes_read || 0)} in ${secs}s)`;
+  } else if (st.state === 'error') {
+    txt.textContent = `Load failed: ${st.error || 'unknown error'}`;
+  }
+}
+
+async function finishLoadUi() {
+  clearError();
+  state.built = true; state.solved = true;
+  state.running = false; // the loaded session is settled, not running
+  state.saved = true; // it IS the on-disk copy
+  browser.reset(); // different solve: drop any stale browse line
+  labCheckedFor = null; // ... and look its Preflop Lab hand up again
+  // SETUP must describe the loaded solve: SOLVE compares SETUP's
+  // fingerprint against the session's and rebuilds on a mismatch. Left
+  // holding the previous spot, that would throw the loaded solve (and its
+  // node locks) away and re-solve a different spot from scratch.
+  try {
+    const st = await api.status();
+    if (st && st.spot_request) {
+      browser.setPositions(isThreeWay(st.spot_request) ? null : st.spot_request.positions);
+      await applySpotToSetup(st.spot_request);
+      // a page refresh restores SETUP from this key: left on the last BUILT
+      // spot, the refreshed page would call the loaded solve "SETUP changed"
+      // and offer to rebuild it
+      localStorage.setItem(isThreeWay(st.spot_request) ? 'gtopen-last-spot-3' : 'gtopen-last-spot',
+        JSON.stringify(st.spot_request));
+    }
+  } catch (e) { reportError(e, null, 'SETUP not updated'); }
+  toast('loaded — go to BROWSE');
+  pollStatus(); // also refreshes the memory line under SOLVE from the new session
+}
+
+async function pollLoadProgress() {
+  clearTimeout(loadPollTimer);
+  try {
+    const st = await api.loadStatus();
+    renderLoadProgress(st);
+    if (st.state === 'loading') {
+      loadPollTimer = setTimeout(pollLoadProgress, 150);
+      return;
+    }
+    setLoadBusy(false);
+    if (st.state === 'done') {
+      await finishLoadUi();
+    } else if (st.state === 'error') {
+      reportError(new Error(st.error || 'load failed'));
+    }
+  } catch (e) {
+    setLoadBusy(false);
+    reportError(e);
+  }
+}
+
 async function loadSolveInternal({ name = null, players = 2, customPath = null }) {
   // a running solve is stopped and dropped by the session swap — confirm it
   // (state.solved is false mid-run, so the unsaved check below can't fire)
@@ -1525,32 +1613,22 @@ async function loadSolveInternal({ name = null, players = 2, customPath = null }
     }
   }
   try {
-    await api.load(name, players, customPath);
-    clearError();
-    state.built = true; state.solved = true;
-    state.running = false; // the loaded session is settled, not running
-    state.saved = true; // it IS the on-disk copy
-    browser.reset(); // different solve: drop any stale browse line
-    labCheckedFor = null; // ... and look its Preflop Lab hand up again
-    // SETUP must describe the loaded solve: SOLVE compares SETUP's
-    // fingerprint against the session's and rebuilds on a mismatch. Left
-    // holding the previous spot, that would throw the loaded solve (and its
-    // node locks) away and re-solve a different spot from scratch.
-    try {
-      const st = await api.status();
-      if (st && st.spot_request) {
-        browser.setPositions(isThreeWay(st.spot_request) ? null : st.spot_request.positions);
-        await applySpotToSetup(st.spot_request);
-        // a page refresh restores SETUP from this key: left on the last BUILT
-        // spot, the refreshed page would call the loaded solve "SETUP changed"
-        // and offer to rebuild it
-        localStorage.setItem(isThreeWay(st.spot_request) ? 'gtopen-last-spot-3' : 'gtopen-last-spot',
-          JSON.stringify(st.spot_request));
-      }
-    } catch (e) { reportError(e, null, 'SETUP not updated'); }
-    toast('loaded — go to BROWSE');
-    pollStatus(); // also refreshes the memory line under SOLVE from the new session
-  } catch (e) { reportError(e); }
+    setLoadBusy(true);
+    renderLoadProgress({ state: 'loading', phase: 'starting', percent: 0, bytes_read: 0, elapsed_secs: 0 });
+    const out = await api.load(name, players, customPath, { async: players !== 3 });
+    if (out && out.started) {
+      clearError();
+      pollLoadProgress();
+      return;
+    }
+    setLoadBusy(false);
+    renderLoadProgress({ state: 'done', path: customPath || name || '', percent: 100, elapsed_secs: 0 });
+    await finishLoadUi();
+  } catch (e) {
+    setLoadBusy(false);
+    renderLoadProgress({ state: 'error', error: normalizeError(e).message });
+    reportError(e);
+  }
 }
 
 async function loadSolve() {
@@ -1609,19 +1687,62 @@ function readCurrentSetupFormForConfig() {
   };
 }
 
+function downloadTreeConfigJson(cfg) {
+  const blob = new Blob([JSON.stringify(cfg, null, 2) + '\n'], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = defaultTreeConfigFilename(cfg);
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return a.download;
+}
+
+async function applyImportedTreeConfig(text, sourceLabel = 'config') {
+  const cfg = parseTreeConfig(text);
+  // Clear board explicitly when imported config has no board
+  if (!cfg.board) {
+    state.board = [];
+    renderBoardInput();
+    renderDeckPicker();
+  }
+  await applySpotToSetup(cfg, { ranges: true });
+  clearError();
+  toast(`Imported ${sourceLabel}`);
+}
+
+function legacyCopyText(text) {
+  const previousFocus = document.activeElement;
+  const field = Object.assign(document.createElement('textarea'), { value: text });
+  field.setAttribute('readonly', '');
+  field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0';
+  document.body.append(field);
+  field.select();
+  try {
+    return document.execCommand('copy');
+  } finally {
+    field.remove();
+    previousFocus?.focus({ preventScroll: true });
+  }
+}
+
+async function copyTextWithFallback(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch { /* non-HTTPS LAN origin falls back to execCommand */ }
+  }
+  return legacyCopyText(text);
+}
+
 $('btn-export-cfg')?.addEventListener('click', () => {
   try {
     const cfg = exportTreeConfig(readCurrentSetupFormForConfig());
-    const blob = new Blob([JSON.stringify(cfg, null, 2) + '\n'], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = defaultTreeConfigFilename(cfg);
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    toast(`Exported ${a.download}`);
+    const name = downloadTreeConfigJson(cfg);
+    toast(`Exported ${name}`);
   } catch (e) { reportError(e); }
 });
 
@@ -1637,17 +1758,91 @@ $('import-cfg-file')?.addEventListener('change', async ev => {
   if (!file) return;
   try {
     const text = await file.text();
-    const cfg = parseTreeConfig(text);
-    // Clear board explicitly when imported config has no board
-    if (!cfg.board) {
-      state.board = [];
-      renderBoardInput();
-      renderDeckPicker();
-    }
-    await applySpotToSetup(cfg, { ranges: true });
-    clearError();
-    toast(`Imported ${file.name}`);
+    await applyImportedTreeConfig(text, file.name);
   } catch (e) { reportError(e); }
+});
+
+const cfgDialog = $('cfg-json-dialog');
+const cfgJsonText = $('cfg-json-text');
+const cfgJsonErr = $('cfg-json-err');
+const cfgCopyStatus = $('cfg-copy-status');
+let cfgCopyStatusTimer = null;
+
+function setCfgDialogError(msg = '') {
+  if (!cfgJsonErr) return;
+  cfgJsonErr.textContent = msg;
+  cfgJsonErr.classList.toggle('hidden', !msg);
+}
+
+if (cfgDialog && !('closedBy' in HTMLDialogElement.prototype)) {
+  const outside = (e) => {
+    const r = cfgDialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let pressedOutside = false;
+  cfgDialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e); });
+  cfgDialog.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e)) cfgDialog.close(); });
+}
+
+cfgDialog?.addEventListener('close', () => {
+  cfgDialog.returnValue = '';
+});
+
+$('btn-cfg-text')?.addEventListener('click', () => {
+  if (!cfgDialog || !cfgJsonText) return;
+  try {
+    const cfg = exportTreeConfig(readCurrentSetupFormForConfig());
+    cfgJsonText.value = JSON.stringify(cfg, null, 2) + '\n';
+    setCfgDialogError('');
+    if (cfgCopyStatus) cfgCopyStatus.textContent = '';
+    cfgDialog.showModal();
+    cfgJsonText.focus();
+    cfgJsonText.select();
+  } catch (e) { reportError(e); }
+});
+
+$('btn-cfg-close')?.addEventListener('click', () => cfgDialog?.close());
+
+$('btn-cfg-clear')?.addEventListener('click', () => {
+  if (!cfgJsonText) return;
+  cfgJsonText.value = '';
+  setCfgDialogError('');
+  cfgJsonText.focus();
+});
+
+$('btn-cfg-copy')?.addEventListener('click', async () => {
+  if (!cfgJsonText) return;
+  const text = cfgJsonText.value;
+  if (!text.trim()) return;
+  const ok = await copyTextWithFallback(text);
+  if (cfgCopyStatus) {
+    clearTimeout(cfgCopyStatusTimer);
+    cfgCopyStatus.textContent = ok ? 'Copied' : 'Copy failed — select text and press Ctrl+C';
+    cfgCopyStatusTimer = setTimeout(() => { cfgCopyStatus.textContent = ''; }, 2500);
+  }
+});
+
+$('btn-cfg-download')?.addEventListener('click', () => {
+  if (!cfgJsonText) return;
+  try {
+    const cfg = parseTreeConfig(cfgJsonText.value);
+    const name = downloadTreeConfigJson(cfg);
+    setCfgDialogError('');
+    toast(`Exported ${name}`);
+  } catch (e) {
+    setCfgDialogError(normalizeError(e).message);
+  }
+});
+
+$('btn-cfg-apply')?.addEventListener('click', async () => {
+  if (!cfgJsonText) return;
+  try {
+    await applyImportedTreeConfig(cfgJsonText.value, 'pasted JSON');
+    setCfgDialogError('');
+    cfgDialog?.close();
+  } catch (e) {
+    setCfgDialogError(normalizeError(e).message);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1699,8 +1894,9 @@ function renderBatchStatus(st) {
 
   const elapsed = formatDuration(st.elapsed_secs || 0);
   const eta = st.running ? formatEta(st.elapsed_secs || 0, st.done - (st.skipped || 0), st.total - (st.skipped || 0)) : '';
+  const engTag = st.current_engine ? ` · ${st.current_engine.toUpperCase()}` : '';
   const cur = st.running && st.current_flop
-    ? `${st.current_flop} (${st.current_phase}${st.current_iter ? ` · it ${st.current_iter} · ${st.current_exploit_pct.toFixed(2)}%` : ''})`
+    ? `${st.current_flop} (${st.current_phase}${engTag}${st.current_iter ? ` · it ${st.current_iter} · ${st.current_exploit_pct.toFixed(2)}%` : ''})`
     : st.current_phase;
   const parts = [
     `${st.done}/${st.total}`,
@@ -1718,15 +1914,18 @@ function renderBatchStatus(st) {
     for (const item of st.items) {
       const row = document.createElement('div');
       row.className = `batch-item st-${item.status}`;
+      const eng = item.engine ? ` (${item.engine.toUpperCase()})` : '';
       const detail = item.status === 'done'
-        ? `it ${item.iterations} · ${item.exploit_pct.toFixed(2)}% · ${formatBytes(item.bytes)} · ${formatDuration(item.seconds)}${item.engine ? ` (${item.engine})` : ''}`
+        ? `it ${item.iterations} · ${item.exploit_pct.toFixed(2)}% · ${formatBytes(item.bytes)} · ${formatDuration(item.seconds)}${eng}`
         : item.status === 'skipped'
           ? `exists (${formatBytes(item.bytes)})`
           : item.status === 'failed'
-            ? item.error
-            : item.status === 'solving' && item.iterations
-              ? `it ${item.iterations} · ${item.exploit_pct.toFixed(2)}%`
-              : '';
+            ? `${item.error}${eng}`
+            : item.status === 'solving'
+              ? `${item.iterations ? `it ${item.iterations} · ${item.exploit_pct.toFixed(2)}%` : 'starting…'}${eng}`
+              : item.status === 'stopped' && item.iterations
+                ? `it ${item.iterations} · ${item.exploit_pct.toFixed(2)}% · ${formatDuration(item.seconds)}${eng}`
+                : '';
       row.innerHTML = `<span><b>${item.flop}</b> <span class="dim">${detail}</span></span><span class="b-st">${item.status}</span>`;
       list.appendChild(row);
     }
@@ -1746,43 +1945,109 @@ async function pollBatchStatus() {
   } catch { /* ignore transient poll errors */ }
 }
 
+function buildCurrentBatchRequest() {
+  // Build a 2-player SpotRequest from the Setup form (board is overridden per flop)
+  const form = readCurrentSetupFormForConfig();
+  if (form.players === 3) {
+    throw new Error('Batch Solve supports 2-player (heads-up) spots only');
+  }
+  const spot = {
+    board: 'AhKs2d',
+    range_oop: form.range_oop,
+    range_ip: form.range_ip,
+    starting_pot: form.starting_pot,
+    effective_stack: form.effective_stack,
+    rake_pct: form.rake_pct,
+    rake_cap: form.rake_cap,
+    allin_threshold: allinThresholdRequest(form.allin_threshold),
+    add_allin: form.add_allin,
+    max_raises: form.max_raises,
+    oop: form.oop,
+    ip: form.ip,
+    ...(form.icm ? { icm: form.icm } : {}),
+    ...(serverKeepsPositions && form.positions ? { positions: form.positions } : {}),
+  };
+  return buildBatchRequest({
+    name: $('batch-name')?.value || 'batch',
+    subset: $('batch-subset')?.value || 'custom',
+    flopsText: $('batch-flops')?.value || '',
+    outputDir: $('batch-outdir')?.value || '',
+    saveMode: $('batch-mode')?.value || 'small_cfr',
+    targetExploit: +($('batch-target')?.value || 0.3),
+    maxSeconds: +($('batch-timeout')?.value || 300),
+    skipExisting: !!$('batch-skip')?.checked,
+    spot,
+  });
+}
+
+async function refreshBatchTasks(selectName = null) {
+  const sel = $('batch-task-select');
+  if (!sel) return;
+  const keep = selectName ?? sel.value;
+  try {
+    const tasks = await api.batchTasks();
+    sel.innerHTML = '<option value="">saved batch tasks…</option>';
+    for (const t of tasks || []) {
+      const opt = document.createElement('option');
+      opt.value = t.name;
+      opt.textContent = `${t.name} (${t.existing}/${t.total} done · ${t.save_mode})`;
+      sel.appendChild(opt);
+    }
+    if (keep && [...sel.options].some(o => o.value === keep)) sel.value = keep;
+  } catch { /* ignore when server is older */ }
+}
+
+$('btn-batch-save-task')?.addEventListener('click', async () => {
+  try {
+    const req = buildCurrentBatchRequest();
+    const res = await api.batchSaveTask(req);
+    clearError();
+    toast(`Saved batch task "${res.name}" (${res.existing}/${res.total} done → ${res.output_dir})`);
+    refreshBatchTasks(res.name);
+  } catch (e) { reportError(e); }
+});
+
+$('btn-batch-load-task')?.addEventListener('click', async () => {
+  const name = $('batch-task-select')?.value;
+  if (!name) return toast('Pick a saved batch task first');
+  try {
+    const res = await api.batchLoadTask({ name });
+    const t = res.task;
+    if (t.spot) await applySpotToSetup(t.spot, { ranges: true });
+    if ($('batch-name')) $('batch-name').value = t.name || 'batch';
+    if ($('batch-subset')) $('batch-subset').value = t.subset ? String(t.subset) : 'custom';
+    if ($('batch-flops')) $('batch-flops').value = Array.isArray(t.flops) ? t.flops.join('\n') : '';
+    if ($('batch-mode') && t.save_mode) $('batch-mode').value = t.save_mode;
+    if ($('batch-target') && t.target_exploit_pct != null) $('batch-target').value = t.target_exploit_pct;
+    if ($('batch-timeout')) $('batch-timeout').value = t.max_seconds || 300;
+    if ($('batch-outdir')) $('batch-outdir').value = t.output_dir || '';
+    if ($('batch-skip')) $('batch-skip').checked = t.skip_existing !== false;
+    updateBatchSubsetVisibility();
+    updateBatchFlopHint();
+    clearError();
+    const remain = Math.max(0, (res.total || 0) - (res.existing || 0));
+    toast(`Loaded "${t.name}" (${res.existing}/${res.total} done, ${remain} remaining — click START BATCH to resume)`);
+  } catch (e) { reportError(e); }
+});
+
+$('btn-batch-delete-task')?.addEventListener('click', async () => {
+  const name = $('batch-task-select')?.value;
+  if (!name) return toast('Pick a saved batch task first');
+  if (!confirm(`Remove saved batch task "${name}"? (Solved .gto/.cfr files are kept.)`)) return;
+  try {
+    await api.batchDeleteTask({ name });
+    toast(`Removed saved task "${name}"`);
+    refreshBatchTasks('');
+  } catch (e) { reportError(e); }
+});
+
 $('btn-batch-start')?.addEventListener('click', async () => {
   try {
-    // Build a 2-player SpotRequest from the Setup form (board is overridden per flop)
-    const form = readCurrentSetupFormForConfig();
-    if (form.players === 3) {
-      return reportError(new Error('Batch Solve supports 2-player (heads-up) spots only'));
-    }
-    const spot = {
-      board: 'AhKs2d',
-      range_oop: form.range_oop,
-      range_ip: form.range_ip,
-      starting_pot: form.starting_pot,
-      effective_stack: form.effective_stack,
-      rake_pct: form.rake_pct,
-      rake_cap: form.rake_cap,
-      allin_threshold: allinThresholdRequest(form.allin_threshold),
-      add_allin: form.add_allin,
-      max_raises: form.max_raises,
-      oop: form.oop,
-      ip: form.ip,
-      ...(form.icm ? { icm: form.icm } : {}),
-      ...(serverKeepsPositions && form.positions ? { positions: form.positions } : {}),
-    };
-    const req = buildBatchRequest({
-      name: $('batch-name')?.value || 'batch',
-      subset: $('batch-subset')?.value || 'custom',
-      flopsText: $('batch-flops')?.value || '',
-      outputDir: $('batch-outdir')?.value || '',
-      saveMode: $('batch-mode')?.value || 'small_cfr',
-      targetExploit: +($('batch-target')?.value || 0.3),
-      maxIterations: +($('batch-iters')?.value || 500),
-      skipExisting: !!$('batch-skip')?.checked,
-      spot,
-    });
+    const req = buildCurrentBatchRequest();
     await api.batchStart(req);
     clearError();
     toast(`Batch started (${req.subset || req.flops.length} flops → ${req.output_dir})`);
+    refreshBatchTasks(req.name);
     pollBatchStatus();
   } catch (e) { reportError(e); }
 });
@@ -1795,13 +2060,21 @@ $('btn-batch-stop')?.addEventListener('click', async () => {
   } catch (e) { reportError(e); }
 });
 
-// Resume polling if a batch or save is already running on page reload
+// Resume polling if a batch, save, or load is already running on page reload
+refreshBatchTasks();
 pollBatchStatus();
 api.saveStatus().then(st => {
   if (st && st.state === 'saving') {
     $('btn-save').disabled = true;
     renderSaveProgress(st);
     pollSaveProgress();
+  }
+}).catch(() => {});
+api.loadStatus().then(st => {
+  if (st && st.state === 'loading') {
+    setLoadBusy(true);
+    renderLoadProgress(st);
+    pollLoadProgress();
   }
 }).catch(() => {});
 
@@ -1853,9 +2126,10 @@ const trustDial = initTrust($('trust-panel'), {
     if (state.solved && !state.saved &&
         !confirm('The current solve has not been saved — starting the sweep discards it. Continue?')) return;
     await api.solve({
-      max_iterations: +$('run-iters').value,
+      max_iterations: 1000000,
+      max_seconds: +($('run-timeout')?.value || 300),
       target_exploit_pct: +$('run-target').value,
-      check_every: +$('run-check').value,
+      check_every: 10,
       sweep: [],
     });
     state.solved = false;

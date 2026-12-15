@@ -397,6 +397,8 @@ async fn build(
 struct SolveRequest {
     #[serde(default = "default_iters")]
     max_iterations: u32,
+    #[serde(default)]
+    max_seconds: Option<f64>,
     #[serde(default = "default_target")]
     target_exploit_pct: f64,
     #[serde(default = "default_check")]
@@ -544,15 +546,18 @@ fn run(
                     g.synchronize()?;
                     synced = false;
                     let k = g.iteration - base;
+                    let timed_out = req.max_seconds.is_some_and(|lim| {
+                        lim.is_finite() && lim > 0.0 && start.elapsed().as_secs_f64() >= lim
+                    });
                     let due =
                         k % check == 0 && last_check.elapsed().as_secs_f64() >= 4.0 * eval_cost;
-                    if due || k >= req.max_iterations {
+                    if due || k >= req.max_iterations || timed_out {
                         let te = Instant::now();
                         let pr = g.progress(start.elapsed().as_secs_f64())?;
                         eval_cost = te.elapsed().as_secs_f64();
                         last_check = Instant::now();
                         record(&status, &pr, base, true);
-                        done = pr.exploit_pct_pot <= req.target_exploit_pct;
+                        done = pr.exploit_pct_pot <= req.target_exploit_pct || timed_out;
                         // Keep the browsable copy fresh without paying for a
                         // download at every check.
                         if done || last_sync.elapsed().as_secs_f64() > sync_every {
@@ -607,12 +612,15 @@ fn run(
         }
         s.iterate();
         let k = s.iteration - base;
-        if k % check == 0 || k >= req.max_iterations {
+        let timed_out = req.max_seconds.is_some_and(|lim| {
+            lim.is_finite() && lim > 0.0 && start.elapsed().as_secs_f64() >= lim
+        });
+        if k % check == 0 || k >= req.max_iterations || timed_out {
             let pr = s.progress(start.elapsed().as_secs_f64());
             checked = s.iteration;
             drop(s);
             record(&status, &pr, base, false);
-            if pr.exploit_pct_pot <= req.target_exploit_pct {
+            if pr.exploit_pct_pot <= req.target_exploit_pct || timed_out {
                 done = true;
                 break;
             }

@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use solver::{cfr::Solver, game::Spot, range::Range};
 
 use crate::{
-    bad_request, clean_positions, lock_unpoisoned, mem_cap_mb, node_budget, report_solve_watch,
-    sanitize_name, save_dispatch::{save_with_progress, DispatchSaveMode},
+    bad_request, clean_positions, lock_unpoisoned, mem_cap_mb, node_budget,
+    report_solve_watch_with_timeout, sanitize_name,
+    save_dispatch::{save_with_progress, DispatchSaveMode},
     saves_dir, storage_from_env, ApiError, AppState, SpotRequest,
 };
 
@@ -101,8 +102,12 @@ pub struct BatchStartRequest {
     pub save_mode: Option<String>,
     #[serde(default = "default_target")]
     pub target_exploit_pct: f64,
-    #[serde(default = "default_max_iters")]
-    pub max_iterations: u32,
+    #[serde(default)]
+    pub max_iterations: Option<u32>,
+    /// Per-flop timeout in seconds: if a flop has not reached `target_exploit_pct`
+    /// within this time, abandon it and move on to the next flop.
+    #[serde(default)]
+    pub max_seconds: Option<f64>,
     #[serde(default = "default_true")]
     pub skip_existing: bool,
 }
@@ -120,9 +125,22 @@ fn default_true() -> bool {
     true
 }
 
-/// Normalize a single flop token (strips optional `:weight` suffix and validates 3 distinct cards).
-pub fn normalize_flop(raw: &str) -> Result<String, String> {
-    let base = raw.split(':').next().unwrap_or("").trim();
+/// Parse a single flop token with optional `:weight` suffix (e.g. `"AsKd7c:1.0"` or `"AsKd7c"`).
+pub fn parse_flop_with_weight(raw: &str) -> Result<(String, f64), String> {
+    let mut parts = raw.splitn(2, ':');
+    let base = parts.next().unwrap_or("").trim();
+    let weight = match parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(w_str) => {
+            let w: f64 = w_str
+                .parse()
+                .map_err(|_| format!("invalid weight in flop {raw:?}"))?;
+            if !w.is_finite() || w < 0.0 {
+                return Err(format!("invalid weight in flop {raw:?}"));
+            }
+            w
+        }
+        None => 1.0,
+    };
     let compact: String = base.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
     if compact.len() != 6 {
         return Err(format!("invalid flop {raw:?}: expected 3 cards like AsKd7c"));
@@ -144,10 +162,15 @@ pub fn normalize_flop(raw: &str) -> Result<String, String> {
         out.push(r);
         out.push(s);
     }
-    Ok(out)
+    Ok((out, weight))
 }
 
-fn resolve_flops(req: &BatchStartRequest) -> Result<Vec<String>, String> {
+/// Normalize a single flop token (strips optional `:weight` suffix and validates 3 distinct cards).
+pub fn normalize_flop(raw: &str) -> Result<String, String> {
+    parse_flop_with_weight(raw).map(|(flop, _)| flop)
+}
+
+fn resolve_flops(req: &BatchStartRequest) -> Result<Vec<(String, f64)>, String> {
     if let Some(list) = &req.flops {
         if list.is_empty() {
             return Err("flop list is empty".to_string());
@@ -155,9 +178,9 @@ fn resolve_flops(req: &BatchStartRequest) -> Result<Vec<String>, String> {
         let mut out = Vec::with_capacity(list.len());
         let mut seen = std::collections::HashSet::new();
         for raw in list {
-            let norm = normalize_flop(raw)?;
+            let (norm, weight) = parse_flop_with_weight(raw)?;
             if seen.insert(norm.clone()) {
-                out.push(norm);
+                out.push((norm, weight));
             }
         }
         return Ok(out);
@@ -167,9 +190,273 @@ fn resolve_flops(req: &BatchStartRequest) -> Result<Vec<String>, String> {
             return Err(format!("unsupported flop subset {n} (expected 47, 95, or 184)"));
         }
         let sub = solver::cards::canonical_flops_subset(n);
-        return Ok(sub.into_iter().map(|(board, _weight)| board).collect());
+        return Ok(sub.into_iter().map(|(board, weight)| (board, weight as f64)).collect());
     }
     Err("provide either `flops` or `subset` (47, 95, or 184)".to_string())
+}
+
+fn write_weights_file(out_dir: &std::path::Path, flops: &[(String, f64)]) -> Result<(), String> {
+    let mut text = String::with_capacity(flops.len() * 14);
+    for (flop, weight) in flops {
+        text.push_str(flop);
+        text.push(':');
+        text.push_str(&format!("{weight}"));
+        text.push('\n');
+    }
+    let path = out_dir.join("weight.txt");
+    std::fs::write(&path, text)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SavedBatchTask {
+    pub name: String,
+    pub spot: SpotRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flops: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subset: Option<usize>,
+    pub output_dir: String,
+    pub save_mode: String,
+    pub target_exploit_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_iterations: Option<u32>,
+    pub skip_existing: bool,
+    pub saved_at: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct SavedBatchTaskSummary {
+    pub name: String,
+    pub output_dir: String,
+    pub save_mode: String,
+    pub total: usize,
+    pub existing: usize,
+    pub target_exploit_pct: f64,
+    pub max_seconds: Option<f64>,
+    pub saved_at: u64,
+}
+
+fn batch_tasks_dir() -> PathBuf {
+    saves_dir().join("_batch_tasks")
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn count_existing_outputs(
+    out_dir: &std::path::Path,
+    flops: &[(String, f64)],
+    mode: DispatchSaveMode,
+) -> usize {
+    let ext = mode.extension();
+    flops
+        .iter()
+        .filter(|(f, _)| out_dir.join(format!("{f}.{ext}")).exists())
+        .count()
+}
+
+fn task_from_request(
+    req: &BatchStartRequest,
+    out_dir: &std::path::Path,
+    mode: DispatchSaveMode,
+    weighted_flops: &[(String, f64)],
+) -> SavedBatchTask {
+    let flops = if req.subset.is_some() {
+        None
+    } else {
+        Some(
+            weighted_flops
+                .iter()
+                .map(|(f, w)| format!("{f}:{w}"))
+                .collect(),
+        )
+    };
+    SavedBatchTask {
+        name: req.name.trim().to_string(),
+        spot: req.spot.clone(),
+        flops,
+        subset: req.subset,
+        output_dir: out_dir.to_string_lossy().to_string(),
+        save_mode: mode.as_str().to_string(),
+        target_exploit_pct: req.target_exploit_pct,
+        max_seconds: req.max_seconds,
+        max_iterations: req.max_iterations,
+        skip_existing: req.skip_existing,
+        saved_at: unix_now(),
+    }
+}
+
+fn persist_batch_task(task: &SavedBatchTask, out_dir: &std::path::Path) -> Result<(), ApiError> {
+    let clean = sanitize_name(&task.name)?;
+    let text = serde_json::to_string_pretty(task)
+        .map_err(|e| bad_request(format!("cannot serialize batch task: {e}")))?;
+    let dir = batch_tasks_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| bad_request(format!("cannot create {}: {e}", dir.display())))?;
+    let central = dir.join(format!("{clean}.json"));
+    std::fs::write(&central, &text)
+        .map_err(|e| bad_request(format!("cannot write {}: {e}", central.display())))?;
+    // Also mirror inside output_dir so the output folder is self-contained.
+    if std::fs::create_dir_all(out_dir).is_ok() {
+        let _ = std::fs::write(out_dir.join("batch_task.json"), &text);
+    }
+    Ok(())
+}
+
+/// POST `/api/batch/task/save`
+pub async fn save_task(
+    Json(req): Json<BatchStartRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mode = DispatchSaveMode::parse(req.save_mode.as_deref().or(Some("small_cfr")))
+        .map_err(bad_request)?;
+    if !(req.target_exploit_pct.is_finite() && req.target_exploit_pct > 0.0) {
+        return Err(bad_request("target_exploit_pct must be positive"));
+    }
+    if let Some(s) = req.max_seconds {
+        if !s.is_finite() || s <= 0.0 {
+            return Err(bad_request("max_seconds must be positive"));
+        }
+    }
+    validate_spot(&req.spot)?;
+    let weighted_flops = resolve_flops(&req).map_err(bad_request)?;
+    let out_dir = resolve_output_dir(&req)?;
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| bad_request(format!("cannot create output directory {}: {e}", out_dir.display())))?;
+    write_weights_file(&out_dir, &weighted_flops).map_err(bad_request)?;
+
+    let task = task_from_request(&req, &out_dir, mode, &weighted_flops);
+    persist_batch_task(&task, &out_dir)?;
+    let existing = count_existing_outputs(&out_dir, &weighted_flops, mode);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "name": task.name,
+        "output_dir": task.output_dir,
+        "total": weighted_flops.len(),
+        "existing": existing,
+    })))
+}
+
+/// GET `/api/batch/tasks`
+pub async fn list_tasks() -> Json<Vec<SavedBatchTaskSummary>> {
+    let dir = batch_tasks_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Json(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(task) = serde_json::from_str::<SavedBatchTask>(&text) else {
+            continue;
+        };
+        let mode = DispatchSaveMode::parse(Some(&task.save_mode))
+            .unwrap_or(DispatchSaveMode::SmallCfr);
+        let probe_req = BatchStartRequest {
+            name: task.name.clone(),
+            spot: task.spot.clone(),
+            flops: task.flops.clone(),
+            subset: task.subset,
+            output_dir: Some(task.output_dir.clone()),
+            save_mode: Some(task.save_mode.clone()),
+            target_exploit_pct: task.target_exploit_pct,
+            max_iterations: task.max_iterations,
+            max_seconds: task.max_seconds,
+            skip_existing: task.skip_existing,
+        };
+        let weighted = resolve_flops(&probe_req).unwrap_or_default();
+        let existing = count_existing_outputs(std::path::Path::new(&task.output_dir), &weighted, mode);
+        out.push(SavedBatchTaskSummary {
+            name: task.name,
+            output_dir: task.output_dir,
+            save_mode: task.save_mode,
+            total: weighted.len(),
+            existing,
+            target_exploit_pct: task.target_exploit_pct,
+            max_seconds: task.max_seconds,
+            saved_at: task.saved_at,
+        });
+    }
+    out.sort_by(|a, b| b.saved_at.cmp(&a.saved_at).then_with(|| a.name.cmp(&b.name)));
+    Json(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskNameRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// POST `/api/batch/task/load`
+pub async fn load_task(
+    Json(req): Json<TaskNameRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let file_path = if let Some(p) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(p);
+        if pb.is_dir() { pb.join("batch_task.json") } else { pb }
+    } else if let Some(name) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = sanitize_name(name)?;
+        batch_tasks_dir().join(format!("{clean}.json"))
+    } else {
+        return Err(bad_request("provide `name` or `path`"));
+    };
+    let text = std::fs::read_to_string(&file_path)
+        .map_err(|e| bad_request(format!("cannot read {}: {e}", file_path.display())))?;
+    let task: SavedBatchTask = serde_json::from_str(&text)
+        .map_err(|e| bad_request(format!("invalid batch task file: {e}")))?;
+    let mode = DispatchSaveMode::parse(Some(&task.save_mode)).unwrap_or(DispatchSaveMode::SmallCfr);
+    let probe_req = BatchStartRequest {
+        name: task.name.clone(),
+        spot: task.spot.clone(),
+        flops: task.flops.clone(),
+        subset: task.subset,
+        output_dir: Some(task.output_dir.clone()),
+        save_mode: Some(task.save_mode.clone()),
+        target_exploit_pct: task.target_exploit_pct,
+        max_iterations: task.max_iterations,
+        max_seconds: task.max_seconds,
+        skip_existing: task.skip_existing,
+    };
+    let weighted = resolve_flops(&probe_req).unwrap_or_default();
+    let existing = count_existing_outputs(std::path::Path::new(&task.output_dir), &weighted, mode);
+    Ok(Json(serde_json::json!({
+        "task": task,
+        "total": weighted.len(),
+        "existing": existing,
+    })))
+}
+
+/// POST `/api/batch/task/delete`
+pub async fn delete_task(
+    Json(req): Json<TaskNameRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad_request("provide `name`"))?;
+    let clean = sanitize_name(name)?;
+    let path = batch_tasks_dir().join(format!("{clean}.json"));
+    if path.exists() {
+        std::fs::remove_file(&path)
+            .map_err(|e| bad_request(format!("cannot delete {}: {e}", path.display())))?;
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 fn resolve_output_dir(req: &BatchStartRequest) -> Result<PathBuf, ApiError> {
@@ -210,11 +497,19 @@ pub async fn start(
     if !(req.target_exploit_pct.is_finite() && req.target_exploit_pct > 0.0) {
         return Err(bad_request("target_exploit_pct must be positive"));
     }
-    if req.max_iterations == 0 {
-        return Err(bad_request("max_iterations must be at least 1"));
+    if let Some(s) = req.max_seconds {
+        if !s.is_finite() || s <= 0.0 {
+            return Err(bad_request("max_seconds must be positive"));
+        }
     }
+    let max_iters = match (req.max_iterations, req.max_seconds) {
+        (Some(0), _) => return Err(bad_request("max_iterations must be at least 1")),
+        (Some(n), _) => n,
+        (None, Some(_)) => u32::MAX,
+        (None, None) => default_max_iters(),
+    };
     validate_spot(&req.spot)?;
-    let flops = resolve_flops(&req).map_err(bad_request)?;
+    let weighted_flops = resolve_flops(&req).map_err(bad_request)?;
     let out_dir = resolve_output_dir(&req)?;
 
     // Ensure no conflicting background job is running.
@@ -239,7 +534,11 @@ pub async fn start(
 
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| bad_request(format!("cannot create output directory {}: {e}", out_dir.display())))?;
+    write_weights_file(&out_dir, &weighted_flops).map_err(bad_request)?;
+    let saved_task = task_from_request(&req, &out_dir, mode, &weighted_flops);
+    let _ = persist_batch_task(&saved_task, &out_dir);
 
+    let flops: Vec<String> = weighted_flops.into_iter().map(|(f, _)| f).collect();
     let out_dir_str = out_dir.to_string_lossy().to_string();
     let total = flops.len();
 
@@ -286,7 +585,7 @@ pub async fn start(
     let stop = state.batch.stop.clone();
     let spot = req.spot.clone();
     let target = req.target_exploit_pct;
-    let max_iters = req.max_iterations;
+    let max_seconds = req.max_seconds;
     let skip_existing = req.skip_existing;
 
     std::thread::spawn(move || {
@@ -300,6 +599,7 @@ pub async fn start(
             mode,
             target,
             max_iters,
+            max_seconds,
             skip_existing,
         );
     });
@@ -369,6 +669,7 @@ fn run_batch_worker(
     mode: DispatchSaveMode,
     target_exploit_pct: f64,
     max_iterations: u32,
+    max_seconds: Option<f64>,
     skip_existing: bool,
 ) {
     let _guard = RunningGuard {
@@ -455,12 +756,21 @@ fn run_batch_worker(
             }
         }
 
+        let status_engine = status.clone();
         let status_watch = status.clone();
-        let (iters, pct, engine) = report_solve_watch(
+        let (iters, pct, engine, timed_out) = report_solve_watch_with_timeout(
             &mut solver,
             max_iterations,
             target_exploit_pct,
+            max_seconds,
             &stop,
+            &move |eng| {
+                let mut st = lock_unpoisoned(&status_engine);
+                st.current_engine = eng.to_string();
+                if let Some(item) = st.items.get_mut(idx) {
+                    item.engine = eng.to_string();
+                }
+            },
             &move |it, exploit| {
                 let mut st = lock_unpoisoned(&status_watch);
                 st.current_iter = it;
@@ -475,12 +785,34 @@ fn run_batch_worker(
         if pct < 0.0 || stop.load(Ordering::Relaxed) {
             drop(solver);
             let mut st = lock_unpoisoned(&status);
+            st.current_engine = engine.to_string();
             if let Some(item) = st.items.get_mut(idx) {
                 item.status = "stopped".to_string();
+                item.engine = engine.to_string();
                 item.seconds = flop_t0.elapsed().as_secs_f64();
             }
             was_stopped = true;
             break;
+        }
+
+        if timed_out {
+            drop(solver);
+            let secs = flop_t0.elapsed().as_secs_f64();
+            let mut st = lock_unpoisoned(&status);
+            st.done += 1;
+            st.failed += 1;
+            st.current_iter = iters;
+            st.current_exploit_pct = pct;
+            st.current_engine = engine.to_string();
+            if let Some(item) = st.items.get_mut(idx) {
+                item.status = "failed".to_string();
+                item.iterations = iters;
+                item.exploit_pct = pct;
+                item.engine = engine.to_string();
+                item.seconds = secs;
+                item.error = format!("timeout after {secs:.0}s (it {iters}, {pct:.2}%)");
+            }
+            continue;
         }
 
         {
@@ -584,9 +916,11 @@ mod tests {
         let state = Arc::new(AppState::default());
         let app = Router::new()
             .route("/api/spot", post(crate::build_spot))
+            .route("/api/status", get(crate::get_status))
             .route("/api/save", post(crate::save_solve))
             .route("/api/save/status", get(crate::get_save_status))
             .route("/api/load", post(crate::load_solve))
+            .route("/api/load/status", get(crate::get_load_status))
             .with_state(state.clone());
 
         let spot = serde_json::json!({
@@ -642,6 +976,32 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{resp}");
+
+        let (st, resp) = post_json(
+            app.clone(),
+            "/api/load",
+            serde_json::json!({ "path": tmp_str, "async": true }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let start_json: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(start_json["started"], true);
+
+        let mut load_st = serde_json::Value::Null;
+        for _ in 0..300 {
+            let (s, v) = get_json(app.clone(), "/api/load/status").await;
+            assert_eq!(s, StatusCode::OK);
+            if v["state"] != "loading" {
+                load_st = v;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(load_st["state"], "done", "load status: {load_st}");
+        assert_eq!(load_st["percent"], 100.0);
+        let (s, spot_st) = get_json(app.clone(), "/api/status").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(spot_st["spot_request"]["board"], "Ks7h2d3c4s");
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -696,6 +1056,8 @@ mod tests {
         assert_eq!(final_st["done"], 1);
         assert_eq!(final_st["failed"], 0);
         assert!(out_dir.join("Qs9d4c.gto").exists());
+        let weights_txt = std::fs::read_to_string(out_dir.join("weight.txt")).unwrap();
+        assert_eq!(weights_txt, "Qs9d4c:1\n");
 
         // Second run with skip_existing=true skips Qs9d4c immediately
         let (st, resp) = post_json(app.clone(), "/api/batch/start", req).await;
@@ -712,6 +1074,7 @@ mod tests {
         }
         assert_eq!(final_st2["skipped"], 1, "expected skip on resume: {final_st2}");
         let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_file(batch_tasks_dir().join("test_batch.json"));
     }
 
     #[tokio::test]
@@ -719,8 +1082,10 @@ mod tests {
         let state = Arc::new(AppState::default());
         let app = Router::new()
             .route("/api/spot", post(crate::build_spot))
+            .route("/api/status", get(crate::get_status))
             .route("/api/save", post(crate::save_solve))
             .route("/api/load", post(crate::load_solve))
+            .route("/api/load/status", get(crate::get_load_status))
             .route("/api/batch/start", post(start))
             .route("/api/batch/status", get(status))
             .with_state(state.clone());
@@ -766,6 +1131,32 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{resp}");
+
+        let (st, resp) = post_json(
+            app.clone(),
+            "/api/load",
+            serde_json::json!({ "path": tmp_str, "async": true }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let start_json: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(start_json["started"], true);
+
+        let mut load_st = serde_json::Value::Null;
+        for _ in 0..300 {
+            let (s, v) = get_json(app.clone(), "/api/load/status").await;
+            assert_eq!(s, StatusCode::OK);
+            if v["state"] != "loading" {
+                load_st = v;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(load_st["state"], "done", "load status: {load_st}");
+        assert_eq!(load_st["percent"], 100.0);
+        let (s, spot_st) = get_json(app.clone(), "/api/status").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(spot_st["spot_request"]["board"], "Ks7h2d3c4s");
         let _ = std::fs::remove_file(&tmp);
 
         let out_dir = std::env::temp_dir().join(format!(
@@ -807,6 +1198,76 @@ mod tests {
         assert_eq!(final_st["save_mode"], "compact_gto");
         assert_eq!(final_st["done"], 1);
         assert!(out_dir.join("Qs9d4c.gto").exists());
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("weight.txt")).unwrap(),
+            "Qs9d4c:1\n"
+        );
+        assert!(out_dir.join("batch_task.json").exists());
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_file(batch_tasks_dir().join("compact_batch.json"));
+    }
+
+    #[tokio::test]
+    async fn batch_task_save_list_load_delete_works() {
+        let app = Router::new()
+            .route("/api/batch/tasks", get(list_tasks))
+            .route("/api/batch/task/save", post(save_task))
+            .route("/api/batch/task/load", post(load_task))
+            .route("/api/batch/task/delete", post(delete_task));
+
+        let task_name = format!("unit_task_{}", std::process::id());
+        let out_dir = std::env::temp_dir().join(&task_name);
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let req = serde_json::json!({
+            "name": task_name,
+            "spot": {
+                "board": "AhKs2d",
+                "range_oop": "AA,KK",
+                "range_ip": "QQ,JJ",
+                "starting_pot": 100.0,
+                "effective_stack": 100.0,
+                "oop": [{"bet":"50","raise":"","donk":""},{"bet":"","raise":"","donk":""},{"bet":"","raise":"","donk":""}],
+                "ip": [{"bet":"50","raise":"","donk":""},{"bet":"","raise":"","donk":""},{"bet":"","raise":"","donk":""}]
+            },
+            "flops": ["AsKd7c:1.0", "Qs9d4c:0.8"],
+            "output_dir": out_dir.to_string_lossy().to_string(),
+            "save_mode": "compact_gto",
+            "target_exploit_pct": 0.3,
+            "max_seconds": 300.0,
+            "skip_existing": true
+        });
+        let (st, resp) = post_json(app.clone(), "/api/batch/task/save", req).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        assert!(out_dir.join("batch_task.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("weight.txt")).unwrap(),
+            "AsKd7c:1\nQs9d4c:0.8\n"
+        );
+
+        let (st, list) = get_json(app.clone(), "/api/batch/tasks").await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(list.as_array().unwrap().iter().any(|x| x["name"] == task_name));
+
+        let (st, resp) = post_json(
+            app.clone(),
+            "/api/batch/task/load",
+            serde_json::json!({ "name": task_name }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let loaded: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(loaded["total"], 2);
+        assert_eq!(loaded["existing"], 0);
+        assert_eq!(loaded["task"]["max_seconds"], 300.0);
+
+        let (st, resp) = post_json(
+            app.clone(),
+            "/api/batch/task/delete",
+            serde_json::json!({ "name": task_name }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
         let _ = std::fs::remove_dir_all(&out_dir);
     }
 }

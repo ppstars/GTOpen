@@ -2,6 +2,12 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.45.0 - 2026-12-15
+
+- **Faster saving with multi-threaded compression.** `.gto` saves now use multi-threaded zstd compression and streamlined full-tree compact streaming, cutting save times significantly without changing file compatibility.
+- **Live load progress.** Loading `.gto` or `.cfr` files now runs in the background with a progress bar showing phase, megabytes read, and node counts.
+- **Copy and paste Setup JSON.** Added a `Copy / Paste JSON` dialog next to Config Export/Import so you can copy or paste Setup JSON text directly without saving a `.json` file first.
+
 ## 1.44.0 - 2026-12-15
 
 - **Compact Full `.gto` save mode.** Added a maximum-compression full-tree `.gto` save option (`Compact Full .gto`) in both Postflop saving and the Batch Solve Queue. It keeps all flop, turn, and river strategies for immediate browsing while shrinking full saves dramatically by omitting solver resume regrets, storing `n - 1` actions, using 8-bit river precision with zero-reach pruning, and raising compression.

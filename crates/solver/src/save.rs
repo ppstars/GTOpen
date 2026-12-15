@@ -58,6 +58,16 @@ pub struct SaveProgress {
     pub nodes_total: u64,
 }
 
+/// Streaming progress reported during `Solver::load_with_storage_progress`.
+#[derive(Debug, Clone)]
+pub struct LoadProgress {
+    pub phase: &'static str,
+    pub bytes_read: u64,
+    pub bytes_total: u64,
+    pub nodes_done: u64,
+    pub nodes_total: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Header {
     config: SpotConfig,
@@ -124,6 +134,19 @@ impl<W: Write> Write for CountingWriter<W> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
+    }
+}
+
+struct CountingReader<R> {
+    inner: R,
+    count: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
     }
 }
 
@@ -653,7 +676,7 @@ impl Solver {
         let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
         let bytes_counter = Arc::new(AtomicU64::new(0));
         let mut cw = CountingWriter {
-            inner: BufWriter::with_capacity(256 * 1024, file),
+            inner: BufWriter::with_capacity(1024 * 1024, file),
             count: Arc::clone(&bytes_counter),
         };
 
@@ -702,6 +725,12 @@ impl Solver {
 
         let mut enc =
             zstd::stream::write::Encoder::new(cw, zstd_level).map_err(|e| e.to_string())?;
+        let mt_workers = std::thread::available_parallelism()
+            .map(|n| n.get().min(16) as u32)
+            .unwrap_or(4);
+        if mt_workers > 1 {
+            let _ = enc.multithread(mt_workers);
+        }
 
         if mode == SaveMode::Compact {
             self.write_compact_stream(
@@ -838,6 +867,19 @@ impl Solver {
             on_progress: &'a mut F,
             q16_buf: Vec<u16>,
             q8_buf: Vec<u8>,
+            f32_pool: Vec<Vec<f32>>,
+        }
+
+        impl<'a, W: Write, F: FnMut(SaveProgress)> CompactCtx<'a, W, F> {
+            fn take_f32(&mut self, len: usize) -> Vec<f32> {
+                let mut v = self.f32_pool.pop().unwrap_or_default();
+                v.resize(len, 0.0);
+                v
+            }
+
+            fn put_f32(&mut self, v: Vec<f32>) {
+                self.f32_pool.push(v);
+            }
         }
 
         fn dfs<W: Write, F: FnMut(SaveProgress)>(
@@ -862,7 +904,7 @@ impl Solver {
                         return Ok(());
                     }
 
-                    let mut sigma = vec![0f32; na * nh];
+                    let mut sigma = ctx.take_f32(na * nh);
                     ctx.solver.average_strategy_into(node_idx, node, &mut sigma);
 
                     if na > 1 {
@@ -954,19 +996,33 @@ impl Solver {
                         });
                     }
 
-                    let mut child_reach_p = vec![0f32; nh];
-                    for a in 0..na {
-                        let sig = &sigma[a * nh..(a + 1) * nh];
-                        for i in 0..nh {
-                            child_reach_p[i] = active_reach[i] * sig[i];
+                    let children = &spot.tree.children
+                        [node.children_start as usize..node.children_start as usize + na];
+                    let has_non_terminal = children.iter().any(|&child| {
+                        let k = spot.tree.nodes[child as usize].kind;
+                        k == KIND_ACTION || k == KIND_CHANCE
+                    });
+                    if has_non_terminal {
+                        let mut child_reach_p = ctx.take_f32(nh);
+                        for a in 0..na {
+                            let child = spot.tree.children[node.children_start as usize + a];
+                            let ckind = spot.tree.nodes[child as usize].kind;
+                            if ckind != KIND_ACTION && ckind != KIND_CHANCE {
+                                continue;
+                            }
+                            let sig = &sigma[a * nh..(a + 1) * nh];
+                            for i in 0..nh {
+                                child_reach_p[i] = active_reach[i] * sig[i];
+                            }
+                            if p == 0 {
+                                dfs(ctx, child, dealt, &child_reach_p, reach1)?;
+                            } else {
+                                dfs(ctx, child, dealt, reach0, &child_reach_p)?;
+                            }
                         }
-                        let child = spot.tree.children[node.children_start as usize + a];
-                        if p == 0 {
-                            dfs(ctx, child, dealt, &child_reach_p, reach1)?;
-                        } else {
-                            dfs(ctx, child, dealt, reach0, &child_reach_p)?;
-                        }
+                        ctx.put_f32(child_reach_p);
                     }
+                    ctx.put_f32(sigma);
                     Ok(())
                 }
                 KIND_CHANCE => {
@@ -975,8 +1031,8 @@ impl Solver {
                     } else {
                         Vec::new()
                     };
-                    let mut next_r0 = reach0.to_vec();
-                    let mut next_r1 = reach1.to_vec();
+                    let mut next_r0 = ctx.take_f32(reach0.len());
+                    let mut next_r1 = ctx.take_f32(reach1.len());
                     for c in 0..52u8 {
                         let child = spot.tree.children[node.children_start as usize + c as usize];
                         if child == SENTINEL || dealt.contains(c) {
@@ -1009,6 +1065,8 @@ impl Solver {
                         }
                         dfs(ctx, child, dealt.push(c), &next_r0, &next_r1)?;
                     }
+                    ctx.put_f32(next_r1);
+                    ctx.put_f32(next_r0);
                     Ok(())
                 }
                 _ => Ok(()),
@@ -1025,6 +1083,7 @@ impl Solver {
             on_progress,
             q16_buf: Vec::new(),
             q8_buf: Vec::new(),
+            f32_pool: Vec::new(),
         };
         let spot = &*self.spot;
         dfs(&mut ctx, 0, Dealt::default(), &spot.weights[0], &spot.weights[1])?;
@@ -1120,12 +1179,32 @@ impl Solver {
     }
 
     pub fn load_with_storage(path: &str, storage: Storage) -> Result<Solver, String> {
+        Self::load_with_storage_progress(path, storage, |_| {})
+    }
+
+    pub fn load_with_storage_progress<F: FnMut(LoadProgress)>(
+        path: &str,
+        storage: Storage,
+        mut on_progress: F,
+    ) -> Result<Solver, String> {
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        let mut r = BufReader::with_capacity(256 * 1024, file);
+        let bytes_total = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let bytes_counter = Arc::new(AtomicU64::new(0));
+        let mut r = CountingReader {
+            inner: BufReader::with_capacity(512 * 1024, file),
+            count: Arc::clone(&bytes_counter),
+        };
+        on_progress(LoadProgress {
+            phase: "header",
+            bytes_read: 0,
+            bytes_total,
+            nodes_done: 0,
+            nodes_total: 0,
+        });
         let mut magic = [0u8; 10];
         r.read_exact(&mut magic).map_err(|e| e.to_string())?;
         if magic == MAGIC_V4 {
-            return Self::load_v4(&mut r, storage);
+            return Self::load_v4(&mut r, storage, bytes_total, &bytes_counter, &mut on_progress);
         }
         if magic != MAGIC && magic != MAGIC_ICM {
             return Err("not a solver save file".to_string());
@@ -1151,6 +1230,13 @@ impl Solver {
             .tree
             .carry_aggressor_through_checks
             .get_or_insert(true);
+        on_progress(LoadProgress {
+            phase: "tree",
+            bytes_read: bytes_counter.load(Ordering::Relaxed),
+            bytes_total,
+            nodes_done: 0,
+            nodes_total: 0,
+        });
         let spot = Spot::new_lenient(config)?;
         // Refuse malformed lock entries here, while no state depends on them:
         // installed unchecked they would panic at the first query instead.
@@ -1195,14 +1281,32 @@ impl Solver {
                 let bytes: &mut [u8] = unsafe {
                     std::slice::from_raw_parts_mut(b.slice(0, len).as_mut_ptr() as *mut u8, len * 4)
                 };
-                r.read_exact(bytes).map_err(|e| e.to_string())?;
+                for chunk in bytes.chunks_mut(4 * 1024 * 1024) {
+                    r.read_exact(chunk).map_err(|e| e.to_string())?;
+                    on_progress(LoadProgress {
+                        phase: "arenas",
+                        bytes_read: bytes_counter.load(Ordering::Relaxed),
+                        bytes_total,
+                        nodes_done: 0,
+                        nodes_total: 0,
+                    });
+                }
                 continue;
             }
             let mut buf = vec![0f32; len];
             {
                 let bytes: &mut [u8] =
                     unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, len * 4) };
-                r.read_exact(bytes).map_err(|e| e.to_string())?;
+                for chunk in bytes.chunks_mut(4 * 1024 * 1024) {
+                    r.read_exact(chunk).map_err(|e| e.to_string())?;
+                    on_progress(LoadProgress {
+                        phase: "arenas",
+                        bytes_read: bytes_counter.load(Ordering::Relaxed),
+                        bytes_total,
+                        nodes_done: 0,
+                        nodes_total: 0,
+                    });
+                }
             }
             let nh = solver.spot.hands[p].len();
             for (idx, node) in solver.spot.tree.nodes.iter().enumerate() {
@@ -1215,10 +1319,23 @@ impl Solver {
                 }
             }
         }
+        on_progress(LoadProgress {
+            phase: "finish",
+            bytes_read: bytes_total.max(bytes_counter.load(Ordering::Relaxed)),
+            bytes_total,
+            nodes_done: 0,
+            nodes_total: 0,
+        });
         Ok(solver)
     }
 
-    fn load_v4<R: Read>(r: &mut R, storage: Storage) -> Result<Solver, String> {
+    fn load_v4<R: Read, F: FnMut(LoadProgress)>(
+        r: &mut R,
+        storage: Storage,
+        bytes_total: u64,
+        bytes_counter: &Arc<AtomicU64>,
+        on_progress: &mut F,
+    ) -> Result<Solver, String> {
         let mut header_line = Vec::new();
         loop {
             let mut b = [0u8; 1];
@@ -1236,6 +1353,13 @@ impl Solver {
             .tree
             .carry_aggressor_through_checks
             .get_or_insert(true);
+        on_progress(LoadProgress {
+            phase: "tree",
+            bytes_read: bytes_counter.load(Ordering::Relaxed),
+            bytes_total,
+            nodes_done: 0,
+            nodes_total: 0,
+        });
         let spot = Spot::new_lenient(config)?;
         validate_locks(&spot, &header.locks).map_err(|e| format!("bad lock section: {e}"))?;
 
@@ -1264,12 +1388,31 @@ impl Solver {
             let mut tmp_u16: Vec<u16> = Vec::new();
             let mut tmp_u8: Vec<u8> = Vec::new();
             let mut u32_buf = [0u8; 4];
+            let mut nodes_done = 0u64;
+
+            on_progress(LoadProgress {
+                phase: "arenas",
+                bytes_read: bytes_counter.load(Ordering::Relaxed),
+                bytes_total,
+                nodes_done: 0,
+                nodes_total: 0,
+            });
 
             loop {
                 dec.read_exact(&mut u32_buf).map_err(|e| e.to_string())?;
                 let node_idx = u32::from_le_bytes(u32_buf);
                 if node_idx == u32::MAX {
                     break;
+                }
+                nodes_done += 1;
+                if nodes_done % 64 == 0 {
+                    on_progress(LoadProgress {
+                        phase: "arenas",
+                        bytes_read: bytes_counter.load(Ordering::Relaxed),
+                        bytes_total,
+                        nodes_done,
+                        nodes_total: 0,
+                    });
                 }
                 let node = solver
                     .spot
@@ -1374,9 +1517,24 @@ impl Solver {
             }
 
             if header.iso_folded || !solver.locks.is_empty() {
+                on_progress(LoadProgress {
+                    phase: "symmetry",
+                    bytes_read: bytes_counter.load(Ordering::Relaxed),
+                    bytes_total,
+                    nodes_done,
+                    nodes_total: nodes_done,
+                });
                 solver.mark_sym_dirty();
                 solver.ensure_symmetric();
             }
+
+            on_progress(LoadProgress {
+                phase: "finish",
+                bytes_read: bytes_total.max(bytes_counter.load(Ordering::Relaxed)),
+                bytes_total,
+                nodes_done,
+                nodes_total: nodes_done,
+            });
 
             return Ok(solver);
         }
@@ -1385,10 +1543,18 @@ impl Solver {
         dec.read_exact(&mut u64_buf).map_err(|e| e.to_string())?;
         let num_nodes = u64::from_le_bytes(u64_buf);
 
+        on_progress(LoadProgress {
+            phase: "arenas",
+            bytes_read: bytes_counter.load(Ordering::Relaxed),
+            bytes_total,
+            nodes_done: 0,
+            nodes_total: num_nodes,
+        });
+
         let mut tmp_i16: Vec<i16> = Vec::new();
         let mut tmp_u16: Vec<u16> = Vec::new();
 
-        for _ in 0..num_nodes {
+        for done_idx in 0..num_nodes {
             let mut u32_buf = [0u8; 4];
             dec.read_exact(&mut u32_buf).map_err(|e| e.to_string())?;
             let node_idx = u32::from_le_bytes(u32_buf);
@@ -1457,9 +1623,26 @@ impl Solver {
                 }
                 Store::I16 { .. } => unreachable!(),
             }
+            let nodes_done = done_idx + 1;
+            if nodes_done % 64 == 0 || nodes_done == num_nodes {
+                on_progress(LoadProgress {
+                    phase: "arenas",
+                    bytes_read: bytes_counter.load(Ordering::Relaxed),
+                    bytes_total,
+                    nodes_done,
+                    nodes_total: num_nodes,
+                });
+            }
         }
 
         let mut turn_evs: Option<HashMap<u32, [Vec<f32>; 2]>> = if header.has_turn_leaf_evs {
+            on_progress(LoadProgress {
+                phase: "turn_evs",
+                bytes_read: bytes_counter.load(Ordering::Relaxed),
+                bytes_total,
+                nodes_done: num_nodes,
+                nodes_total: num_nodes,
+            });
             dec.read_exact(&mut u64_buf).map_err(|e| e.to_string())?;
             let num_leaves = u64::from_le_bytes(u64_buf) as usize;
             let nh0 = solver.spot.hands[0].len();
@@ -1487,6 +1670,13 @@ impl Solver {
         };
 
         if header.iso_folded || !solver.locks.is_empty() {
+            on_progress(LoadProgress {
+                phase: "symmetry",
+                bytes_read: bytes_counter.load(Ordering::Relaxed),
+                bytes_total,
+                nodes_done: num_nodes,
+                nodes_total: num_nodes,
+            });
             if solver.is_small_save {
                 symmetrize_small_save(&mut solver, &mut turn_evs);
             } else {
@@ -1498,6 +1688,14 @@ impl Solver {
         if let Some(map) = turn_evs {
             solver.turn_leaf_evs = Some(Arc::new(map));
         }
+
+        on_progress(LoadProgress {
+            phase: "finish",
+            bytes_read: bytes_total.max(bytes_counter.load(Ordering::Relaxed)),
+            bytes_total,
+            nodes_done: num_nodes,
+            nodes_total: num_nodes,
+        });
 
         Ok(solver)
     }

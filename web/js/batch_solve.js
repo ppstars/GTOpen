@@ -38,13 +38,14 @@ export function normalizeFlopToken(raw) {
 }
 
 /** Parse a pasted flop list (newline, comma, semicolon, or space separated).
- *  Automatically strips Pio weights like "AsKd7c:1.0" or trailing numeric weights.
- *  Returns { flops: string[], invalid: string[], duplicates: number }. */
+ *  Preserves Pio weights like "AsKd7c:1.0" or trailing numeric weights ("Tc9c8d 1.5").
+ *  Returns { flops: string[], weights: number[], invalid: string[], duplicates: number }. */
 export function parseFlopList(text) {
   if (!text || typeof text !== 'string') {
-    return { flops: [], invalid: [], duplicates: 0 };
+    return { flops: [], weights: [], invalid: [], duplicates: 0 };
   }
   const flops = [];
+  const weights = [];
   const invalid = [];
   const seen = new Set();
   let duplicates = 0;
@@ -57,17 +58,32 @@ export function parseFlopList(text) {
 
   for (let i = 0; i < rawTokens.length; i++) {
     const tok = rawTokens[i];
-    // Ignore bare numeric weights that follow a flop (e.g. "AsKd7c 1.0")
-    if (/^\d+(?:\.\d+)?$/.test(tok)) continue;
+    // Bare numeric weight that follows a flop (e.g. "Tc9c8d 1.5")
+    if (/^\d+(?:\.\d+)?$/.test(tok)) {
+      if (weights.length > 0) {
+        const w = Number(tok);
+        if (Number.isFinite(w) && w >= 0) weights[weights.length - 1] = w;
+      }
+      continue;
+    }
     // Handle 3 separate space-separated cards like "As Kd 7c"
     if (tok.length === 2 && i + 2 < rawTokens.length &&
         rawTokens[i + 1].length === 2 && rawTokens[i + 2].length === 2) {
       const combined = normalizeFlopToken(tok + rawTokens[i + 1] + rawTokens[i + 2]);
       if (combined) {
         if (seen.has(combined)) duplicates++;
-        else { seen.add(combined); flops.push(combined); }
+        else { seen.add(combined); flops.push(combined); weights.push(1); }
         i += 2;
         continue;
+      }
+    }
+    const colonIdx = tok.indexOf(':');
+    let weight = 1;
+    if (colonIdx !== -1) {
+      const wStr = tok.slice(colonIdx + 1).trim();
+      if (wStr !== '') {
+        const w = Number(wStr);
+        if (Number.isFinite(w) && w >= 0) weight = w;
       }
     }
     const norm = normalizeFlopToken(tok);
@@ -78,9 +94,10 @@ export function parseFlopList(text) {
     } else {
       seen.add(norm);
       flops.push(norm);
+      weights.push(weight);
     }
   }
-  return { flops, invalid, duplicates };
+  return { flops, weights, invalid, duplicates };
 }
 
 /** Format byte count cleanly for UI display. */
@@ -129,7 +146,7 @@ export function buildBatchRequest({
   outputDir,
   saveMode = 'small_cfr',
   targetExploit = 0.3,
-  maxIterations = 500,
+  maxSeconds = 300,
   skipExisting = true,
   spot,
 }) {
@@ -144,12 +161,12 @@ export function buildBatchRequest({
     throw new Error(`Invalid save mode: ${saveMode}`);
   }
   const target = Number(targetExploit);
-  const maxIter = Math.round(Number(maxIterations));
+  const maxSec = Number(maxSeconds);
   if (!Number.isFinite(target) || target <= 0) {
     throw new Error('target_exploit_pct must be > 0');
   }
-  if (!Number.isFinite(maxIter) || maxIter < 1) {
-    throw new Error('max_iterations must be >= 1');
+  if (!Number.isFinite(maxSec) || maxSec < 1) {
+    throw new Error('max_seconds must be >= 1');
   }
 
   let flops = null;
@@ -167,7 +184,7 @@ export function buildBatchRequest({
     if (parsed.flops.length === 0) {
       throw new Error('Paste at least one flop or pick a built-in subset (47 / 95 / 184)');
     }
-    flops = parsed.flops;
+    flops = parsed.flops.map((f, i) => `${f}:${parsed.weights[i]}`);
   }
 
   const trimmedDir = String(outputDir || '').trim();
@@ -181,7 +198,7 @@ export function buildBatchRequest({
     output_dir: outDir,
     save_mode: saveMode,
     target_exploit_pct: target,
-    max_iterations: maxIter,
+    max_seconds: maxSec,
     skip_existing: Boolean(skipExisting),
   };
 }

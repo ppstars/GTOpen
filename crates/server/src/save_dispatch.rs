@@ -67,6 +67,16 @@ pub struct DispatchProgress {
     pub nodes_total: u64,
 }
 
+/// Progress snapshot emitted while reading a save file.
+#[derive(Debug, Clone)]
+pub struct DispatchLoadProgress {
+    pub phase: &'static str,
+    pub bytes_read: u64,
+    pub bytes_total: u64,
+    pub nodes_done: u64,
+    pub nodes_total: u64,
+}
+
 /// Live status served by `GET /api/save/status`.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct SaveStatus {
@@ -84,6 +94,31 @@ pub struct SaveStatus {
 }
 
 impl SaveStatus {
+    pub fn idle() -> Self {
+        Self {
+            state: "idle".to_string(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Live status served by `GET /api/load/status`.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct LoadStatus {
+    /// "idle" | "loading" | "done" | "error"
+    pub state: String,
+    pub phase: String,
+    pub path: String,
+    pub bytes_read: u64,
+    pub bytes_total: u64,
+    pub nodes_done: u64,
+    pub nodes_total: u64,
+    pub percent: f64,
+    pub elapsed_secs: f64,
+    pub error: String,
+}
+
+impl LoadStatus {
     pub fn idle() -> Self {
         Self {
             state: "idle".to_string(),
@@ -171,10 +206,35 @@ pub fn save_with_progress<F: FnMut(DispatchProgress)>(
 /// Load either a `.gto` save (v2/v3/v4) or a PioSOLVER 3.0 `.cfr` save.
 /// Returns `(solver, is_small_save)`.
 pub fn load_any(path: &str, storage: Storage) -> Result<(Solver, bool), String> {
+    load_any_with_progress(path, storage, |_| {})
+}
+
+/// Like [`load_any`], forwarding streaming load progress updates to `on_progress`.
+pub fn load_any_with_progress<F: FnMut(DispatchLoadProgress)>(
+    path: &str,
+    storage: Storage,
+    mut on_progress: F,
+) -> Result<(Solver, bool), String> {
     if is_cfr_file(path) {
-        pio_cfr::load_pio_cfr(path, storage)
+        pio_cfr::load_pio_cfr_with_progress(path, storage, |p| {
+            on_progress(DispatchLoadProgress {
+                phase: p.phase,
+                bytes_read: p.bytes_read,
+                bytes_total: p.bytes_total,
+                nodes_done: p.nodes_done,
+                nodes_total: p.nodes_total,
+            });
+        })
     } else {
-        let solver = Solver::load_with_storage(path, storage)?;
+        let solver = Solver::load_with_storage_progress(path, storage, |p| {
+            on_progress(DispatchLoadProgress {
+                phase: p.phase,
+                bytes_read: p.bytes_read,
+                bytes_total: p.bytes_total,
+                nodes_done: p.nodes_done,
+                nodes_total: p.nodes_total,
+            });
+        })?;
         let is_small = solver.is_small_save;
         Ok((solver, is_small))
     }
