@@ -192,7 +192,7 @@
           <div class="solve-run" id="panel-run">
             <div class="field-grid">
               <label data-tip="Stop when a perfect counter-strategy could only gain this much, as % of the pot. 0.5% for quick looks, 0.2–0.3% for serious study.">target exploit % pot <input type="number" id="run-target" value="0.3" min="0.05" step="0.05"></label>
-              <label data-tip="Give up and stop solving if this many seconds pass before the accuracy target is reached.">timeout (sec) <input type="number" id="run-timeout" value="300" min="10" step="10"></label>
+              <label data-tip="Give up and stop solving if this many seconds pass before the accuracy target is reached.">timeout (sec) <input type="number" id="run-timeout" value="3000" min="10" step="10"></label>
             </div>
             <details class="solve-adv only-3" id="solve-adv">
               <summary>Advanced</summary>
@@ -229,8 +229,8 @@
                 <option value="small_cfr">Small .cfr (Pio, no river)</option>
                 <option value="full_cfr">Full .cfr (Pio)</option>
                 <option value="small_gto">Small .gto (compact, no river)</option>
-                <option value="full_gto" selected>Full .gto (compact + zstd)</option>
-                <option value="compact_gto">Compact Full .gto (max compression, all streets)</option>
+                <option value="full_gto">Full .gto (compact + zstd)</option>
+                <option value="compact_gto" selected>Compact Full .gto (max compression, all streets)</option>
               </select>
               <button id="btn-save" class="btn">save</button>
             </div>
@@ -263,22 +263,19 @@
               <label>Flops source
                 <select id="batch-subset">
                   <option value="custom">Custom flop list</option>
-                  <option value="47">Built-in 47-flop subset</option>
-                  <option value="95">Built-in 95-flop subset</option>
-                  <option value="184">Built-in 184-flop subset</option>
                 </select>
               </label>
               <label>Save mode
                 <select id="batch-mode">
-                  <option value="small_cfr" selected>Small .cfr (Pio, no river)</option>
+                  <option value="small_cfr">Small .cfr (Pio, no river)</option>
                   <option value="full_cfr">Full .cfr (Pio)</option>
                   <option value="small_gto">Small .gto (compact, no river)</option>
                   <option value="full_gto">Full .gto (compact + zstd)</option>
-                  <option value="compact_gto">Compact Full .gto (max compression, all streets)</option>
+                  <option value="compact_gto" selected>Compact Full .gto (max compression, all streets)</option>
                 </select>
               </label>
               <label>Target exploit % <input type="number" id="batch-target" value="0.3" min="0.05" step="0.05"></label>
-              <label data-tip="Abandon a flop and move on to the next one if it has not reached Target exploit % within this many seconds.">Timeout / flop (sec) <input type="number" id="batch-timeout" value="300" min="10" step="10"></label>
+              <label data-tip="Abandon a flop and move on to the next one if it has not reached Target exploit % within this many seconds.">Timeout / flop (sec) <input type="number" id="batch-timeout" value="3000" min="10" step="10"></label>
               <label class="check"><input type="checkbox" id="batch-skip" checked> skip existing (resume)</label>
             </div>
             <label class="batch-wide">Output directory <span class="dim">(blank = saves/&lt;batch_name&gt;/, or any absolute path)</span>

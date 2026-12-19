@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {
-  SAVE_MODES,
+  SAVE_MODES, subsetSizes,
   normalizeFlopToken,
   parseFlopList,
   formatBytes,
@@ -112,6 +112,20 @@ assert.equal(SAVE_MODES.length, 5);
   assert.equal(req.save_mode, 'compact_gto');
   assert.equal(req.subset, 95);
 }
+
+// Pio subsets carry their own weighted boards, including sizes shared with legacy tasks.
+assert.equal(subsetSizes.length, 108);
+for (const size of subsetSizes) {
+  const req = buildBatchRequest({ spot: {}, subset: 'pio-' + size });
+  assert.equal(req.max_seconds, 3000);
+  assert.equal(req.save_mode, 'compact_gto');
+  assert.equal(req.subset, undefined);
+  assert.equal(req.flops.length, Number(size));
+  const parsed = parseFlopList(req.flops.join('\n'));
+  assert.equal(parsed.flops.length, Number(size));
+  assert.ok(parsed.weights.every(w => w > 0));
+}
+assert.equal(buildBatchRequest({ spot: {}, subset: 'pio-10' }).flops[0], 'Ks5h2s:15.76');
 
 // Validation errors
 assert.throws(() => buildBatchRequest({ spot: null }), /Configure/);

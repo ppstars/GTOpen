@@ -2,6 +2,13 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.46.0 - 2026-12-19
+
+- Preview and import heads-up PioSolver setups. Pasted ranges apply when you switch players, build a tree or start solving.
+- Open Small Compact saves and preserve custom betting lines when saving and reopening trees.
+- Choose from 108 weighted PioSolver 2021 flop subsets in Batch Solve.
+- Single and batch solves now default to 3,000 seconds per flop and Compact Full .gto saves for all streets.
+
 ## 1.45.0 - 2026-12-15
 
 - **Faster saving with multi-threaded compression.** `.gto` saves now use multi-threaded zstd compression and streamlined full-tree compact streaming, cutting save times significantly without changing file compatibility.

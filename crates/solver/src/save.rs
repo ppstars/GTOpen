@@ -2,7 +2,7 @@
 //! - Legacy `GTOSOLVE2\n` / `GTOSOLVE3\n`: JSON header line followed by raw f32 arenas.
 //! - Native v4 `GTOSOLVE4\n`: JSON header line followed by a zstd-compressed stream of
 //!   either quantized 16-bit canonical action-node arenas (`SaveMode::Full` / `SaveMode::Small`),
-//!   or maximum-compression strategy-only full-tree data (`SaveMode::Compact`).
+//!   or strategy-only Compact arenas, with optional Turn-leaf CFVs.
 
 use std::{
     collections::HashMap,
@@ -47,6 +47,18 @@ pub enum SaveMode {
     /// Maximum-compression full tree (strategy-only, no regrets): omits Action 0,
     /// uses u16 on Flop/Turn and u8 + zero-reach pruning on River, with zstd level 6.
     Compact,
+    /// Flop/Turn Compact strategies and Turn-leaf CFVs. River arenas and regrets are omitted.
+    SmallCompact,
+}
+
+impl SaveMode {
+    fn is_small(self) -> bool {
+        matches!(self, Self::Small | Self::SmallCompact)
+    }
+
+    fn is_compact(self) -> bool {
+        matches!(self, Self::Compact | Self::SmallCompact)
+    }
 }
 
 /// Streaming progress reported during `Solver::save_v4`.
@@ -92,6 +104,8 @@ struct Header {
     // save without names keeps the header it always had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     positions: Option<[String; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lines: Vec<crate::tree::LineOp>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -118,6 +132,8 @@ struct HeaderV4 {
     /// Compact payload format version (`0` for Full/Small, `1` for Compact).
     #[serde(default)]
     compact_format: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lines: Vec<crate::tree::LineOp>,
 }
 
 struct CountingWriter<W> {
@@ -195,8 +211,7 @@ pub fn validate_locks(spot: &Spot, locks: &[(u32, Vec<f32>)]) -> Result<(), Stri
 }
 
 /// Collect canonical (orbit-representative) action node indices in deterministic
-/// DFS order. When `mode == SaveMode::Small`, River (`street == 2`) action nodes
-/// are skipped.
+/// DFS order. Small saves skip River action nodes.
 fn collect_canonical_action_nodes(
     spot: &Spot,
     iso_folded: bool,
@@ -214,10 +229,10 @@ fn collect_canonical_action_nodes(
         let node = &spot.tree.nodes[node_idx as usize];
         match node.kind {
             KIND_ACTION => {
-                if mode == SaveMode::Full || node.street < 2 {
+                if !mode.is_small() || node.street < 2 {
                     out.push(node_idx);
                 }
-                if mode == SaveMode::Small && node.street >= 2 {
+                if mode.is_small() && node.street >= 2 {
                     return;
                 }
                 for a in 0..node.num_children as usize {
@@ -226,7 +241,7 @@ fn collect_canonical_action_nodes(
                 }
             }
             KIND_CHANCE => {
-                if mode == SaveMode::Small && node.street == 2 {
+                if mode.is_small() && node.street == 2 {
                     return;
                 }
                 let valid_perms = if iso_folded {
@@ -604,7 +619,7 @@ impl Solver {
     ///
     /// Takes `&self` and does NOT call `ensure_symmetric()`: suit isomorphism
     /// is preserved by serializing only canonical/representative branches.
-    /// Uses `zstd` level 6 for `SaveMode::Compact` and level 3 for `Full`/`Small`.
+    /// Uses `zstd` level 6 for Compact modes and level 3 for `Full`/`Small`.
     /// Returns the total compressed file size in bytes.
     pub fn save_v4<F: FnMut(SaveProgress)>(
         &self,
@@ -612,7 +627,7 @@ impl Solver {
         mode: SaveMode,
         on_progress: F,
     ) -> Result<u64, String> {
-        let level = if mode == SaveMode::Compact { 6 } else { 3 };
+        let level = if mode.is_compact() { 6 } else { 3 };
         self.save_v4_with_level(path, mode, level, on_progress)
     }
 
@@ -656,7 +671,7 @@ impl Solver {
         };
 
         // For Small Save, precompute Turn-leaf CFVs so Flop/Turn EVs are exact on load.
-        let turn_leaf_evs = if mode == SaveMode::Small {
+        let turn_leaf_evs = if mode.is_small() {
             on_progress(SaveProgress {
                 phase: "turn_evs",
                 bytes_written: 0,
@@ -709,7 +724,8 @@ impl Solver {
             lock_labels,
             positions: self.positions.clone(),
             has_turn_leaf_evs: turn_leaf_evs.is_some(),
-            compact_format: if mode == SaveMode::Compact { 1 } else { 0 },
+            compact_format: if mode.is_compact() { 1 } else { 0 },
+            lines: spot.lines.clone(),
         };
         let hjson = serde_json::to_string(&header).map_err(|e| e.to_string())?;
         cw.write_all(hjson.as_bytes()).map_err(|e| e.to_string())?;
@@ -732,10 +748,11 @@ impl Solver {
             let _ = enc.multithread(mt_workers);
         }
 
-        if mode == SaveMode::Compact {
+        if mode.is_compact() {
             self.write_compact_stream(
                 &mut enc,
                 iso_folded,
+                mode.is_small(),
                 nodes_total,
                 &bytes_counter,
                 on_progress,
@@ -814,26 +831,25 @@ impl Solver {
                     });
                 }
             }
-
-            // Write Turn-leaf EVs section if present (Small Save).
-            if let Some(evs) = &turn_leaf_evs {
-                enc.write_all(&(evs.len() as u64).to_le_bytes())
-                    .map_err(|e| e.to_string())?;
-                for (leaf_idx, [cfv0, cfv1]) in evs {
-                    enc.write_all(&leaf_idx.to_le_bytes())
-                        .map_err(|e| e.to_string())?;
-                    let b0: &[u8] = unsafe {
-                        std::slice::from_raw_parts(cfv0.as_ptr() as *const u8, cfv0.len() * 4)
-                    };
-                    let b1: &[u8] = unsafe {
-                        std::slice::from_raw_parts(cfv1.as_ptr() as *const u8, cfv1.len() * 4)
-                    };
-                    enc.write_all(b0).map_err(|e| e.to_string())?;
-                    enc.write_all(b1).map_err(|e| e.to_string())?;
-                }
-            }
         }
 
+        // Turn-leaf EVs follow the arenas in both Small formats.
+        if let Some(evs) = &turn_leaf_evs {
+            enc.write_all(&(evs.len() as u64).to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            for (leaf_idx, [cfv0, cfv1]) in evs {
+                enc.write_all(&leaf_idx.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+                let b0: &[u8] = unsafe {
+                    std::slice::from_raw_parts(cfv0.as_ptr() as *const u8, cfv0.len() * 4)
+                };
+                let b1: &[u8] = unsafe {
+                    std::slice::from_raw_parts(cfv1.as_ptr() as *const u8, cfv1.len() * 4)
+                };
+                enc.write_all(b0).map_err(|e| e.to_string())?;
+                enc.write_all(b1).map_err(|e| e.to_string())?;
+            }
+        }
         let mut cw = enc.finish().map_err(|e| e.to_string())?;
         cw.flush().map_err(|e| e.to_string())?;
         cw.inner.get_ref().sync_all().map_err(|e| e.to_string())?;
@@ -853,6 +869,7 @@ impl Solver {
         &self,
         enc: &mut W,
         iso_folded: bool,
+        small: bool,
         nodes_total: u64,
         bytes_counter: &Arc<AtomicU64>,
         on_progress: &mut F,
@@ -861,6 +878,7 @@ impl Solver {
             solver: &'a Solver,
             enc: &'a mut W,
             iso_folded: bool,
+            small: bool,
             nodes_total: u64,
             nodes_done: u64,
             bytes_counter: &'a Arc<AtomicU64>,
@@ -891,6 +909,9 @@ impl Solver {
         ) -> Result<(), String> {
             let spot = &*ctx.solver.spot;
             let node = &spot.tree.nodes[node_idx as usize];
+            if ctx.small && node.street >= 2 {
+                return Ok(());
+            }
             match node.kind {
                 KIND_ACTION => {
                     let p = node.player as usize;
@@ -1077,6 +1098,7 @@ impl Solver {
             solver: self,
             enc,
             iso_folded,
+            small,
             nodes_total,
             nodes_done: 0,
             bytes_counter,
@@ -1145,6 +1167,7 @@ impl Solver {
             locks,
             lock_labels,
             positions: self.positions.clone(),
+            lines: self.spot.lines.clone(),
         };
         let hjson = serde_json::to_string(&header).map_err(|e| e.to_string())?;
         w.write_all(hjson.as_bytes()).map_err(|e| e.to_string())?;
@@ -1185,6 +1208,20 @@ impl Solver {
     pub fn load_with_storage_progress<F: FnMut(LoadProgress)>(
         path: &str,
         storage: Storage,
+        on_progress: F,
+    ) -> Result<Solver, String> {
+        Self::load_path(path, storage, None, on_progress)
+    }
+
+    /// Load a full Compact archive as the source for a Small Compact conversion.
+    pub fn load_compact(path: &str) -> Result<Solver, String> {
+        Self::load_path(path, Storage::Compressed, Some(SaveMode::Compact), |_| {})
+    }
+
+    fn load_path<F: FnMut(LoadProgress)>(
+        path: &str,
+        storage: Storage,
+        expected_mode: Option<SaveMode>,
         mut on_progress: F,
     ) -> Result<Solver, String> {
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -1201,10 +1238,33 @@ impl Solver {
             nodes_done: 0,
             nodes_total: 0,
         });
+        let mut head = [0; 4];
+        r.read_exact(&mut head).map_err(|e| e.to_string())?;
+        let stream = std::io::Cursor::new(head).chain(r);
+        if head == [0x28, 0xB5, 0x2F, 0xFD] {
+            let decoder = zstd::stream::read::Decoder::new(stream).map_err(|e| e.to_string())?;
+            return Self::read_progress(decoder, storage, bytes_total, bytes_counter, expected_mode, on_progress);
+        }
+        Self::read_progress(stream, storage, bytes_total, bytes_counter, expected_mode, on_progress)
+    }
+
+    pub fn load_from_reader<R: Read>(r: &mut R, storage: Storage) -> Result<Solver, String> {
+        let count = Arc::new(AtomicU64::new(0));
+        let reader = CountingReader { inner: r, count: count.clone() };
+        Self::read_progress(reader, storage, 0, count, None, |_| {})
+    }
+
+    fn read_progress<R: Read, F: FnMut(LoadProgress)>(
+        mut r: R, storage: Storage, bytes_total: u64, bytes_counter: Arc<AtomicU64>,
+        expected_mode: Option<SaveMode>, mut on_progress: F,
+    ) -> Result<Solver, String> {
         let mut magic = [0u8; 10];
         r.read_exact(&mut magic).map_err(|e| e.to_string())?;
         if magic == MAGIC_V4 {
-            return Self::load_v4(&mut r, storage, bytes_total, &bytes_counter, &mut on_progress);
+            return Self::load_v4(&mut r, storage, bytes_total, &bytes_counter, expected_mode, &mut on_progress);
+        }
+        if expected_mode.is_some() {
+            return Err("input must be a full Compact GTO archive".into());
         }
         if magic != MAGIC && magic != MAGIC_ICM {
             return Err("not a solver save file".to_string());
@@ -1237,7 +1297,11 @@ impl Solver {
             nodes_done: 0,
             nodes_total: 0,
         });
-        let spot = Spot::new_lenient(config)?;
+        let spot = if header.lines.is_empty() {
+            Spot::new_lenient(config)?
+        } else {
+            Spot::new_with_lines_lenient(config, &header.lines, None)?
+        };
         // Refuse malformed lock entries here, while no state depends on them:
         // installed unchecked they would panic at the first query instead.
         validate_locks(&spot, &header.locks).map_err(|e| format!("bad lock section: {e}"))?;
@@ -1334,6 +1398,7 @@ impl Solver {
         storage: Storage,
         bytes_total: u64,
         bytes_counter: &Arc<AtomicU64>,
+        expected_mode: Option<SaveMode>,
         on_progress: &mut F,
     ) -> Result<Solver, String> {
         let mut header_line = Vec::new();
@@ -1347,6 +1412,9 @@ impl Solver {
         }
         let header: HeaderV4 =
             serde_json::from_slice(&header_line).map_err(|e| format!("bad v4 header: {e}"))?;
+        if expected_mode.is_some_and(|mode| header.mode != mode) {
+            return Err("input must be a full Compact GTO archive".into());
+        }
 
         let mut config = header.config;
         config
@@ -1360,7 +1428,11 @@ impl Solver {
             nodes_done: 0,
             nodes_total: 0,
         });
-        let spot = Spot::new_lenient(config)?;
+        let spot = if header.lines.is_empty() {
+            Spot::new_lenient(config)?
+        } else {
+            Spot::new_with_lines_lenient(config, &header.lines, None)?
+        };
         validate_locks(&spot, &header.locks).map_err(|e| format!("bad lock section: {e}"))?;
 
         let mut solver = Solver::with_storage(Arc::new(spot), storage);
@@ -1374,11 +1446,11 @@ impl Solver {
         solver.locks = header.locks.into_iter().collect();
         solver.lock_labels = header.lock_labels.into_iter().collect();
         solver.positions = header.positions;
-        solver.is_small_save = header.mode == SaveMode::Small;
+        solver.is_small_save = header.mode.is_small();
 
         let mut dec = zstd::stream::read::Decoder::new(r).map_err(|e| e.to_string())?;
 
-        if header.mode == SaveMode::Compact {
+        let num_nodes = if header.mode.is_compact() {
             if header.compact_format != 1 {
                 return Err(format!(
                     "unsupported compact format version {}",
@@ -1422,6 +1494,9 @@ impl Solver {
                     .ok_or_else(|| format!("v4 compact node_idx {node_idx} out of range"))?;
                 if node.kind != KIND_ACTION {
                     return Err(format!("v4 compact node_idx {node_idx} is not an action node"));
+                }
+                if solver.is_small_save && node.street >= 2 {
+                    return Err(format!("Small Compact payload contains River node {node_idx}"));
                 }
                 let p = node.player as usize;
                 let na = node.num_children as usize;
@@ -1516,125 +1591,108 @@ impl Solver {
                 }
             }
 
-            if header.iso_folded || !solver.locks.is_empty() {
-                on_progress(LoadProgress {
-                    phase: "symmetry",
-                    bytes_read: bytes_counter.load(Ordering::Relaxed),
-                    bytes_total,
-                    nodes_done,
-                    nodes_total: nodes_done,
-                });
-                solver.mark_sym_dirty();
-                solver.ensure_symmetric();
-            }
+            nodes_done
+        } else {
+            let mut u64_buf = [0u8; 8];
+            dec.read_exact(&mut u64_buf).map_err(|e| e.to_string())?;
+            let num_nodes = u64::from_le_bytes(u64_buf);
 
             on_progress(LoadProgress {
-                phase: "finish",
-                bytes_read: bytes_total.max(bytes_counter.load(Ordering::Relaxed)),
+                phase: "arenas",
+                bytes_read: bytes_counter.load(Ordering::Relaxed),
                 bytes_total,
-                nodes_done,
-                nodes_total: nodes_done,
+                nodes_done: 0,
+                nodes_total: num_nodes,
             });
 
-            return Ok(solver);
-        }
+            let mut tmp_i16: Vec<i16> = Vec::new();
+            let mut tmp_u16: Vec<u16> = Vec::new();
+
+            for done_idx in 0..num_nodes {
+                let mut u32_buf = [0u8; 4];
+                dec.read_exact(&mut u32_buf).map_err(|e| e.to_string())?;
+                let node_idx = u32::from_le_bytes(u32_buf);
+                let node = solver
+                    .spot
+                    .tree
+                    .nodes
+                    .get(node_idx as usize)
+                    .ok_or_else(|| format!("v4 node_idx {node_idx} out of range"))?;
+                if node.kind != KIND_ACTION {
+                    return Err(format!("v4 node_idx {node_idx} is not an action node"));
+                }
+                let p = node.player as usize;
+                let n = node.num_children as usize * solver.spot.hands[p].len();
+                let off = node.data_offset;
+
+                // Read regrets (f32 scale + i16[n]).
+                let mut sc_buf = [0u8; 4];
+                dec.read_exact(&mut sc_buf).map_err(|e| e.to_string())?;
+                let r_scale = f32::from_le_bytes(sc_buf);
+                match &solver.regrets[p] {
+                    Store::I16 { q, scale } => {
+                        let dst = unsafe { q.slice(off, n) };
+                        let bytes: &mut [u8] = unsafe {
+                            std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * 2)
+                        };
+                        dec.read_exact(bytes).map_err(|e| e.to_string())?;
+                        unsafe {
+                            scale.write_at(node_idx as usize, r_scale);
+                        }
+                    }
+                    Store::F32(b) => {
+                        tmp_i16.resize(n, 0);
+                        let bytes: &mut [u8] = unsafe {
+                            std::slice::from_raw_parts_mut(tmp_i16.as_mut_ptr() as *mut u8, n * 2)
+                        };
+                        dec.read_exact(bytes).map_err(|e| e.to_string())?;
+                        let dst = unsafe { b.slice(off, n) };
+                        decode_i16(&tmp_i16, r_scale, dst);
+                    }
+                    Store::U16 { .. } => unreachable!(),
+                }
+
+                // Read strategy sums (f32 scale + u16[n]).
+                dec.read_exact(&mut sc_buf).map_err(|e| e.to_string())?;
+                let s_scale = f32::from_le_bytes(sc_buf);
+                match &solver.strat[p] {
+                    Store::U16 { q, scale } => {
+                        let dst = unsafe { q.slice(off, n) };
+                        let bytes: &mut [u8] = unsafe {
+                            std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * 2)
+                        };
+                        dec.read_exact(bytes).map_err(|e| e.to_string())?;
+                        unsafe {
+                            scale.write_at(node_idx as usize, s_scale);
+                        }
+                    }
+                    Store::F32(b) => {
+                        tmp_u16.resize(n, 0);
+                        let bytes: &mut [u8] = unsafe {
+                            std::slice::from_raw_parts_mut(tmp_u16.as_mut_ptr() as *mut u8, n * 2)
+                        };
+                        dec.read_exact(bytes).map_err(|e| e.to_string())?;
+                        let dst = unsafe { b.slice(off, n) };
+                        decode_u16(&tmp_u16, s_scale, dst);
+                    }
+                    Store::I16 { .. } => unreachable!(),
+                }
+                let nodes_done = done_idx + 1;
+                if nodes_done % 64 == 0 || nodes_done == num_nodes {
+                    on_progress(LoadProgress {
+                        phase: "arenas",
+                        bytes_read: bytes_counter.load(Ordering::Relaxed),
+                        bytes_total,
+                        nodes_done,
+                        nodes_total: num_nodes,
+                    });
+                }
+            }
+
+            num_nodes
+        };
 
         let mut u64_buf = [0u8; 8];
-        dec.read_exact(&mut u64_buf).map_err(|e| e.to_string())?;
-        let num_nodes = u64::from_le_bytes(u64_buf);
-
-        on_progress(LoadProgress {
-            phase: "arenas",
-            bytes_read: bytes_counter.load(Ordering::Relaxed),
-            bytes_total,
-            nodes_done: 0,
-            nodes_total: num_nodes,
-        });
-
-        let mut tmp_i16: Vec<i16> = Vec::new();
-        let mut tmp_u16: Vec<u16> = Vec::new();
-
-        for done_idx in 0..num_nodes {
-            let mut u32_buf = [0u8; 4];
-            dec.read_exact(&mut u32_buf).map_err(|e| e.to_string())?;
-            let node_idx = u32::from_le_bytes(u32_buf);
-            let node = solver
-                .spot
-                .tree
-                .nodes
-                .get(node_idx as usize)
-                .ok_or_else(|| format!("v4 node_idx {node_idx} out of range"))?;
-            if node.kind != KIND_ACTION {
-                return Err(format!("v4 node_idx {node_idx} is not an action node"));
-            }
-            let p = node.player as usize;
-            let n = node.num_children as usize * solver.spot.hands[p].len();
-            let off = node.data_offset;
-
-            // Read regrets (f32 scale + i16[n]).
-            let mut sc_buf = [0u8; 4];
-            dec.read_exact(&mut sc_buf).map_err(|e| e.to_string())?;
-            let r_scale = f32::from_le_bytes(sc_buf);
-            match &solver.regrets[p] {
-                Store::I16 { q, scale } => {
-                    let dst = unsafe { q.slice(off, n) };
-                    let bytes: &mut [u8] = unsafe {
-                        std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * 2)
-                    };
-                    dec.read_exact(bytes).map_err(|e| e.to_string())?;
-                    unsafe {
-                        scale.write_at(node_idx as usize, r_scale);
-                    }
-                }
-                Store::F32(b) => {
-                    tmp_i16.resize(n, 0);
-                    let bytes: &mut [u8] = unsafe {
-                        std::slice::from_raw_parts_mut(tmp_i16.as_mut_ptr() as *mut u8, n * 2)
-                    };
-                    dec.read_exact(bytes).map_err(|e| e.to_string())?;
-                    let dst = unsafe { b.slice(off, n) };
-                    decode_i16(&tmp_i16, r_scale, dst);
-                }
-                Store::U16 { .. } => unreachable!(),
-            }
-
-            // Read strategy sums (f32 scale + u16[n]).
-            dec.read_exact(&mut sc_buf).map_err(|e| e.to_string())?;
-            let s_scale = f32::from_le_bytes(sc_buf);
-            match &solver.strat[p] {
-                Store::U16 { q, scale } => {
-                    let dst = unsafe { q.slice(off, n) };
-                    let bytes: &mut [u8] = unsafe {
-                        std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * 2)
-                    };
-                    dec.read_exact(bytes).map_err(|e| e.to_string())?;
-                    unsafe {
-                        scale.write_at(node_idx as usize, s_scale);
-                    }
-                }
-                Store::F32(b) => {
-                    tmp_u16.resize(n, 0);
-                    let bytes: &mut [u8] = unsafe {
-                        std::slice::from_raw_parts_mut(tmp_u16.as_mut_ptr() as *mut u8, n * 2)
-                    };
-                    dec.read_exact(bytes).map_err(|e| e.to_string())?;
-                    let dst = unsafe { b.slice(off, n) };
-                    decode_u16(&tmp_u16, s_scale, dst);
-                }
-                Store::I16 { .. } => unreachable!(),
-            }
-            let nodes_done = done_idx + 1;
-            if nodes_done % 64 == 0 || nodes_done == num_nodes {
-                on_progress(LoadProgress {
-                    phase: "arenas",
-                    bytes_read: bytes_counter.load(Ordering::Relaxed),
-                    bytes_total,
-                    nodes_done,
-                    nodes_total: num_nodes,
-                });
-            }
-        }
-
         let mut turn_evs: Option<HashMap<u32, [Vec<f32>; 2]>> = if header.has_turn_leaf_evs {
             on_progress(LoadProgress {
                 phase: "turn_evs",

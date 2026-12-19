@@ -1,3 +1,6 @@
+import { flopSubsets } from './flop_subsets.js';
+export const subsetSizes = Object.keys(flopSubsets);
+
 // Batch Solve Queue helpers: flop list parsing, save modes, ETA formatting, and request building.
 
 export const SAVE_MODES = [
@@ -144,9 +147,9 @@ export function buildBatchRequest({
   subset,
   flopsText,
   outputDir,
-  saveMode = 'small_cfr',
+  saveMode = 'compact_gto',
   targetExploit = 0.3,
-  maxSeconds = 300,
+  maxSeconds = 3000,
   skipExisting = true,
   spot,
 }) {
@@ -171,7 +174,12 @@ export function buildBatchRequest({
 
   let flops = null;
   let subsetSize = null;
-  if (subset && subset !== 'custom') {
+  if (String(subset).startsWith('pio-')) {
+    const size = subset.slice(4);
+    if (!subsetSizes.includes(size)) throw new Error(`Unsupported flop subset: ${subset}`);
+    flops = [...flopSubsets[size]];
+  } else if (subset && subset !== 'custom') {
+    // Older saved tasks use the server's canonical subsets, not Pio weights.
     subsetSize = Number(subset);
     if (![47, 95, 184].includes(subsetSize)) {
       throw new Error(`Unsupported flop subset: ${subset}`);
@@ -182,7 +190,7 @@ export function buildBatchRequest({
       throw new Error(`Invalid flop(s): ${parsed.invalid.slice(0, 5).join(', ')}`);
     }
     if (parsed.flops.length === 0) {
-      throw new Error('Paste at least one flop or pick a built-in subset (47 / 95 / 184)');
+      throw new Error('Paste at least one flop or pick a PioSolver subset');
     }
     flops = parsed.flops.map((f, i) => `${f}:${parsed.weights[i]}`);
   }

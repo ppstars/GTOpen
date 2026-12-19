@@ -248,6 +248,15 @@ pub struct Tree {
     pub data_size: [u64; 2],
 }
 
+/// Whole-hand cumulative chip amounts, starting at the root. A zero facing
+/// a bet means fold. Edits are applied in order, before dealing chance cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LineOp {
+    Add(Vec<i32>),
+    Remove(Vec<i32>),
+}
+
+#[derive(Debug, Clone)]
 struct BuildState {
     street: u8,
     to_act: u8,
@@ -327,6 +336,29 @@ impl<'a> TreeBuilder<'a> {
         config: &'a TreeConfig,
         board: &[u8],
         num_hands: [usize; 2],
+        max_nodes: Option<usize>,
+        strictness: Strictness,
+    ) -> Result<Tree, String> {
+        Self::build_with_lines_options(config, board, num_hands, &[], max_nodes, strictness)
+    }
+
+    /// Build a tree from `config` plus explicit whole-hand cumulative betting
+    /// lines (`add_line` / `remove_line`).
+    pub fn build_from_lines(
+        config: &'a TreeConfig,
+        board: &[u8],
+        num_hands: [usize; 2],
+        lines: &[LineOp],
+        max_nodes: Option<usize>,
+    ) -> Result<Tree, String> {
+        Self::build_with_lines_options(config, board, num_hands, lines, max_nodes, Strictness::Strict)
+    }
+
+    pub(crate) fn build_with_lines_options(
+        config: &'a TreeConfig,
+        board: &[u8],
+        num_hands: [usize; 2],
+        lines: &[LineOp],
         max_nodes: Option<usize>,
         strictness: Strictness,
     ) -> Result<Tree, String> {
@@ -429,7 +461,18 @@ impl<'a> TreeBuilder<'a> {
             last_aggressor: None,
             checked: false,
         };
-        builder.action_node(state)?;
+        if lines.is_empty() {
+            builder.action_node(state)?;
+        } else {
+            let mut draft = builder.draft_action_node(state)?;
+            for op in lines {
+                match op {
+                    LineOp::Add(line) => apply_draft_line(&builder, &mut draft, line, false)?,
+                    LineOp::Remove(line) => apply_draft_line(&builder, &mut draft, line, true)?,
+                }
+            }
+            builder.flatten_draft(&draft)?;
+        }
         Ok(Tree {
             config: config.clone(),
             root_street,
@@ -833,4 +876,364 @@ fn dedupe_amounts(v: &mut Vec<f64>) {
     // used to be partial_cmp().unwrap(), which panicked on NaN sizes).
     v.sort_by(f64::total_cmp);
     v.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+}
+
+enum DraftNode {
+    Action {
+        st: BuildState,
+        actions: Vec<Action>,
+        children: Vec<DraftNode>,
+    },
+    Chance {
+        street: u8,
+        put: [f64; 2],
+        child: Box<DraftNode>,
+    },
+    Runout {
+        street: u8,
+        put: [f64; 2],
+    },
+    Fold {
+        player: u8,
+        street: u8,
+        put: [f64; 2],
+        t_win: f64,
+        t_lose: f64,
+    },
+    Showdown {
+        street: u8,
+        put: [f64; 2],
+    },
+}
+
+impl<'a> TreeBuilder<'a> {
+    fn draft_action_node(&self, st: BuildState) -> Result<DraftNode, String> {
+        let actions = self.legal_actions(&st);
+        let n = actions.len();
+        if n == 0 || n > 250 {
+            return Err(format!("invalid action count {n} during tree build"));
+        }
+        let mut children = Vec::with_capacity(n);
+        for &action in &actions {
+            children.push(self.draft_apply_action(&st, action)?);
+        }
+        Ok(DraftNode::Action { st, actions, children })
+    }
+
+    fn draft_apply_action(&self, st: &BuildState, action: Action) -> Result<DraftNode, String> {
+        let me = st.to_act as usize;
+        let opp = 1 - me;
+        match action {
+            Action::Fold => {
+                let f = st.put[me];
+                let rake = self.rake(2.0 * f);
+                Ok(DraftNode::Fold {
+                    player: st.to_act,
+                    street: st.street,
+                    put: st.put,
+                    t_win: f - rake,
+                    t_lose: -f,
+                })
+            }
+            Action::Check => {
+                if st.checked {
+                    let aggressor = if self.config.carry_aggressor_through_checks.unwrap_or(false) {
+                        st.last_aggressor
+                    } else {
+                        None
+                    };
+                    self.draft_street_end(st.street, st.put, aggressor, false)
+                } else {
+                    self.draft_action_node(BuildState {
+                        to_act: st.to_act ^ 1,
+                        checked: true,
+                        put: st.put,
+                        street_bet: st.street_bet,
+                        last_increment: st.last_increment,
+                        num_raises: st.num_raises,
+                        last_aggressor: st.last_aggressor,
+                        street: st.street,
+                    })
+                }
+            }
+            Action::Call(to) => {
+                let mut put = st.put;
+                put[me] += to - st.street_bet[me];
+                let stack_after =
+                    self.config.effective_stack - (put[me] - self.config.starting_pot / 2.0);
+                let opp_stack_after =
+                    self.config.effective_stack - (put[opp] - self.config.starting_pot / 2.0);
+                let allin = stack_after <= 1e-9 || opp_stack_after <= 1e-9;
+                let aggressor = Some(st.to_act ^ 1);
+                self.draft_street_end(st.street, put, aggressor, allin)
+            }
+            Action::Bet(to) | Action::Raise(to) => {
+                let mut put = st.put;
+                put[me] += to - st.street_bet[me];
+                let mut street_bet = st.street_bet;
+                street_bet[me] = to;
+                let increment = to - st.street_bet[opp].max(st.street_bet[me]);
+                self.draft_action_node(BuildState {
+                    street: st.street,
+                    to_act: st.to_act ^ 1,
+                    put,
+                    street_bet,
+                    last_increment: increment.max(st.last_increment),
+                    num_raises: st.num_raises + matches!(action, Action::Raise(_)) as u8,
+                    last_aggressor: st.last_aggressor,
+                    checked: st.checked,
+                })
+            }
+        }
+    }
+
+    fn draft_street_end(
+        &self,
+        street: u8,
+        put: [f64; 2],
+        aggressor: Option<u8>,
+        allin: bool,
+    ) -> Result<DraftNode, String> {
+        if street == 2 {
+            return Ok(DraftNode::Showdown { street: 2, put });
+        }
+        if allin {
+            return Ok(DraftNode::Runout { street, put });
+        }
+        let next_street = street + 1;
+        let child = self.draft_action_node(BuildState {
+            street: next_street,
+            to_act: OOP,
+            put,
+            street_bet: [0.0, 0.0],
+            last_increment: 0.0,
+            num_raises: 0,
+            last_aggressor: aggressor,
+            checked: false,
+        })?;
+        Ok(DraftNode::Chance {
+            street: next_street,
+            put,
+            child: Box::new(child),
+        })
+    }
+
+    fn flatten_draft(&mut self, draft: &DraftNode) -> Result<u32, String> {
+        match draft {
+            DraftNode::Fold {
+                player,
+                street,
+                put,
+                t_win,
+                t_lose,
+            } => Ok(self.push_node(Node {
+                kind: KIND_TERM_FOLD,
+                player: *player,
+                street: *street,
+                num_children: 0,
+                children_start: 0,
+                actions_start: 0,
+                data_offset: 0,
+                put: *put,
+                t_win: *t_win,
+                t_lose: *t_lose,
+                t_tie: 0.0,
+            })),
+            DraftNode::Showdown { street, put } => Ok(self.showdown_node(*street, *put)),
+            DraftNode::Runout { street, put } => self.runout_chance(*street, *put),
+            DraftNode::Action {
+                st,
+                actions,
+                children,
+            } => {
+                self.check_budget()?;
+                let n = actions.len();
+                if n == 0 || n > 250 {
+                    return Err(format!("invalid action count {n} during tree build"));
+                }
+                let actions_start = self.actions.len() as u32;
+                self.actions.extend(actions.iter().copied());
+                let me = st.to_act as usize;
+                let data_offset = self.data_size[me];
+                self.data_size[me] += (n as u64) * self.num_hands[me];
+                let node_idx = self.push_node(Node {
+                    kind: KIND_ACTION,
+                    player: st.to_act,
+                    street: st.street,
+                    num_children: n as u8,
+                    children_start: 0,
+                    actions_start,
+                    data_offset,
+                    put: st.put,
+                    t_win: 0.0,
+                    t_lose: 0.0,
+                    t_tie: 0.0,
+                });
+                let mut child_indices = Vec::with_capacity(n);
+                for ch in children {
+                    child_indices.push(self.flatten_draft(ch)?);
+                }
+                let children_start = self.children.len() as u32;
+                self.children.extend(child_indices);
+                self.nodes[node_idx as usize].children_start = children_start;
+                Ok(node_idx)
+            }
+            DraftNode::Chance { street, put, child } => {
+                self.check_budget()?;
+                let node_idx = self.push_node(Node {
+                    kind: KIND_CHANCE,
+                    player: 0,
+                    street: *street,
+                    num_children: 0,
+                    children_start: 0,
+                    actions_start: 0,
+                    data_offset: 0,
+                    put: *put,
+                    t_win: 0.0,
+                    t_lose: 0.0,
+                    t_tie: 0.0,
+                });
+                let mut child_indices = vec![SENTINEL; 52];
+                for card in 0..52u8 {
+                    if self.board_mask & (1 << card) != 0 {
+                        continue;
+                    }
+                    child_indices[card as usize] = self.flatten_draft(child)?;
+                }
+                let children_start = self.children.len() as u32;
+                self.children.extend(child_indices);
+                let node = &mut self.nodes[node_idx as usize];
+                node.children_start = children_start;
+                node.num_children = 52;
+                Ok(node_idx)
+            }
+        }
+    }
+}
+
+fn action_matches(a: Action, b: Action) -> bool {
+    match (a, b) {
+        (Action::Fold, Action::Fold) | (Action::Check, Action::Check) => true,
+        (Action::Call(_), Action::Call(_)) => true,
+        (Action::Bet(x), Action::Bet(y)) | (Action::Raise(x), Action::Raise(y)) => {
+            (x - y).abs() < 1e-6
+        }
+        _ => false,
+    }
+}
+
+fn action_sort_pos(actions: &[Action], target: Action) -> usize {
+    let target_amt = match target {
+        Action::Bet(x) | Action::Raise(x) => x,
+        _ => return actions.len(),
+    };
+    actions
+        .iter()
+        .position(|a| match *a {
+            Action::Bet(x) | Action::Raise(x) => x > target_amt,
+            _ => false,
+        })
+        .unwrap_or(actions.len())
+}
+
+fn apply_draft_line(
+    builder: &TreeBuilder<'_>,
+    root: &mut DraftNode,
+    line: &[i32],
+    is_remove: bool,
+) -> Result<(), String> {
+    if line.is_empty() {
+        return Err("line cannot be empty".to_string());
+    }
+    let half = builder.config.starting_pot / 2.0;
+    let mut cur = root;
+    for (k, &amount) in line.iter().enumerate() {
+        while let DraftNode::Chance { child, .. } = cur {
+            cur = child.as_mut();
+        }
+        let DraftNode::Action {
+            st,
+            actions,
+            children,
+        } = cur
+        else {
+            return Err("line continues beyond a terminal node".to_string());
+        };
+        let me = st.to_act as usize;
+        let opp = 1 - me;
+        let own = st.put[me] - half;
+        let other = st.put[opp] - half;
+        let street_base = st.put[me] - st.street_bet[me] - half;
+        let amt = amount as f64;
+        let want = if (amt - own).abs() < 1e-6 && (own - other).abs() < 1e-6 {
+            Action::Check
+        } else if amount == 0 && other > own + 1e-6 {
+            Action::Fold
+        } else if (amt - other).abs() < 1e-6 && other > own + 1e-6 {
+            Action::Call(st.street_bet[opp])
+        } else if amt > own.max(other) + 1e-6 && amt <= builder.config.effective_stack + 1e-6 {
+            let to = amt - street_base;
+            if other > own + 1e-6 {
+                Action::Raise(to)
+            } else {
+                Action::Bet(to)
+            }
+        } else {
+            return Err(format!("invalid line element {amount}"));
+        };
+
+        if is_remove && k + 1 == line.len() {
+            let idx = actions
+                .iter()
+                .position(|&a| action_matches(a, want))
+                .ok_or_else(|| format!("action {want:?} is not in the tree"))?;
+            if actions.len() <= 1 {
+                return Err("cannot remove the last remaining action at a node".to_string());
+            }
+            actions.remove(idx);
+            children.remove(idx);
+            return Ok(());
+        }
+
+        if let Some(idx) = actions.iter().position(|&a| action_matches(a, want)) {
+            cur = &mut children[idx];
+        } else if matches!(want, Action::Bet(_) | Action::Raise(_)) {
+            let child = builder.draft_apply_action(st, want)?;
+            let pos = action_sort_pos(actions, want);
+            actions.insert(pos, want);
+            children.insert(pos, child);
+            cur = &mut children[pos];
+        } else {
+            return Err(format!("action {want:?} is not in the tree"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_from_lines_adds_and_removes_explicit_lines() {
+        let mut cfg = TreeConfig::default();
+        cfg.starting_pot = 55.0;
+        cfg.effective_stack = 100.0;
+        cfg.allin_threshold = 1.0;
+        let board = [0u8, 4, 8, 12]; // 4-card turn board
+        let lines = vec![
+            LineOp::Add(vec![20, 20, 50, 50]),
+            LineOp::Add(vec![20, 60, 60]),
+            LineOp::Remove(vec![20, 60]),
+        ];
+        let tree = TreeBuilder::build_from_lines(&cfg, &board, [10, 10], &lines, None).unwrap();
+        let root = &tree.nodes[0];
+        let root_acts = &tree.actions[root.actions_start as usize..root.actions_start as usize + root.num_children as usize];
+        assert_eq!(root_acts, &[Action::Check, Action::Bet(20.0)]);
+        // Under Bet(20), Raise(60) was removed so only Fold and Call remain.
+        let bet_child = tree.children[root.children_start as usize + 1];
+        let ip = &tree.nodes[bet_child as usize];
+        let ip_acts = &tree.actions[ip.actions_start as usize..ip.actions_start as usize + ip.num_children as usize];
+        assert_eq!(ip_acts, &[Action::Fold, Action::Call(20.0)]);
+    }
 }

@@ -91,6 +91,8 @@ pub struct Spot {
     pub board: Vec<Card>,
     pub board_mask: u64,
     pub tree: Tree,
+    /// Ordered edits needed to rebuild this exact tree when loading a save.
+    pub lines: Vec<crate::tree::LineOp>,
     pub hands: [Vec<HandInfo>; 2],
     /// Initial range weights per hand (reach vector at the root).
     pub weights: [Vec<f32>; 2],
@@ -118,7 +120,7 @@ impl Spot {
     /// an oversized config errors out early instead of OOMing before the
     /// caller can size-check the finished spot.
     pub fn new_with_limit(config: SpotConfig, max_nodes: Option<usize>) -> Result<Spot, String> {
-        Spot::new_impl(config, max_nodes, Strictness::Strict)
+        Spot::new_impl(config, &[], max_nodes, Strictness::Strict)
     }
 
     /// [`Spot::new`] in [`Strictness::LenientLoad`] mode, for rebuilding a
@@ -128,7 +130,7 @@ impl Spot {
     /// rebuilt tree layout is byte-identical to the one the save's arenas
     /// were written against and old .gto files keep loading.
     pub fn new_lenient(config: SpotConfig) -> Result<Spot, String> {
-        Spot::new_impl(config, None, Strictness::LenientLoad)
+        Spot::new_impl(config, &[], None, Strictness::LenientLoad)
     }
 
     /// [`Spot::new_lenient`] with a tree node budget (see
@@ -138,11 +140,28 @@ impl Spot {
         config: SpotConfig,
         max_nodes: Option<usize>,
     ) -> Result<Spot, String> {
-        Spot::new_impl(config, max_nodes, Strictness::LenientLoad)
+        Spot::new_impl(config, &[], max_nodes, Strictness::LenientLoad)
+    }
+
+    pub fn new_with_lines(
+        config: SpotConfig,
+        lines: &[crate::tree::LineOp],
+        max_nodes: Option<usize>,
+    ) -> Result<Spot, String> {
+        Spot::new_impl(config, lines, max_nodes, Strictness::Strict)
+    }
+
+    pub fn new_with_lines_lenient(
+        config: SpotConfig,
+        lines: &[crate::tree::LineOp],
+        max_nodes: Option<usize>,
+    ) -> Result<Spot, String> {
+        Spot::new_impl(config, lines, max_nodes, Strictness::LenientLoad)
     }
 
     fn new_impl(
         mut config: SpotConfig,
+        lines: &[crate::tree::LineOp],
         max_nodes: Option<usize>,
         strictness: Strictness,
     ) -> Result<Spot, String> {
@@ -264,10 +283,11 @@ impl Spot {
             hands[1].iter().map(|h| h.weight).collect::<Vec<f32>>(),
         ];
 
-        let tree = TreeBuilder::build_with_options(
+        let tree = TreeBuilder::build_with_lines_options(
             &config.tree,
             &board,
             [hands[0].len(), hands[1].len()],
+            lines,
             max_nodes,
             strictness,
         )?;
@@ -347,6 +367,7 @@ impl Spot {
             board,
             board_mask,
             tree,
+            lines: lines.to_vec(),
             hands,
             weights,
             same_combo,

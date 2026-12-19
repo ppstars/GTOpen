@@ -1,3 +1,4 @@
+import {readPioConfig, normalizePioRange, watchRangeInput} from './pio.js';
 // App bootstrap: tabs, the Setup/Solve Postflop page, browser wiring.
 
 import { api, toast, normalizeError, spotPlayers, isThreeWay } from './api.js';
@@ -21,7 +22,7 @@ import { cleanPositions, tabLabel, withPositions } from './positions.js';
 import { startTab, DEFAULT_TAB, TAB_STORE } from './start_tab.js';
 import { exportTreeConfig, parseTreeConfig, defaultTreeConfigFilename } from './tree_config.js';
 import {
-  parseFlopList, formatBytes, formatDuration, formatEta, defaultOutputDir, buildBatchRequest,
+  subsetSizes, parseFlopList, formatBytes, formatDuration, formatEta, defaultOutputDir, buildBatchRequest,
 } from './batch_solve.js';
 
 const $ = id => document.getElementById(id);
@@ -118,6 +119,8 @@ const editor = new RangeEditor($('range-matrix'), {
   slots: THREE_SLOT + 3,
 });
 
+const commitRange = watchRangeInput(editor, api, refreshSession);
+
 /** Show one range tab (and its range in the grid). */
 function selectRangeTab(slot) {
   document.querySelectorAll('.rtab').forEach(x =>
@@ -125,7 +128,7 @@ function selectRangeTab(slot) {
   editor.setPlayer(slot);
 }
 document.querySelectorAll('.rtab').forEach(b => {
-  b.addEventListener('click', () => selectRangeTab(+b.dataset.player));
+  b.addEventListener('click', async () => { if (await commitRange()) selectRangeTab(+b.dataset.player); });
 });
 
 // ---------------------------------------------------------------------------
@@ -241,7 +244,7 @@ $('seg-players').addEventListener('click', e => {
 $('range-clear').addEventListener('click', () => editor.clear());
 $('range-all').addEventListener('click', () => editor.fillAll());
 $('range-apply-text').addEventListener('click', async () => {
-  await editor.applyText();
+  if (!await commitRange(true)) return;
   refreshSession();
 });
 
@@ -1028,6 +1031,7 @@ window.addEventListener('mouseup', scheduleSessionRefresh);
  *  the BUILD TREE button, SOLVE's auto-rebuild on a changed SETUP, and the
  *  reports' OPEN IN BROWSE build-then-solve. */
 async function buildTree() {
+  if (!await commitRange()) return false;
   if (state.building) return false;
   await positionsReady; // whether the request may carry the position names
   const cfg = currentSpotRequest();
@@ -1147,6 +1151,7 @@ $('btn-build').addEventListener('click', () => { buildTree(); });
  *  buildTree carries the only discard confirms (running/unsaved/locks); an
  *  edited field alone never raises a modal — the run line shows it. */
 async function startSolve() {
+  if (!await commitRange()) return;
   if (state.running || state.building) return;
   // SETUP is the source of truth: board clicks and range/stakes/size edits
   // touch no build state, so after build-A-then-edit-to-B a bare solve would
@@ -1161,7 +1166,7 @@ async function startSolve() {
   try {
     await api.solve({
       max_iterations: 1000000,
-      max_seconds: +($('run-timeout')?.value || 300),
+      max_seconds: +($('run-timeout')?.value || 3000),
       target_exploit_pct: +$('run-target').value,
       check_every: 10,
       // read by a three-player solve only (the Advanced opener)
@@ -1480,7 +1485,7 @@ async function pollSaveProgress() {
 async function saveSolve() {
   const name = sanitizeSaveName($('save-name').value);
   if (!name) return reportError(new Error('enter a save name (letters, digits, - _ . space)'));
-  const mode = $('save-mode')?.value || 'full_gto';
+  const mode = $('save-mode')?.value || 'compact_gto';
   const ext = mode.endsWith('_cfr') ? '.cfr' : '';
   const checkName = ext && !name.toLowerCase().endsWith('.cfr') ? `${name}.cfr` : name;
   // two-player and three-player saves are kept apart, so only a save of the
@@ -1851,6 +1856,11 @@ $('btn-cfg-apply')?.addEventListener('click', async () => {
 
 let batchPollTimer = null;
 
+const subsetSelect = $('batch-subset');
+for (const n of subsetSizes) {
+  subsetSelect.add(new Option(`PioSolver 2021 · ${n} flops`, `pio-${n}`));
+}
+
 function updateBatchSubsetVisibility() {
   const subset = $('batch-subset')?.value || 'custom';
   $('batch-flops-wrap')?.classList.toggle('hidden', subset !== 'custom');
@@ -1972,9 +1982,9 @@ function buildCurrentBatchRequest() {
     subset: $('batch-subset')?.value || 'custom',
     flopsText: $('batch-flops')?.value || '',
     outputDir: $('batch-outdir')?.value || '',
-    saveMode: $('batch-mode')?.value || 'small_cfr',
+    saveMode: $('batch-mode')?.value || 'compact_gto',
     targetExploit: +($('batch-target')?.value || 0.3),
-    maxSeconds: +($('batch-timeout')?.value || 300),
+    maxSeconds: +($('batch-timeout')?.value || 3000),
     skipExisting: !!$('batch-skip')?.checked,
     spot,
   });
@@ -1999,6 +2009,7 @@ async function refreshBatchTasks(selectName = null) {
 
 $('btn-batch-save-task')?.addEventListener('click', async () => {
   try {
+    if (!await commitRange()) return;
     const req = buildCurrentBatchRequest();
     const res = await api.batchSaveTask(req);
     clearError();
@@ -2015,11 +2026,17 @@ $('btn-batch-load-task')?.addEventListener('click', async () => {
     const t = res.task;
     if (t.spot) await applySpotToSetup(t.spot, { ranges: true });
     if ($('batch-name')) $('batch-name').value = t.name || 'batch';
-    if ($('batch-subset')) $('batch-subset').value = t.subset ? String(t.subset) : 'custom';
+    subsetSelect.querySelector('option[hidden]')?.remove();
+    if (t.subset) {
+      const legacy = new Option(`Legacy · ${t.subset} flops`, String(t.subset));
+      legacy.hidden = true;
+      subsetSelect.add(legacy);
+    }
+    subsetSelect.value = t.subset ? String(t.subset) : 'custom';
     if ($('batch-flops')) $('batch-flops').value = Array.isArray(t.flops) ? t.flops.join('\n') : '';
     if ($('batch-mode') && t.save_mode) $('batch-mode').value = t.save_mode;
     if ($('batch-target') && t.target_exploit_pct != null) $('batch-target').value = t.target_exploit_pct;
-    if ($('batch-timeout')) $('batch-timeout').value = t.max_seconds || 300;
+    if ($('batch-timeout')) $('batch-timeout').value = t.max_seconds || 3000;
     if ($('batch-outdir')) $('batch-outdir').value = t.output_dir || '';
     if ($('batch-skip')) $('batch-skip').checked = t.skip_existing !== false;
     updateBatchSubsetVisibility();
@@ -2043,6 +2060,7 @@ $('btn-batch-delete-task')?.addEventListener('click', async () => {
 
 $('btn-batch-start')?.addEventListener('click', async () => {
   try {
+    if (!await commitRange()) return;
     const req = buildCurrentBatchRequest();
     await api.batchStart(req);
     clearError();
@@ -2127,7 +2145,7 @@ const trustDial = initTrust($('trust-panel'), {
         !confirm('The current solve has not been saved — starting the sweep discards it. Continue?')) return;
     await api.solve({
       max_iterations: 1000000,
-      max_seconds: +($('run-timeout')?.value || 300),
+      max_seconds: +($('run-timeout')?.value || 3000),
       target_exploit_pct: +$('run-target').value,
       check_every: 10,
       sweep: [],
@@ -2412,3 +2430,92 @@ try {
   pollStatus();
   startPolling();
 })();
+
+function mountPioImport() {
+  const open = document.createElement('button');
+  open.id = 'pio-open';
+  open.className = 'btn sm';
+  open.textContent = 'Import PioSolver';
+  $('btn-import-cfg').before(open);
+  const dialog = document.createElement('dialog');
+  dialog.className = 'cfg-dialog';
+  dialog.style.cssText = 'margin:auto;background:var(--panel);overflow:auto;grid-template-columns:minmax(0,1fr)';
+  dialog.id = 'pio-import';
+  dialog.setAttribute('aria-labelledby', 'pio-title');
+  dialog.innerHTML = '<div class="cfg-dialog-head"><h1 id="pio-title">导入 PioSolver 建树设置</h1>' +
+    '<button class="btn ghost sm" id="pio-close" aria-label="关闭">✕</button></div>' +
+    '<p class="cfg-dialog-hint">粘贴双人 NoLimit 配置。Range0 对应 OOP，Range1 对应 IP。应用会替换 Setup 表单并关闭 ICM，不会自动建树。</p>' +
+    '<textarea id="pio-source" spellcheck="false" rows="10" autofocus aria-label="PioSolver 配置" placeholder="#Type#NoLimit&#10;#Range0#…&#10;#Range1#…" style="width:100%;box-sizing:border-box;padding:10px;background:var(--bg2);color:inherit;border:1px solid var(--line);border-radius:6px;resize:vertical"></textarea>' +
+    '<div id="pio-message" class="mono" role="status" style="background:var(--bg);padding:10px;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6"></div>' +
+    '<div class="cfg-dialog-foot"><button id="pio-clear" class="btn ghost">清空</button><div class="btn-row">' +
+    '<button id="pio-check" class="btn">检查并预览</button><button id="pio-apply" class="btn primary" disabled>应用到 Setup</button></div></div>';
+  document.body.append(dialog);
+  const box = $('pio-source'), msg = $('pio-message'), apply = $('pio-apply');
+  let revision = 0, prepared;
+  function reset() {
+    revision++;
+    prepared = null;
+    apply.disabled = true;
+    msg.hidden = true;
+    msg.textContent = '';
+    msg.style.color = '';
+  }
+  reset();
+  open.onclick = () => dialog.showModal();
+  $('pio-close').onclick = () => dialog.close();
+  $('pio-clear').onclick = () => { box.value = ''; reset(); box.focus(); };
+  box.oninput = reset;
+  function fail(error) {
+    msg.style.color = '#ff9087';
+    msg.textContent = error.message;
+  }
+  $('pio-check').onclick = async () => {
+    reset();
+    msg.hidden = false;
+    const ticket = revision;
+    try {
+      const {cfg, ranges, limit, mixed} = readPioConfig(box.value);
+      msg.textContent = '正在核对双方范围…';
+      const results = await Promise.all(ranges.map(async (text,i) => {
+        try {
+          const result = await api.parseRange(normalizePioRange(text));
+          if (!(result.combos > 0)) throw Error('范围为空');
+          return result;
+        } catch (err) { throw Error('Range' + i + ' · ' + err.message); }
+      }));
+      if (ticket !== revision) return;
+      const lines = [
+        cfg.board.match(/../g).join(' ') + '   ·   底池 ' + cfg.starting_pot + '   ·   有效筹码 ' + cfg.effective_stack,
+        '抽水 ' + cfg.rake_pct + '%，封顶 ' + cfg.rake_cap + '   ·   全下阈值 ' + cfg.allin_threshold + '%',
+        '加权组合（未扣公共牌）   OOP ' + results[0].combos.toFixed(3) + '    IP ' + results[1].combos.toFixed(3),
+        '自动全下 ' + (cfg.add_allin ? '开启' : mixed ? '按各街展开为 a' : '关闭') +
+          (limit == null ? '' : '   ·   Pio 上限 ' + limit + '%（GTOpen 无此开关）'),
+      ];
+      for (const who of ['oop','ip']) cfg[who].forEach((s,i) => lines.push(
+        who.toUpperCase() + ' ' + ['Flop','Turn','River'][i] + '   Bet ' + (s.bet || '—') +
+        '   Raise ' + (s.raise || '—') + (s.donk ? '   Donk ' + s.donk : '')));
+      lines.push('按 GTOpen 的尺度与全下规则建树，跨街阈值和筹码取整可能与 Pio 不同。');
+      msg.textContent = lines.join('\n');
+      prepared = {cfg, weights: results.map(r => Float32Array.from(r.weights))};
+      apply.disabled = false;
+    } catch (err) { if (ticket === revision) fail(err); }
+  };
+  apply.onclick = async () => {
+    if (!prepared) return;
+    const {cfg, weights} = prepared;
+    apply.disabled = true;
+    try {
+      await rangesReady;
+      if (prepared?.cfg !== cfg) return;
+      commitRange.discard();
+      [editor.ranges[0], editor.ranges[1]] = weights;
+      await applySpotToSetup({...cfg, positions: positionNames()}, {ranges:false});
+      selectRangeTab(0);
+      editor.errorEl.hidden = true;
+      dialog.close();
+      toast('PioSolver 配置已填入 Setup，请核对后建树');
+    } catch (err) { fail(err); }
+    finally { apply.disabled = !prepared; }
+  };
+}
+mountPioImport();

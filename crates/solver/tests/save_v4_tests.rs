@@ -639,3 +639,34 @@ fn compact_full_save_v4_roundtrip_size_and_fidelity() {
     let _ = std::fs::remove_file(&path_compact);
     let _ = std::fs::remove_file(&path_small);
 }
+
+#[test]
+fn small_compact_preserves_custom_lines_and_turn_values() {
+    use solver::tree::LineOp;
+    let mut config = make_flop_spot(None).config.clone();
+    config.board = "AsKd7s2h".into();
+    let lines = [
+        LineOp::Add(vec![7, 7, 12, 12]),
+        LineOp::Add(vec![7, 17, 17]),
+        LineOp::Remove(vec![7, 17]),
+    ];
+    let spot = Spot::new_with_lines(config, &lines, None).unwrap();
+    let mut solver = Solver::with_storage(Arc::new(spot), Storage::Compressed);
+    for _ in 0..5 {
+        solver.iterate();
+    }
+    let full = temp_path("custom_full");
+    let small = temp_path("custom_small");
+    solver.save_v4(&full, SaveMode::Compact, |_| {}).unwrap();
+    let source = Solver::load_compact(&full).unwrap();
+    assert_eq!(source.spot.lines, lines);
+    source.save_v4(&small, SaveMode::SmallCompact, |_| {}).unwrap();
+    assert!(Solver::load_compact(&small).is_err());
+    let loaded = Solver::load(&small).unwrap();
+    assert!(loaded.is_small_save);
+    assert!(!loaded.turn_leaf_evs.as_ref().unwrap().is_empty());
+    assert_eq!(loaded.spot.lines, lines);
+    assert_eq!(loaded.spot.tree.actions, solver.spot.tree.actions);
+    std::fs::remove_file(full).unwrap();
+    std::fs::remove_file(small).unwrap();
+}
