@@ -302,13 +302,15 @@ struct CliArgs {
     dump_tree: Option<String>,
     out_json: Option<String>,
     export_cfr: Option<String>,
+    dump_nodes: Option<String>,
+    node_ids: Vec<String>,
     profile: bool,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        return Err("usage: pio_bench <script.txt> [--threads N] [--storage f32|i16] [--algo dcfr|cfr+|pcfr+] [--iso 0|1] [--target-chips X] [--max-iters N] [--check-every N] [--dump-tree PATH] [--out PATH] [--export-cfr PATH] [--profile]".into());
+        return Err("usage: pio_bench <script.txt> [--threads N] [--storage f32|i16] [--algo dcfr|cfr+|pcfr+] [--iso 0|1] [--target-chips X] [--max-iters N] [--check-every N] [--dump-tree PATH] [--out PATH] [--export-cfr PATH] [--dump-nodes PATH] [--nodes id1,id2,...] [--profile]".into());
     }
     let script = args[1].clone();
     let default_threads = std::thread::available_parallelism()
@@ -324,6 +326,19 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut dump_tree = None;
     let mut out_json = None;
     let mut export_cfr = None;
+    let mut dump_nodes = None;
+    let mut node_ids: Vec<String> = vec![
+        "r:0",
+        "r:0:c",
+        "r:0:b16",
+        "r:0:b16:c",
+        "r:0:c:c:2c",
+        "r:0:b16:c:2c",
+        "r:0:c:c:2c:c:c:3d",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     let mut profile = false;
 
     let mut i = 2;
@@ -370,6 +385,14 @@ fn parse_args() -> Result<CliArgs, String> {
             "--dump-tree" => dump_tree = Some(next(&mut i)?),
             "--out" => out_json = Some(next(&mut i)?),
             "--export-cfr" => export_cfr = Some(next(&mut i)?),
+            "--dump-nodes" => dump_nodes = Some(next(&mut i)?),
+            "--nodes" => {
+                node_ids = next(&mut i)?
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
             "--profile" => profile = true,
             other => return Err(format!("unknown arg: {other}")),
         }
@@ -388,6 +411,8 @@ fn parse_args() -> Result<CliArgs, String> {
         dump_tree,
         out_json,
         export_cfr,
+        dump_nodes,
+        node_ids,
         profile,
     })
 }
@@ -636,6 +661,159 @@ fn main() -> Result<(), String> {
             .collect::<Vec<_>>()
     );
 
+    if let Some(ref dump_nodes_path) = args.dump_nodes {
+        let mut nodes_map = serde_json::Map::new();
+        for nid in &args.node_ids {
+            let steps = pio_node_id_to_path(&spot, nid)?;
+            let nv = solver
+                .node_view(&steps)
+                .map_err(|e| format!("node_view({nid}): {e}"))?;
+            // Walk node_idx to emit Pio-style action tokens (c/f/b<cum>)
+            let mut cur = 0u32;
+            for st in &steps {
+                let n = &spot.tree.nodes[cur as usize];
+                match st {
+                    solver::PathStep::Action { index } => {
+                        cur = spot.tree.children[n.children_start as usize + *index];
+                    }
+                    solver::PathStep::Card { card } => {
+                        let c = solver::card_from_str(card)?;
+                        cur = spot.tree.children[n.children_start as usize + c as usize];
+                    }
+                }
+            }
+            let n = &spot.tree.nodes[cur as usize];
+            let acting = if n.kind == KIND_ACTION {
+                n.player as usize
+            } else {
+                2
+            };
+            let actions: Vec<String> = if n.kind == KIND_ACTION {
+                (0..n.num_children as usize)
+                    .map(|i| {
+                        let act = spot.tree.actions[n.actions_start as usize + i];
+                        let child = spot.tree.children[n.children_start as usize + i];
+                        match act {
+                            Action::Fold => "f".to_string(),
+                            Action::Check | Action::Call(_) => "c".to_string(),
+                            Action::Bet(_) | Action::Raise(_) => {
+                                let cum = spot.tree.nodes[child as usize].put[acting] - half_pot;
+                                if (cum - cum.round()).abs() < 1e-6 {
+                                    format!("b{}", cum.round() as i64)
+                                } else {
+                                    format!("b{cum:.2}")
+                                }
+                            }
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let na = actions.len();
+            let mut strat_1326 = vec![vec![0.0f32; 1326]; na];
+            let mut reach_1326 = [vec![0.0f32; 1326], vec![0.0f32; 1326]];
+            let mut valid_1326 = [vec![0.0f32; 1326], vec![0.0f32; 1326]];
+            let mut ev_1326: [Vec<Option<f32>>; 2] = [vec![None; 1326], vec![None; 1326]];
+            let mut agg_freq = vec![0.0f64; na];
+            let mut agg_w = 0.0f64;
+            for p in 0..2 {
+                for h in &nv.players[p].hands {
+                    let ci = solver::combo_index(h.c1, h.c2);
+                    reach_1326[p][ci] = h.reach;
+                    valid_1326[p][ci] = h.valid;
+                    ev_1326[p][ci] = h.ev;
+                    if p == acting {
+                        if let Some(ref s) = h.strategy {
+                            let w = h.reach as f64 * h.valid as f64;
+                            agg_w += w;
+                            for (a, &prob) in s.iter().enumerate() {
+                                if a < na {
+                                    strat_1326[a][ci] = prob;
+                                    agg_freq[a] += w * prob as f64;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if agg_w > 0.0 {
+                for x in &mut agg_freq {
+                    *x /= agg_w;
+                }
+            }
+            // Also compute reach*valid weighted aggregate EV per player at this node
+            let mut node_ev_avg = [0.0f64; 2];
+            for p in 0..2 {
+                let (mut num, mut den) = (0.0f64, 0.0f64);
+                for h in &nv.players[p].hands {
+                    if let Some(ev) = h.ev {
+                        let w = h.reach as f64 * h.valid as f64;
+                        num += ev as f64 * w;
+                        den += w;
+                    }
+                }
+                node_ev_avg[p] = if den > 0.0 { num / den } else { f64::NAN };
+            }
+            nodes_map.insert(
+                nid.clone(),
+                serde_json::json!({
+                    "node_id": nid,
+                    "node_idx": cur,
+                    "player": match acting { 0 => "OOP", 1 => "IP", _ => "CHANCE" },
+                    "pot": n.put[0] + n.put[1],
+                    "actions": actions,
+                    "agg_freq": agg_freq,
+                    "agg_ev_oop": node_ev_avg[0],
+                    "agg_ev_ip": node_ev_avg[1],
+                    "strategy_1326": strat_1326,
+                    "reach_oop_1326": reach_1326[0],
+                    "reach_ip_1326": reach_1326[1],
+                    "valid_oop_1326": valid_1326[0],
+                    "valid_ip_1326": valid_1326[1],
+                    "ev_oop_1326": ev_1326[0],
+                    "ev_ip_1326": ev_1326[1],
+                }),
+            );
+        }
+        let payload = serde_json::json!({
+            "script": args.script,
+            "gpu": false,
+            "threads": rayon::current_num_threads(),
+            "storage": format!("{:?}", args.storage),
+            "algo": args.algo.name(),
+            "compact_iso": solver.has_compact_iso(),
+            "arena_bytes": solver.arena_bytes(),
+            "iterations": solver.iteration,
+            "solve_secs": solve_secs,
+            "pot": pot,
+            "ev_convention": "pot_share (matches Pio calc_ev)",
+            "ev_oop": ev_pot[0],
+            "ev_ip": ev_pot[1],
+            "ev_sum": ev_pot[0] + ev_pot[1],
+            "mes_oop": mes_pot[0],
+            "mes_ip": mes_pot[1],
+            "br_gain_oop": br_gain[0],
+            "br_gain_ip": br_gain[1],
+            "exploit_chips": final_exploit,
+            "exploit_pct_pot": final_exploit / pot * 100.0,
+            "root_actions": root_actions,
+            "root_freq": root_freq,
+            "nodes": nodes_map,
+        });
+        if let Some(parent) = std::path::Path::new(dump_nodes_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).ok();
+            }
+        }
+        fs::write(dump_nodes_path, serde_json::to_string(&payload).unwrap())
+            .map_err(|e| format!("write {dump_nodes_path}: {e}"))?;
+        println!(
+            "dumped {} nodes -> {dump_nodes_path}",
+            args.node_ids.len()
+        );
+    }
+
     if let Some(ref cfr_path) = args.export_cfr {
         let tc = Instant::now();
         let bytes = solver::pio_cfr::save_pio_cfr(
@@ -700,4 +878,65 @@ fn main() -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Parse a Pio node ID like `r:0:b16:c:2c:c:c:3d` into GTOpen `Vec<PathStep>`.
+fn pio_node_id_to_path(spot: &Spot, node_id: &str) -> Result<Vec<solver::PathStep>, String> {
+    let parts: Vec<&str> = node_id.split(':').collect();
+    if parts.len() < 2 || parts[0] != "r" || parts[1] != "0" {
+        return Err(format!("invalid Pio node id {node_id:?} (expected prefix r:0)"));
+    }
+    let half = spot.tree.config.starting_pot / 2.0;
+    let mut cur = 0u32;
+    let mut steps = Vec::new();
+    for &tok in &parts[2..] {
+        let n = &spot.tree.nodes[cur as usize];
+        match n.kind {
+            KIND_CHANCE => {
+                let c = solver::card_from_str(tok)
+                    .map_err(|e| format!("node {node_id:?} bad card {tok:?}: {e}"))?;
+                let next = spot.tree.children[n.children_start as usize + c as usize];
+                if next == solver::tree::SENTINEL {
+                    return Err(format!("node {node_id:?} card {tok:?} is blocked/invalid"));
+                }
+                steps.push(solver::PathStep::Card {
+                    card: card_to_string(c),
+                });
+                cur = next;
+            }
+            KIND_ACTION => {
+                let acting = n.player as usize;
+                let mut matched = None;
+                for i in 0..n.num_children as usize {
+                    let act = spot.tree.actions[n.actions_start as usize + i];
+                    let child = spot.tree.children[n.children_start as usize + i];
+                    let label = match act {
+                        Action::Fold => "f".to_string(),
+                        Action::Check | Action::Call(_) => "c".to_string(),
+                        Action::Bet(_) | Action::Raise(_) => {
+                            let cum = spot.tree.nodes[child as usize].put[acting] - half;
+                            if (cum - cum.round()).abs() < 1e-6 {
+                                format!("b{}", cum.round() as i64)
+                            } else {
+                                format!("b{cum:.2}")
+                            }
+                        }
+                    };
+                    if label == tok {
+                        matched = Some((i, child));
+                        break;
+                    }
+                }
+                let Some((idx, next)) = matched else {
+                    return Err(format!(
+                        "node {node_id:?} action {tok:?} not found at node_idx={cur}"
+                    ));
+                };
+                steps.push(solver::PathStep::Action { index: idx });
+                cur = next;
+            }
+            _ => return Err(format!("node {node_id:?} continues past terminal at {tok:?}")),
+        }
+    }
+    Ok(steps)
 }
