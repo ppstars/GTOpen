@@ -1,11 +1,12 @@
 //! Browse's WHY view: what a bet gains over a check for every hand, split by
 //! what the other player holds and how they answer (`solver::reasons`).
 //!
-//! The split runs the EV traversal once per piece of the other player's
-//! range, so on a flop it takes minutes. The work is done in short turns with
-//! the solver unlocked in between, so Browse keeps answering while it runs,
-//! and `GET /api/why/progress` says how far it is. Only the newest request is
-//! worked on: an older one ends as soon as a newer one arrives.
+//! The split walks the tree for a few of the acting player's hands at a time
+//! (`Solver::reasons_step`): a second or so on a wide flop, far less on later
+//! streets. The work is done in turns with the solver unlocked in between, so
+//! Browse keeps answering while it runs, and `GET /api/why/progress` says how
+//! far it is. Only the newest request is worked on: an older one ends as soon
+//! as a newer one arrives.
 //!
 //! Where the range hardly ever takes one of the two actions compared (a
 //! range bet: the check line was never solved), the split is made on a
@@ -242,8 +243,8 @@ fn run(
         total,
         ..Default::default()
     });
-    // One turn is about one piece per solver thread, then other requests get in.
-    let turn = rayon::current_num_threads().max(1);
+    // One turn is two walks per solver thread, then other requests get in.
+    let turn = work.turn();
     let mut done = 0;
     let mut result = loop {
         if !newest() {
@@ -539,7 +540,8 @@ mod tests {
         assert!(seen > 10);
         let p = why_progress(State(state.clone())).await.0;
         assert!(!p.running);
-        assert_eq!((p.done, p.total), (view.pieces, view.pieces));
+        // progress counts the acting player's hands
+        assert_eq!((p.done, p.total), (view.hands.len(), view.hands.len()));
         // the same question again is the very same answer, not a second run
         let again = why_split(State(state.clone()), Json(request(&solver, path.clone())))
             .await
@@ -665,7 +667,9 @@ mod tests {
                 .map(|a| a.copy.clone())
         };
         let copy = kept().expect("the copy is kept");
-        assert!(copy.iteration > before.0);
+        // it went on from the session's answer (counted as a few rounds, see
+        // `restart_after_locks`) and solved further
+        assert!(copy.iteration > solver::warm::WARM_CLOCK);
         let mut other = request(&solver, path.clone());
         other.groups[0] = 1;
         let again = why_split(State(state.clone()), Json(other)).await.unwrap();
@@ -702,7 +706,7 @@ mod tests {
             let mut s = lock_unpoisoned(&solver);
             s.ensure_symmetric();
             let (iteration, locks) = (s.iteration, s.locks.clone());
-            let out = crate::board_why(&s, path, 60, 0.3, &stop);
+            let out = crate::board_why(&s, path, 60, 0.3, &stop, None);
             // the board's own solve is left as it was
             assert_eq!((s.iteration, &s.locks), (iteration, &locks));
             out

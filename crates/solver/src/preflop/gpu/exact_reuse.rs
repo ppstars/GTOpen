@@ -232,7 +232,7 @@ impl PreflopGpu {
                     shared_mem_bytes: 0,
                 })
                 .map_err(e)?;
-            let samples = super::super::multiway::SAMPLES as u32;
+            let samples = self.mw_samples;
             for sample_start in (0..samples).step_by(self.mw_batch as usize) {
                 let sample_count = self.mw_batch.min(samples - sample_start);
                 #[cfg(all(test, feature = "preflop-research"))]
@@ -258,7 +258,9 @@ impl PreflopGpu {
                         .arg(&k.prefix)
                         .arg(&k.offsets)
                         .launch(LaunchConfig {
-                            grid_dim: (count, sample_count.div_ceil(4), 1),
+                            // One block per slot takes the whole batch, so a slot that
+                            // needs no table costs one block instead of one per four samples.
+                            grid_dim: (count, 1, 1),
                             block_dim: (128, 1, 1),
                             shared_mem_bytes: 0,
                         })

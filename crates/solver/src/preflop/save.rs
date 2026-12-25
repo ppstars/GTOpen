@@ -56,6 +56,22 @@ pub(super) const MAGIC_SPLASH: &[u8] = b"GTOPREFLOPA\n";
 // must refuse. Version 11: the magic stays twelve bytes, so the number is
 // written "B". A superset of v10 (each earlier feature may be present or not).
 pub(super) const MAGIC_RAKE3BET: &[u8] = b"GTOPREFLOPB\n";
+// The three-player leaf net changes the value of every flop three players
+// see but not the tree's shape, so the arenas would fit an older binary's
+// rebuilt tree: it would drop `leaf_net_3p` and continue them with those
+// flops as check-downs, so it must refuse. Version 12, written "C". A
+// superset of v11 (each earlier feature may be present or not).
+pub(super) const MAGIC_LEAF3: &[u8] = b"GTOPREFLOPC\n";
+// Bounties change every payoff of a tournament game but not the tree's shape,
+// so the arenas would fit an older binary's rebuilt tree: it must refuse
+// rather than continue them for the prizes alone. Version 13, written "D". A
+// superset of v12 (each earlier feature may be present or not).
+pub(super) const MAGIC_BOUNTIES: &[u8] = b"GTOPREFLOPD\n";
+// The payout net changes the value of a tournament game's flops, again not
+// the tree's shape: an older binary would drop `leaf_net_icm` and continue the
+// game on the formula alone, so it must refuse. Version 14, written "E". A
+// superset of v13 (each earlier feature may be present or not).
+pub(super) const MAGIC_LEAF_ICM: &[u8] = b"GTOPREFLOPE\n";
 
 fn legacy_multiway_equity_model() -> String {
     "legacy_product".into()
@@ -190,7 +206,13 @@ impl PreflopSolver {
     fn write_game(&self, path: &str) -> Result<(), String> {
         let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
         let mut w = BufWriter::new(file);
-        let magic = if self.cfg.rake_threebet {
+        let magic = if self.cfg.leaf_net_icm.is_some() {
+            MAGIC_LEAF_ICM
+        } else if self.cfg.has_bounties() {
+            MAGIC_BOUNTIES
+        } else if self.cfg.leaf_net_3p.is_some() {
+            MAGIC_LEAF3
+        } else if self.cfg.rake_threebet {
             MAGIC_RAKE3BET
         } else if self.cfg.splash != 0.0 {
             MAGIC_SPLASH
@@ -266,10 +288,19 @@ impl PreflopSolver {
             && magic != MAGIC_STRADDLE_SETUP
             && magic != MAGIC_SPLASH
             && magic != MAGIC_RAKE3BET
+            && magic != MAGIC_LEAF3
+            && magic != MAGIC_BOUNTIES
+            && magic != MAGIC_LEAF_ICM
         {
             return Err("not a preflop game save".to_string());
         }
-        let rake_threebet = magic == MAGIC_RAKE3BET;
+        let leaf_icm = magic == MAGIC_LEAF_ICM;
+        // from v14 on bounties are present or not, like the rest
+        let bounties = magic == MAGIC_BOUNTIES || leaf_icm;
+        // from v13 on the three-player net is present or not, like the rest
+        let leaf3 = magic == MAGIC_LEAF3 || bounties;
+        // from v12 on the 3-bet rake rule is present or not, like the rest
+        let rake_threebet = magic == MAGIC_RAKE3BET || leaf3;
         let splash = magic == MAGIC_SPLASH || rake_threebet;
         // from v10 on a straddle set-up is present or not, like the rest
         let setup = magic == MAGIC_STRADDLE_SETUP;
@@ -309,7 +340,21 @@ impl PreflopSolver {
             return Err("preflop v4 save is missing its heads-up realization model".into());
         }
         let header: Header = serde_json::from_value(raw_header).map_err(|e| e.to_string())?;
-        if rake_threebet != header.config.rake_threebet {
+        if leaf_icm != header.config.leaf_net_icm.is_some() {
+            return Err(
+                "saves of a game with the payout net require preflop v14 format and the net's name"
+                    .into(),
+            );
+        }
+        if !leaf_icm && bounties != header.config.has_bounties() {
+            return Err("saves of a game with bounties require preflop v13 format and them".into());
+        }
+        if !bounties && leaf3 != header.config.leaf_net_3p.is_some() {
+            return Err(
+                "saves of a game with the three-player leaf net require preflop v12 format and the net's name".into(),
+            );
+        }
+        if !leaf3 && rake_threebet != header.config.rake_threebet {
             return Err(
                 "3-bet rake saves require preflop v11 format and their rake setting".into(),
             );
@@ -385,6 +430,7 @@ impl PreflopSolver {
         // game shows the EVs and the gap the solve reported.
         if s.iteration > 0 {
             s.refresh_leaf_values();
+            s.refresh_leaf3_values();
         }
         Ok(s)
     }
@@ -402,6 +448,8 @@ mod tests {
             bb_ante: 0.0,
             splash: 0.0,
             leaf_net: None,
+            leaf_net_3p: None,
+            leaf_net_icm: None,
             card_removal: false,
             limper_extra: 0.0,
             caller_extra: 0.0,

@@ -32,8 +32,10 @@ use solver::{
     tree::{BetSize, LineOp},
 };
 
+#[cfg(feature = "gpu")]
+use crate::gpu_enabled;
 use crate::{
-    bad_request, clean_positions, gpu_enabled, install_session, lock_unpoisoned, mem_cap_mb,
+    bad_request, clean_positions, install_session, lock_unpoisoned, mem_cap_mb,
     node_budget, old_arena_credit_mb, storage_from_env, tree_info, ApiError, AppState,
     HistoryPoint, Session, SizesRequest, SpotRequest, StatusInfo, TreeInfo,
 };
@@ -277,6 +279,7 @@ pub(crate) fn solve_for_simplify(
     target_pct: f64,
     max_seconds: Option<f64>,
     stop: &AtomicBool,
+    #[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
     need_regrets: bool,
     on_engine: &dyn Fn(&'static str, &str),
     seen: &dyn Fn(u32, f64),

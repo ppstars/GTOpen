@@ -13,7 +13,7 @@ use solver::{
     Solver, Spot,
 };
 
-use super::{solve_quiet, EnvOpts};
+use super::{solve_quiet, EnvOpts, WhenFull};
 
 #[path = "datagen3_cli.rs"]
 mod three;
@@ -26,6 +26,13 @@ const USAGE: &str = "usage:
                          --reserve-gb leaves G GB of the card to other programs)
   solve-cli datagen sizes3 [--contributor LOGIN] [--jobs N] [--max-vram GB]
                         (the current three-player mix's first jobs for this card: pots, hands, estimated sizes)
+  solve-cli datagen draw3 [--contributor NAME] [--jobs N] [--per-job N] [--max-vram GB]
+                        (examples of the current three-player mix as lines of inputs, nothing solved)
+  solve-cli datagen eq3 < lines.jsonl       (each line's flop and three ranges with reach and showdown equity added)
+  solve-cli datagen leaves3 GAME.bin --out DIR [--leaves N] [--boards M] [--seed S]
+                        (a solved preflop game's three-player flop leaves as three-player examples)
+  solve-cli datagen solve3 DIR [--max-vram GB] [--reserve-gb G] [--target PCT] [--max-iters N] [--max-minutes M]
+                        (solve DIR/inputs3.jsonl into DIR/job3-leaves.jsonl; carries on where it stopped)
   solve-cli datagen job JOB [--contributor LOGIN] [--out DIR] [--max-vram GB] [--per-job N] [--target PCT] [--max-iters N]
   solve-cli datagen sizes JOB [--per-job N]   (estimated GPU memory per example)
   solve-cli datagen inputs JOB [INDEX] [--per-job N] [--max-vram GB]
@@ -46,7 +53,8 @@ const USAGE: &str = "usage:
                          --boards-from: give each line the flops an earlier export of the same game gave it;
                          --tokens: give every hand a range does not hold this share of its largest weight,
                          0.0001 say, so the flop solves also price the hands just outside each range)
-  solve-cli datagen solve DIR [--target PCT] [--max-iters N]   (solve DIR/inputs.jsonl into DIR/solved.jsonl; resumes)";
+  solve-cli datagen solve DIR [--target PCT] [--max-iters N]   (solve DIR/inputs.jsonl into DIR/solved.jsonl; resumes.
+                         A tournament game's flops are solved for chips and for the money)";
 
 struct Opts {
     positional: Vec<String>,
@@ -282,7 +290,8 @@ fn solve_config(
     let mut solver = Solver::with_storage(Arc::new(spot), env.storage_for(gpu));
     solver.algo = env.algo;
     solver.use_isomorphism = env.iso;
-    let (iterations, exploit) = solve_quiet(&mut solver, o.max_iters, o.target, gpu);
+    let (iterations, exploit) =
+        solve_quiet(&mut solver, o.max_iters, o.target, gpu, WhenFull::UseCpu);
     solver.ensure_symmetric();
     let values = datagen::extract_values(&solver)?;
     Ok(ExampleRecord {
@@ -551,6 +560,10 @@ pub fn run(rest: &[String], env: &EnvOpts) {
         "solve" => solve_dir(&o, env),
         "run" => run_loop(&o, env),
         "sizes3" => three::sizes3(&o),
+        "draw3" => three::draw3(&o),
+        "eq3" => three::eq3(),
+        "leaves3" => three::leaves3(&o),
+        "solve3" => three::solve3(&o),
         "verify" => verify(&o, env),
         _ => {
             eprintln!("{USAGE}");
@@ -568,14 +581,7 @@ pub fn run(rest: &[String], env: &EnvOpts) {
 /// "residual" (net output) for checking against the numpy net.
 fn baseline(net: Option<solver::preflop::leafnet::LeafNet>) {
     use solver::preflop::{equity::EquityTable, PreflopConfig, PreflopSolver};
-    let samples = std::env::var("PREFLOP_EQ_SAMPLES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20_000);
-    let eq = Arc::new(EquityTable::load_or_build(
-        "cache/preflop_eq169.bin",
-        samples,
-    ));
+    let eq = Arc::new(EquityTable::standard());
     let models = ["static", "balanced", "calibrated", "raw"];
     let mut solvers: Vec<PreflopSolver> = models
         .iter()
@@ -682,6 +688,69 @@ fn fail(msg: String) -> ! {
     std::process::exit(1)
 }
 
+/// A line of `inputs.jsonl` from `datagen leaves`: an example, and in a
+/// tournament game the payouts (and bounties) it is played for, in bb.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LeafInputs {
+    #[serde(flatten)]
+    ex: ExampleInputs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icm: Option<solver::icm::postflop::PostflopIcm>,
+}
+
+/// A line of `solved.jsonl`: the example solved for chips, and with payouts
+/// also for the money.
+#[derive(serde::Serialize)]
+struct LeafRecord<'a> {
+    #[serde(flatten)]
+    chips: &'a ExampleRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    money: Option<Money>,
+}
+
+/// The same flop solved with the payouts. `value` is in bb of prize money
+/// from an even split of the pot, `prices` as [`PostflopIcm::flop_prices`].
+///
+/// [`PostflopIcm::flop_prices`]: solver::icm::postflop::PostflopIcm::flop_prices
+#[derive(serde::Serialize)]
+struct Money {
+    value: [Vec<Option<f64>>; 2],
+    prices: [[f64; 5]; 2],
+    behind: Vec<f64>,
+    exploit_pct_pot: f64,
+    iterations: u32,
+}
+
+fn solve_money(
+    ex: &ExampleInputs,
+    icm: &solver::icm::postflop::PostflopIcm,
+    o: &Opts,
+    env: &EnvOpts,
+) -> Result<Money, String> {
+    let prices = icm.flop_prices(ex.pot_bb, ex.stack_bb);
+    let mut config = ex.spot_config();
+    let mut chips = icm.clone();
+    let c = datagen::CHIPS_PER_BB;
+    let behind = icm.behind_for(2, ex.stack_bb);
+    chips.behind = Some(behind.iter().map(|b| b * c).collect());
+    chips.others.iter_mut().for_each(|s| *s *= c);
+    chips.field_groups.iter_mut().for_each(|g| g.stack *= c);
+    config.tree.icm = Some(chips);
+    let rec = solve_config(config, None, ex, o, env)?;
+    let value = rec.values.value.map(|v| {
+        v.iter()
+            .map(|x| x.map(|x| ((x as f64 - 0.5) * ex.pot_bb * 1e5).round() / 1e5))
+            .collect()
+    });
+    Ok(Money {
+        value,
+        prices,
+        behind,
+        exploit_pct_pot: rec.exploit_pct_pot,
+        iterations: rec.iterations,
+    })
+}
+
 /// Export a solved preflop game's heads-up flop leaves (the ones the learned
 /// model corrects) as datagen examples, so exact flop solves can score the
 /// realization models on the ranges a real preflop solution produces
@@ -695,6 +764,9 @@ fn fail(msg: String) -> ! {
 /// share of the range's largest weight ([`datagen::export_range`]), so the
 /// flop solves give those hands a value too.
 ///
+/// In a tournament game every line also carries its payouts and bounties, and
+/// `datagen solve` solves its flop twice: for chips and for the money.
+///
 /// With `--boards-from EARLIER_DIR` a line that an earlier export of the same
 /// game holds gets that export's flops, and every other flop is drawn from the
 /// line's name instead of the leaf's rank. Solve a game again (with another
@@ -704,14 +776,7 @@ fn fail(msg: String) -> ! {
 fn leaves(o: &Opts) {
     use solver::preflop::{equity::EquityTable, leafnet::POT_TYPES, PreflopSolver};
     let game = o.positional.first().unwrap_or_else(|| fail(USAGE.into()));
-    let samples = std::env::var("PREFLOP_EQ_SAMPLES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20_000);
-    let eq = Arc::new(EquityTable::load_or_build(
-        "cache/preflop_eq169.bin",
-        samples,
-    ));
+    let eq = Arc::new(EquityTable::standard());
     let s = PreflopSolver::load_game(game, eq).unwrap_or_else(|e| fail(format!("{game}: {e}")));
     let mut all = s.hu_flop_leaves();
     let total: f64 = all.iter().map(|l| l.reach * l.pot_bb).sum();
@@ -780,6 +845,17 @@ fn leaves(o: &Opts) {
             }
             kept_leaves += 1;
         }
+        let icm = s.leaf_payouts(leaf).map(|mut icm| {
+            // the pot and stack are rounded below: a stack that is all in
+            // must stay exactly that, or nobody is ever knocked out
+            if let Some(behind) = icm.behind.as_mut() {
+                for b in behind.iter_mut() {
+                    let more = *b - leaf.stack_bb;
+                    *b = r2(leaf.stack_bb) + if more > 1e-6 { more } else { 0.0 };
+                }
+            }
+            icm
+        });
         for index in 0..o.boards {
             let board = match (before.and_then(|b| b.boards.get(index as usize)), &earlier) {
                 (Some(board), _) => {
@@ -810,7 +886,11 @@ fn leaves(o: &Opts) {
                 pot_scale: 1.0,
                 situation: None,
             };
-            inputs.push_str(&serde_json::to_string(&ex).unwrap());
+            let line = LeafInputs {
+                ex,
+                icm: icm.clone(),
+            };
+            inputs.push_str(&serde_json::to_string(&line).unwrap());
             inputs.push('\n');
         }
         described.push(serde_json::json!({
@@ -874,11 +954,11 @@ fn solve_dir(o: &Opts, env: &EnvOpts) {
             }
         }
     }
-    let todo: Vec<ExampleInputs> = text
+    let todo: Vec<LeafInputs> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| fail(format!("inputs.jsonl: {e}"))))
-        .filter(|ex: &ExampleInputs| !done.contains(&(ex.job, ex.index)))
+        .filter(|l: &LeafInputs| !done.contains(&(l.ex.job, l.ex.index)))
         .collect();
     println!(
         "{} to solve ({} already in {})",
@@ -892,10 +972,19 @@ fn solve_dir(o: &Opts, env: &EnvOpts) {
         .open(&out)
         .unwrap_or_else(|e| fail(format!("{}: {e}", out.display())));
     let t0 = std::time::Instant::now();
-    for (n, ex) in todo.iter().enumerate() {
-        let rec = solve_example(ex, o, env)
-            .unwrap_or_else(|e| fail(format!("job {} #{}: {e}", ex.job, ex.index)));
-        writeln!(f, "{}", serde_json::to_string(&rec).unwrap())
+    let mut turn = solver::gpu_turn::KeptTurn::new(std::time::Duration::from_secs(150));
+    for (n, LeafInputs { ex, icm }) in todo.iter().enumerate() {
+        if use_gpu() {
+            turn.begin();
+        }
+        let failed = |e: String| format!("job {} #{}: {e}", ex.job, ex.index);
+        let rec = solve_example(ex, o, env).unwrap_or_else(|e| fail(failed(e)));
+        let money = icm
+            .as_ref()
+            .map(|icm| solve_money(ex, icm, o, env).unwrap_or_else(|e| fail(failed(e))));
+        turn.end();
+        let line = LeafRecord { chips: &rec, money };
+        writeln!(f, "{}", serde_json::to_string(&line).unwrap())
             .unwrap_or_else(|e| fail(e.to_string()));
         f.flush().ok();
         println!("  {}/{}  leaf {} board {} {:8} pot {:6.2}bb  iter {:4}  exploit {:5.2}%  [{:.1}s, {:.0}s total]",
@@ -1246,13 +1335,13 @@ fn verify(o: &Opts, env: &EnvOpts) {
     let mut first = String::new();
     std::io::BufReader::new(open()).read_line(&mut first).ok();
     if serde_json::from_str::<serde_json::Value>(&first)
-        .map_or(false, |v| v["format"] == solver::datagen3::FORMAT3)
+        .is_ok_and(|v| v["format"] == solver::datagen3::FORMAT3)
     {
         three::verify3(file, o);
     }
     // a file of solves shared from the app: its own header, tags and limits
     if serde_json::from_str::<serde_json::Value>(&first)
-        .map_or(false, |v| v["format"] == solver::share::USER_FORMAT)
+        .is_ok_and(|v| v["format"] == solver::share::USER_FORMAT)
     {
         verify_user(file, o, env);
     }

@@ -12,17 +12,39 @@
 // act before the flop, so the big blind is last):
 //   { id, date, bb, n, seats: [{ pos, stack }], hero, cards: ['Ah','Kd'],
 //     ante, posts: [..], pre: [..], flop: [..], turn: [..], river: [..],
-//     board: ['Qh','8s','4d','2c','Ks'], odd }
+//     board: ['Qh','8s','4d','2c','Ks'], odd, end }
 // An action is { p, a, to?, allin? }: p the seat's index, a one of fold /
 // check / call / bet / raise, `to` what the seat has put in on that street
 // once the action is made. `odd` says in a few words why a hand cannot be
-// checked (a tournament, a straddle, a dead blind); such a hand is still
+// checked (a straddle, a dead blind, a bomb pot); such a hand is still
 // listed. Hands of another game (Omaha, a bomb pot) are counted and left out.
+// A tournament hand has `tour`, the tournament's number as the file has it
+// ('' when it has none): whether it can be checked depends on its stacks and
+// the game (`gameFit` in hand_check.js). In a knockout tournament it also has
+// `ko`, 'ko' or 'mystery' (where the name says so), and `heads`, each seat's
+// bounty counted in starting bounties, when the file has both: PokerStars
+// writes every player's bounty beside their chips, GGPoker writes none.
+// `end` is how the hand ended, when the file says: `{ won: { seat: bb },
+// shown: { seat: ['Qs','Qc'] }, rank: { seat: 'Three Of A Kind' }, out:
+// { seat: bb }, runs: [{ board, won, rank }] }`. `won` is what a seat took
+// from the pot, `shown` the cards a seat turned over (a mucked hand is not
+// in it), `rank` the file's own words for that hand, `out` what a seat was
+// paid for cashing out of an all-in (CoinPoker; the pot share then stays
+// with the house). `runs` is only there when the board was run more than
+// once: one entry per board, and `won` is the total. Parts with nothing in
+// them are left out (`won` is always there), and a file that says nothing
+// of the ending gives no `end`.
 // Nobody's name is kept: the other players are only their seats.
 
 import { positionsFor } from './seat_names.js';
 
 const HEADER = /^(?:[A-Za-z]+ )*?(?:Hand|Game) #([A-Za-z0-9-]+)\s*:/;
+const TOURNAMENT = /Tournament|Tourney|Sit ?& ?Go|Spin/i;
+// A tournament with bounties: the site's word for it, or a buy-in in three
+// parts ("$4.60+$4.60+$0.80": prize pool, bounty, fee), whose middle is what
+// every player's bounty was at the start.
+const THREE_PARTS = /\d[\d.,]*\+\D{0,2}(\d[\d.,]*)\+\D{0,2}\d/;
+const KNOCKOUT = /Bount(?:y|ies)|Knock-?out|\bP?KO\b/i;
 const STREETS = { 'HOLE CARDS': 'pre', FLOP: 'flop', TURN: 'turn', RIVER: 'river' };
 
 /** The game a hand's first line names: 'holdem' (no-limit), 'bomb' (a bomb pot) or 'other'. */
@@ -83,7 +105,8 @@ export function readHand(lines) {
   const odd = why => { if (!hand.odd) hand.odd = why; return hand; };
   const date = head.match(/(\d{4})[/-](\d{2})[/-](\d{2})(?:[ T](\d{2}:\d{2}(?::\d{2})?))?/);
   if (date) hand.date = `${date[1]}-${date[2]}-${date[3]}${date[4] ? ' ' + date[4] : ''}`;
-  if (/Tournament|Tourney|Sit ?& ?Go|Spin/i.test(head)) odd('a tournament hand');
+  const tour = TOURNAMENT.test(head);
+  if (tour) hand.tour = (head.match(/(?:Tournament|Tourney) #(\w+)/i) || [])[1] || '';
   const game = gameOf(head);
   if (game !== 'holdem') odd(game === 'bomb' ? 'a bomb pot' : 'not no-limit hold’em');
 
@@ -92,9 +115,18 @@ export function readHand(lines) {
   if (deal < 0) return odd('no cards were dealt');
   const button = +(lines.slice(0, deal).map(l => l.match(/Seat #(\d+) is the button/)).find(Boolean) || [])[1];
   const seated = [];
+  const start = tour ? amount((head.match(THREE_PARTS) || [])[1]) : NaN;
+  if (tour && (KNOCKOUT.test(head) || start > 0)) hand.ko = /Mystery/i.test(head) ? 'mystery' : 'ko';
+  // a tournament deals in a player who is sitting out: they post and fold
+  const plays = name => lines.some(l => l.startsWith(name + ': ') && /^(?:posts|folds|checks|calls|bets|raises)\b/.test(l.slice(name.length + 2)));
   for (const line of lines.slice(1, deal)) {
-    const m = line.match(/^Seat (\d+): (.+) \((\S+) in chips\)(.*)$/);
-    if (m && !/sitting out|out of hand/i.test(m[4])) seated.push({ seat: +m[1], name: m[2], chips: amount(m[3]) });
+    // "(1500 in chips)", in a knockout "(1500 in chips, $2.50 bounty)"
+    const m = line.match(/^Seat (\d+): (.+) \((\S+) in chips(,[^)]*)?\)(.*)$/);
+    if (!m) continue;
+    const bounty = /bounty/i.test(m[4] || '') ? amount(m[4].slice(1)) : NaN;
+    if (tour && bounty >= 0) hand.ko ||= 'ko';
+    if (/out of hand/i.test(m[5]) || (/sitting out/i.test(m[5]) && !(tour && plays(m[2])))) continue;
+    seated.push({ seat: +m[1], name: m[2], chips: amount(m[3]), bounty });
   }
   if (seated.length < 2) return odd('fewer than two players');
   if (seated.length > 9) return odd('more than nine players');
@@ -149,20 +181,36 @@ export function readHand(lines) {
   if (antes.some(a => Math.abs(a - antes[0]) > 1e-9)) odd('not everyone paid the same ante');
   hand.posts = order.map(s => r4(posted.get(s.name).blind / bb));
   hand.seats = order.map((s, i) => ({ pos: pos[i], stack: r4(s.chips / bb) }));
+  if (hand.ko && start > 0 && order.every(s => s.bounty >= 0)) hand.heads = order.map(s => r4(s.bounty / start));
 
   // the cards and the action
   let street = 'pre';
   const put = order.map(s => posted.get(s.name).blind);   // chips in on this street
   const left = order.map((s, i) => s.chips - antes[i] - put[i]);
   let high = Math.max(...put);
+  // how it ended: once the action is over only who showed and who took what
+  // is read. `run` is the board those lines belong to (0 the first).
+  const runs = [];
+  const runAt = k => (runs[k] ||= { board: [], won: {}, rank: {} });
+  const out = {}, shown = {};
+  let over = false, run = 0;
   for (const line of lines.slice(deal + 1)) {
     const mark = line.match(/^\*\*\* ([A-Z ]+?) \*\*\*(.*)$/);
     if (mark) {
       const name = mark[1].trim();
-      if (/SUMMARY|SHOW ?DOWN/.test(name)) break;
+      if (/SUMMARY/.test(name)) break;
+      const nth = RUNS[name.split(' ')[0]] || 0;
+      if (/SHOW ?DOWN/.test(name)) { over = true; run = nth; continue; }
       // run more than once: everyone is all-in by the time the boards part, so
-      // the first board ("FIRST FLOP") holds every decision and the rest is left
-      if (/^(SECOND|THIRD|FOURTH)\b/.test(name)) break;
+      // the first board ("FIRST FLOP") holds every decision; of the others only
+      // the cards are kept, for the end of the replay
+      if (nth) {
+        over = true;
+        const cards = cardsIn(mark[2]);
+        if (cards.length >= 3 && cards.length <= 5 && !cards.includes(null)) runAt(nth).board = cards;
+        continue;
+      }
+      if (over) continue;
       const next = STREETS[name.replace(/^FIRST /, '')];
       if (!next || next === 'pre') continue;
       const cards = cardsIn(mark[2]);
@@ -187,9 +235,31 @@ export function readHand(lines) {
       continue;
     }
     const who = speaker(line, names);
-    if (!who) continue;
+    if (!who) {
+      // "<name> collected ₮5.70 from pot" (also "from side pot"), and CoinPoker's
+      // "<name> cashed out the hand for ₮0.45 | Cash Out Fee ₮0.01"
+      const got = taker(line, names);
+      const chips = got ? amount(got.rest.replace(/^\D*/, '')) : NaN;
+      if (got && Number.isFinite(chips)) {
+        const p = index.get(got.name);
+        const to = got.cashed ? out : runAt(run).won;
+        to[p] = r4((to[p] || 0) + chips / bb);
+      }
+      continue;
+    }
     const p = index.get(who);
     const rest = line.slice(who.length + 2);
+    // "shows [Qs Qc] (Three Of A Kind)": the cards, and the file's words for the hand
+    const shows = rest.match(/^shows \[([^\]]+)\](?:\s*\(([^)]*)\))?/);
+    if (shows) {
+      const cards = shows[1].trim().split(/\s+/).map(readCard);
+      if (cards.length === 2 && !cards.includes(null)) {
+        shown[p] = cards;
+        if (shows[2]) runAt(run).rank[p] = shows[2].trim();
+      }
+      continue;
+    }
+    if (over) continue;
     // CoinPoker: a straddle is the first line after the cards, "STRADDLE ₮0.04"
     const straddle = rest.match(/^STRADDLE (\S+)/);
     if (straddle) {
@@ -230,7 +300,47 @@ export function readHand(lines) {
     hand[street].push(step);
   }
   if (hand.hero < 0) odd('your cards are not in the hand');
+  const end = endOf(runs, shown, out, hand.board);
+  if (end) hand.end = end;
   return hand;
+}
+
+const RUNS = { SECOND: 1, THIRD: 2, FOURTH: 3 };
+const some = o => Object.keys(o).length > 0;
+
+// A line where a seated player takes money: the longest name wins, as in `speaker`.
+function taker(line, names) {
+  let best = null;
+  for (const name of names) {
+    if (best && name.length <= best.name.length) continue;
+    for (const [verb, cashed] of [[' collected ', false], [' cashed out ', true]]) {
+      if (line.startsWith(name + verb)) best = { name, cashed, rest: line.slice(name.length + verb.length) };
+    }
+  }
+  return best;
+}
+
+// What was read of the ending as a hand's `end`, or null when the file named no winner.
+function endOf(runs, shown, out, board) {
+  const won = {}, rank = {};
+  for (const r of runs) {
+    if (!r) continue;
+    for (const [p, x] of Object.entries(r.won)) won[p] = r4((won[p] || 0) + x);
+    for (const [p, x] of Object.entries(r.rank)) rank[p] ??= x;
+  }
+  if (!some(won) && !some(out) && !some(shown)) return null;
+  const end = { won };
+  if (some(shown)) end.shown = shown;
+  if (some(rank)) end.rank = rank;
+  if (some(out)) end.out = out;
+  if (runs.length > 1) {
+    end.runs = Array.from(runs, (r, k) => ({
+      board: k === 0 || !r?.board.length ? (k === 0 ? [...board] : []) : r.board,
+      won: r?.won || {},
+      ...(r && some(r.rank) ? { rank: r.rank } : {}),
+    }));
+  }
+  return end;
 }
 
 /**
@@ -257,6 +367,14 @@ export function usualBb(hands) {
   const count = new Map();
   for (const h of hands) if (h.bb > 0) count.set(h.bb, (count.get(h.bb) || 0) + 1);
   return [...count].sort((a, b) => b[1] - a[1])[0]?.[0] || 0;
+}
+
+/** What a session of these hands is called, before its days: the stakes most
+ *  of them were played at, or "Tournament" when most are tournament hands. */
+export function sessionLabel(hands) {
+  const tours = hands.filter(h => h.tour != null);
+  if (tours.length * 2 <= hands.length) return stakesLabel(usualBb(hands.filter(h => h.tour == null)));
+  return new Set(tours.map(h => h.tour)).size > 1 ? 'Tournaments' : 'Tournament';
 }
 
 /** "NL100" for $0.50/$1, from the big blind a file's hands were played at. */

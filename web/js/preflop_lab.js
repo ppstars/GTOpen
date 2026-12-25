@@ -21,7 +21,7 @@ import { renderModelEvidence, renderEvidenceLink } from './model_evidence.js';
 import { editPostflopBoxes, hasContextualBetting, postflopBoxes } from './postflop_context.js';
 import { defaultGame } from './rangelab_ref.js';
 import { initPreflopTrust } from './preflop_trust.js';
-import { createLeafNet, modelFor, valueTip } from './preflop_leafnet.js';
+import { createLeafNet, NEW_GAME_MODEL, valueTip } from './preflop_leafnet.js';
 import { blockersConfig, blockersOf } from './preflop_blockers.js';
 import { anteBy, anteConfig, anteOf, sameAnte, usesBbAnte } from './preflop_ante.js';
 import { createSplashBox, sameSplash, usesSplash } from './preflop_splash.js';
@@ -30,6 +30,8 @@ import { BRUSH_ACTIONS, DRAW_ORDER, pureBrush, setShare, brushParts, handBrush, 
   wheelActions, nudgeHand, rememberMix, mixBrush, sameMix } from './preflop_brush.js';
 import { RAKE_TYPE_TIPS, effectiveRakeType, rakeTypeConfig, rakeTypeOf, scenarioRakeType, sameRakeType, usesThreeBetRake } from './preflop_rake.js';
 import { estimateView } from './preflop_memory.js';
+import { SITE_SCENARIOS } from './preflop_sites.js';
+import { adaptiveFrom } from './model_defaults.js';
 import { statusChips as chipsFor, isStopping, runningLabel, endedLabel } from './preflop_status.js';
 
 // Same key as the Browse matrix (browse.js): fold blue, check/call green,
@@ -37,8 +39,8 @@ import { statusChips as chipsFor, isStopping, runningLabel, endedLabel } from '.
 // jams in the overbet shade.
 const COLORS = { fold: '#4a78c8', check: '#5ca75f', call: '#5ca75f' };
 const RAISE_SHADES = ['#e8484c', '#c24345', '#a23a3c', '#7c3134'];
-// The balanced model alone: games with ICM payouts, and games built with
-// it through the API.
+// The balanced model alone: games built with it through the API, and
+// tournament games from before 1.44.0.
 const DEFAULT_REALIZATION = 'balanced';
 // What a new game uses: balanced plus the learned flop correction.
 const LEARNED_REALIZATION = 'leafnet';
@@ -109,6 +111,8 @@ const PRESETS = [
     ...REAL_SIZES,
     limp: true, allin: false, ante: 0, rakePct: 5, rakeCap: 2.2,
   },
+  // one per stake of each big online site, with the site's own rake
+  ...SITE_SCENARIOS,
 ];
 
 export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
@@ -119,9 +123,14 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
   // The splash box gives way to tournament payouts: no splash pot in a tournament.
   const splashBox = createSplashBox(els.splash);
   const syncSplash = () => splashBox.hold('icm' in icmControls.scenario());
-  const icmControls = createIcmControls(els, positionsFor, () => { syncSplash(); estSoon(); });
+  const icmControls = createIcmControls(els, positionsFor, () => { syncSplash(); estSoon(); }, seatStacks);
   syncSplash();
   const leafNets = createLeafNet();
+  // a new game prices three-player flops with the three-player net only on a server that knows it
+  // and has blockers in a tournament game only on one that takes the two together
+  let serverLevel = 0;
+  const onServer = info => { serverLevel = info?.server_level ?? 0; leafNets.server(info); };
+  api.version().then(onServer).catch(() => onServer(null));
   // hero mode's trust dial, fed by every status poll
   const trustDial = els.trust ? initPreflopTrust(els.trust, { toast, positions: () => S.positions || [] }) : null;
   // Range source: this game's solve, or the pre-solved GTO charts walked
@@ -420,6 +429,9 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     three_way_table_v1: 'Three-player pots are valued with all three hands dealt from one deck. Pots with four or more players use a rougher estimate.',
     legacy_product: 'This saved game keeps the older estimate for pots with three or more players. BUILD GAME starts a game with the current one.',
   };
+  const THREE_NET_LABEL = '3 players \u00b7 learned, 4+ \u00b7 estimate';
+  const THREE_NET_TIP = 'Flops three players see are valued by a second leaf net, trained on solved three-player flops. ' +
+    'Pots with four or more players, and three-player pots with a side pot or everyone all in, are valued by an estimate of each hand\u2019s share at showdown, after rake.';
   function renderModelStrip() {
     const visible = S.built && !canon.on;
     modelStrip.classList.toggle('hidden', !visible);
@@ -427,20 +439,23 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     const value = S.activeModel || 'unknown';
     const legacy = !currentModel(value);
     const builtCfg = JSON.parse(S.builtCfg || '{}');
-    // every new game has blockers except with ICM payouts; a save from
-    // before them keeps its solve
+    // every new game has blockers; a save from before them keeps its solve
     const blockers = blockersOf(builtCfg)
       ? statusChip('blockers', 'The cards in a hand make some of the other players\u2019 hands less likely, and this solve counts that.')
       : builtCfg.icm
-        ? statusChip('no blockers', 'Games with tournament payouts are solved without blockers for now.')
+        ? statusChip('no blockers', 'This game was solved before blockers worked with tournament payouts. RE-SOLVE continues it as it is; BUILD GAME starts a game with blockers.')
         : statusChip('no blockers', 'This game was saved before blockers were added. RE-SOLVE continues it as it is; BUILD GAME starts a game with blockers.');
+    // flops three players see, priced by the three-player net
+    const three = value === 'leafnet' && !!builtCfg.leaf_net_3p;
     modelStrip.replaceChildren(
       statusChip(legacy ? 'older flop values' : VALUE_LABEL[value],
         legacy
           ? 'This saved game keeps the flop values it was solved with. RE-SOLVE continues it; BUILD GAME starts a game with the current ones.'
-          : valueTip(value, !!builtCfg.icm)),
-      ...(S.multiwayModel ? [statusChip(MULTIWAY_LABEL[S.multiwayModel] || S.multiwayModel,
-        MULTIWAY_TIP[S.multiwayModel] || '')] : []),
+          : valueTip(value, !!builtCfg.icm, three, !!builtCfg.leaf_net_icm)),
+      ...(S.multiwayModel ? [three && S.multiwayModel === 'coupled_deck_v1'
+        ? statusChip(THREE_NET_LABEL, THREE_NET_TIP)
+        : statusChip(MULTIWAY_LABEL[S.multiwayModel] || S.multiwayModel,
+          MULTIWAY_TIP[S.multiwayModel] || '')] : []),
       blockers,
     );
   }
@@ -639,7 +654,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     const cur = currentScenario();
     const same = s => Object.entries(cur).every(([k, v]) =>
       k === 'smallBlind' || k === 'bigBlind' ? Math.abs(blindSizes(s).smallBlind / blindSizes(s).bigBlind - cur.smallBlind / cur.bigBlind) < 1e-9 :
-      k === 'positionSizes' || k === 'seatStacks' ? JSON.stringify(s[k] || {}) === JSON.stringify(v) :
+      k === 'positionSizes' || k === 'seatStacks' || k === 'seatBounties' ? JSON.stringify(s[k] || {}) === JSON.stringify(v) :
       k === 'laterMult' || k === 'limperExtra' || k === 'multOop' || k === 'laterOop' ? String(s[k] || '') === String(v) :
       k === 'callerMoney' ? !!s[k] === v :
       k === 'jamPct' ? sameJam(s, cur) :
@@ -678,7 +693,11 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       els.preset.appendChild(g);
     };
     group('my scenarios', mine);
-    group('built-in', builtin);
+    group('built-in', builtin.filter(s => !s.site));
+    // a poker site's tables under the site's name, sites in the built-ins' order
+    for (const site of new Set(builtin.map(s => s.site).filter(Boolean))) {
+      group(site, builtin.filter(s => s.site === site));
+    }
     const idx = SCENARIOS.findIndex(s => s.name === cur);
     els.preset.value = idx >= 0 ? idx : 0;
     const sel = SCENARIOS[+els.preset.value];
@@ -829,10 +848,9 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
   }
   // the value model and, for learned flop values, its net
   function model() {
-    const realization = modelFor(!!icmControls.config().icm);
     return {
-      realization, ...leafNets.config(realization === LEARNED_REALIZATION),
-      ...blockersConfig(!!icmControls.config().icm),
+      realization: NEW_GAME_MODEL, ...leafNets.config(true, icmControls.config().icm),
+      ...blockersConfig(!!icmControls.config().icm, serverLevel),
     };
   }
 
@@ -890,6 +908,8 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
         !confirm('The current game has not been saved — building a new game discards its solve. Continue?')) {
       return false;
     }
+    // the server may have been restarted on a newer build since the page opened
+    try { onServer(await api.version()); } catch { /* no reply: an older server */ }
     let cfg;
     try { cfg = config(); } catch (e) { toast(e.message, true); return false; }
     // A GTOpen program from before these settings would ignore them and
@@ -930,7 +950,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       const info = await api.pfBuild(cfg, els.eq3?.checked ? 'three_way_table_v1' : null);
       S.multiwayModel = info.multiway_equity_model || S.multiwayModel;
       renderModelStrip();
-      icmControls.showSummary(info.icm);
+      icmControls.showSummary(info.icm, cfg.positions);
       if (!eqCold && expected > 0) {
         const took = performance.now() - t0;
         localStorage.setItem(BUILD_RATE_STORE, String(took / expected * 1e6));
@@ -1008,7 +1028,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
         toast('Every seat is fixed and no HERO is set — nothing to solve; the grids show those profiles.', true);
       }
       progressSet(0, 'solving');
-      const request = { iterations: SOLVE_ITERS, check_every: 50, target_gap: 0.005 };
+      const request = { iterations: SOLVE_ITERS, target_gap: 0.005 };
       await api.pfSolve(earlyPreviewRequest(request, true, await previewCapability));
       S.gameSaved = false; // strategies are moving away from any on-disk copy
       renderSaveState();
@@ -1035,9 +1055,8 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     // straight away, not at the next status poll
     progLab.textContent = progLab.textContent.replace(/^solving/, 'stopping');
     // follow the stop closely, so its end shows as soon as it happens
-    if (S.polling) clearInterval(S.polling);
-    S.polling = setInterval(poll, 250);
-    api.pfStop().then(poll, e => {
+    startPolling(250);
+    api.pfStop().then(() => poll(), e => {
       // a swallowed failure would leave the button dead at "stopping…"
       S.stopRequested = false;
       showStopping(false);
@@ -1197,7 +1216,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     renderModelStrip();
     lastIter = out.iteration;
     renderSaveState();
-    icmControls.showSummary(out.icm);
+    icmControls.showSummary(out.icm, cfg.positions);
     els.buildInfo.textContent = `loaded “${name}”`;
     updateEstimate();
     startPolling();
@@ -1205,18 +1224,39 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     if (!opts.quiet) toast(`loaded “${name}” — iter ${out.iteration}; RE-SOLVE continues converging`);
   }
 
-  function startPolling() {
-    if (S.polling) clearInterval(S.polling);
-    S.polling = setInterval(poll, 1000);
-    poll();
+  // A status read sent before a solve starts (BUILD, apply, a loaded game,
+  // STOP) can come back after the solve's startPolling(): /status waits on
+  // the engine lock, so it can be late. It still describes the idle engine,
+  // so it must not end the new run's polling or its progress line. Each
+  // startPolling() opens a new generation, and replies from an older one are
+  // dropped. The next read is scheduled only after the last one came back,
+  // so at most one is in flight and replies cannot arrive out of order.
+  let pollEpoch = 0;
+  function stopPolling(epoch) {
+    if (epoch !== pollEpoch) return;
+    if (S.polling !== null) clearTimeout(S.polling);
+    S.polling = null;
+    pollEpoch++;
+  }
+  function startPolling(every = 1000) {
+    if (S.polling !== null) clearTimeout(S.polling);
+    const epoch = ++pollEpoch;
+    const tick = async () => {
+      // finally: a read whose handling threw must not end the chain (with
+      // setInterval the next read came anyway)
+      try { await poll(epoch); } finally {
+        if (epoch === pollEpoch && S.polling !== null) S.polling = setTimeout(tick, every);
+      }
+    };
+    S.polling = setTimeout(tick, 0);
   }
   let lastIter = -1;
   let lastPublicationKey = '';
-  async function poll() {
+  async function poll(epoch = pollEpoch) {
     const he = heroEpoch; // hero changes during this fetch make st.hero stale
     let st;
     try { st = await api.pfStatus(); } catch { return; }
-    if (!st.state) return;
+    if (epoch !== pollEpoch || !st.state) return;
     if (st.multiway_equity_model !== undefined && st.multiway_equity_model !== S.multiwayModel) {
       S.multiwayModel = st.multiway_equity_model;
       renderModelStrip();
@@ -1329,10 +1369,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       renderSaveState();
       refresh(); // only a coherent published snapshot changed
     }
-    if (st.state !== 'running' && S.polling && shown === lastIter) {
-      clearInterval(S.polling);
-      S.polling = null;
-    }
+    if (st.state !== 'running' && S.polling !== null && shown === lastIter) stopPolling(epoch);
   }
 
   // ----- node navigation / rendering -----
@@ -1965,7 +2002,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
           return;
         }
         const a = ARCHETYPES[+v.slice(5)];
-        const out = await api.pfGenerate(i, a.stats, a.name);
+        const out = await api.pfGenerate(i, a.stats, a.name, adaptiveFrom(a.stats));
         if (!fresh()) return;
         Object.assign(m, { mode: 'ruled', profile: out.profile, implied: out.implied, label: a.name, stats: { ...a.stats },
           postflop: a.postflop ? JSON.parse(JSON.stringify(a.postflop)) : null, painted: false, note: a.note || '' });
@@ -2148,7 +2185,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
         const stats = arch ? structuredClone(arch.stats) : defaultModelStats();
         const label = arch ? `${arch.name} copy` : 'New player';
         draft = { mode:'ruled', label, stats, postflop:arch?.postflop ? structuredClone(arch.postflop) : null, note:arch?.note || '', painted:false, needsGeneration:true,
-          profile:{ name:label, buckets:[], response:{adaptive_from:.25}, stats } };
+          profile:{ name:label, buckets:[], response:{adaptive_from:adaptiveFrom(stats)}, stats } };
       }
       if (request !== editorEpoch) return;
       openEditor(0, draft);

@@ -16,21 +16,27 @@ pub mod equity;
 pub mod icm;
 pub mod multiway;
 pub mod three_way;
-pub use icm::{FieldGroup, IcmConfig, IcmSummary};
+pub use icm::{Bounties, FieldGroup, IcmConfig, IcmSummary};
 pub mod contextual;
 pub mod dataset;
+pub mod deal;
 pub mod evidence;
+pub mod leaf3;
 pub mod leaf_fix;
+pub mod leaf_icm;
 mod leaf_model;
 pub mod leaf_total;
 pub mod leafnet;
 pub mod leafnet_catalog;
 pub mod reference;
-pub use leaf_model::{FlopLeaf, LeafRefresh, LeafTerminalSums};
+pub use leaf_model::{FlopLeaf, FlopLeaf3, LeafRefresh, LeafTerminalSums};
 mod continuation;
+mod pairwise;
 pub mod removal;
 pub mod rnr;
+pub mod shape;
 pub use continuation::{ContinuationEstimate, ContinuationPlayerValue};
+mod compare;
 #[cfg(feature = "preflop-research")]
 mod convergence_behavioral_transition;
 #[cfg(feature = "preflop-research")]
@@ -45,6 +51,7 @@ mod convergence_refine_gpu;
 pub mod convergence_research;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub use compare::StrategyDistance;
 mod save;
 #[cfg(feature = "preflop-research")]
 pub use convergence_refine_gpu::AncestorResearchState;
@@ -174,6 +181,21 @@ pub struct PreflopConfig {
     /// priced by the net it was solved with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_net: Option<String>,
+    /// The three-player leaf net that prices a flop three players see
+    /// (leaf3.rs), by its shipped name ("v1"): None is none, the check-down
+    /// of every game built before that net shipped. Only under realization
+    /// "leafnet" and without tournament payouts. Kept in saves, so a loaded
+    /// game is priced as it was solved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_net_3p: Option<String>,
+    /// The payout net that corrects the leaf net's flops for tournament
+    /// payouts and bounties (leaf_icm.rs), by its shipped name ("v1"): None
+    /// is none, the formula alone of every game built before that net
+    /// shipped. Only under realization "leafnet" and with tournament
+    /// payouts; at another `icm.stack_off` than the default, which it was
+    /// trained with, it stays out. Kept in saves like `leaf_net_3p`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_net_icm: Option<String>,
     /// Seats that may never raise: their action menus keep fold/limp/call/check
     /// but drop every raise and jam (prop-player / calling-station constraint
     /// studies). Other seats' menus are unaffected.
@@ -198,7 +220,7 @@ pub struct PreflopConfig {
     /// Blockers: condition each opponent's range on the traverser's own two
     /// cards at every terminal (removal.rs), so hands differ in how often
     /// the others fold. Off keeps the independent-class model, and with it
-    /// every older save's payoffs. Not with ICM.
+    /// every older save's payoffs. With ICM payouts too since 1.66.0.
     #[serde(default, skip_serializing_if = "is_false")]
     pub card_removal: bool,
     /// Sizes that follow the action so far (all off by default, which keeps
@@ -248,6 +270,11 @@ impl PreflopConfig {
             Some(v) => v.iter().cloned().fold(f64::MIN, f64::max),
             None => self.stack,
         }
+    }
+
+    /// A tournament game that counts bounties.
+    pub fn has_bounties(&self) -> bool {
+        self.icm.as_ref().is_some_and(|icm| icm.bounties.is_some())
     }
     /// True when some seat's stack differs from another's.
     pub fn unequal_stacks(&self) -> bool {
@@ -546,6 +573,10 @@ pub struct ProfileResponse {
     pub cold_reraise: Option<BucketPolicy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limp_contexts: Vec<LimpContextPolicy>,
+    /// Measured corrections of the answers to a raise, by raiser's seat and
+    /// size faced; they act on top of the policies above, edits included.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub raise_tilts: dataset::RaiseTilts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -636,7 +667,7 @@ fn fully_ruled(p: &Option<SeatProfile>) -> bool {
                 .as_ref()
                 .and_then(|r| r.adaptive_from)
                 .is_none()
-                && (0..NUM_BUCKETS).all(|b| prof.buckets.get(b).map_or(false, |x| x.is_some()))
+                && (0..NUM_BUCKETS).all(|b| prof.buckets.get(b).is_some_and(|x| x.is_some()))
         })
         .unwrap_or(false)
 }
@@ -667,6 +698,9 @@ pub(crate) fn validate_profiles(profiles: &[Option<SeatProfile>]) -> Result<(), 
         if let Some(response) = &p.response {
             if let Some(version) = &response.contextual_reraise {
                 contextual::validate_version(version)?;
+            }
+            if !dataset::valid_tilts(&response.raise_tilts) {
+                return Err("invalid raise tilts".into());
             }
             let mut contexts = std::collections::HashSet::new();
             for c in &response.limp_contexts {
@@ -1018,17 +1052,21 @@ pub struct PreflopSolver {
     pub(crate) trust_epoch: u32,
     /// The learned flop correction under realization "leafnet".
     pub(crate) leaf: Option<Box<leaf_model::LeafState>>,
+    /// The three-player leaf net's state (leaf3.rs); None unless the game
+    /// names a net (`leaf_net_3p`) or the research switch LEAF_NET_3P does.
+    pub(crate) leaf3: Option<Box<leaf3::Leaf3State>>,
     /// Pairwise balanced-model shares, filled on first use (see balanced_tables).
     balanced_cache: std::sync::OnceLock<Arc<BalancedTables>>,
 }
 
-/// The balanced model's pairwise shares for every class pair, row h then
-/// column j: the symmetrized raw equity, and the relative share for hero
-/// out of position and in position. Exactly the values chip_terminal_value
-/// used to compute pair by pair.
+/// The balanced model's pairwise shares for every class pair: the
+/// symmetrized raw equity, and the relative share for hero out of position
+/// and in position. Exactly the values chip_terminal_value used to compute
+/// pair by pair, kept by opponent class, `[j * 169 + h]`, as the terminal
+/// pricing reads them (pairwise.rs).
 pub(crate) struct BalancedTables {
-    pub raw: Vec<f32>,
-    pub rel: [Vec<f32>; 2],
+    pub raw_t: Vec<f32>,
+    pub rel_t: [Vec<f32>; 2],
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -1068,7 +1106,9 @@ impl PreflopSolver {
                     }
                 }
             }
-            Arc::new(BalancedTables { raw, rel })
+            let raw_t = pairwise::transposed(&raw);
+            let rel_t = [pairwise::transposed(&rel[0]), pairwise::transposed(&rel[1])];
+            Arc::new(BalancedTables { raw_t, rel_t })
         })
     }
     /// Heads-up flop leaf values under this solver's realization model, for
@@ -1130,7 +1170,9 @@ impl PreflopSolver {
                 .enumerate()
                 .map(|(k, w)| w * class_prob(k))
                 .sum();
-            if range.len() != NUM_CLASSES || !(mass > 0.0) {
+            if range.len() != NUM_CLASSES
+                || mass.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+            {
                 (
                     self.cfg.stack,
                     self.cfg.stacks,
@@ -1236,6 +1278,7 @@ impl PreflopSolver {
             pf_free: None,
             trust_epoch: 0,
             leaf: None,
+            leaf3: None,
             balanced_cache: Default::default(),
         };
         let init = root_state(&s.cfg, n);
@@ -1247,6 +1290,7 @@ impl PreflopSolver {
         }
         if s.cfg.realization == "leafnet" {
             s.install_leaf_model()?;
+            s.install_leaf3()?;
         }
         s.regrets = Arena::new(s.arena_len);
         s.strat_sum = Arena::new(s.arena_len);
@@ -1275,6 +1319,16 @@ impl PreflopSolver {
         }
         if self.iteration != 0 {
             return Err("rebuild the game before changing its multiway equity model".into());
+        }
+        if model == "legacy_product" {
+            // the net's correction is added to the multiway model's check-down
+            if self.cfg.leaf_net_3p.is_some() {
+                return Err(
+                    "a game with the three-player leaf net cannot use the legacy multiway model"
+                        .into(),
+                );
+            }
+            self.leaf3 = None;
         }
         self.multiway = if model == "legacy_product" {
             None
@@ -1352,9 +1406,9 @@ impl PreflopSolver {
         let mut r = vec![0f32; self.n];
         let spr = {
             let mut min_left = f64::MAX;
-            for i in 0..self.n {
+            for (i, &inv) in invested.iter().enumerate() {
                 if live & (1 << i) != 0 {
-                    min_left = min_left.min(self.cfg.left(i, invested[i]));
+                    min_left = min_left.min(self.cfg.left(i, inv));
                 }
             }
             (min_left / pot).max(0.0)
@@ -1600,7 +1654,7 @@ impl PreflopSolver {
                         .or(prof.limp_defense.as_ref())
                 };
                 if let Some(ld) = ld {
-                    return Some(self.policy_sigma(node, ld));
+                    return Some(self.raise_sigma(node, prof, "limp_defense", ld));
                 }
             }
             // Size-banded VS_RAISE response: facing a single raise, the band
@@ -1616,7 +1670,7 @@ impl PreflopSolver {
                         .find(|(max_to, _)| faced <= *max_to + 1e-9)
                         .map(|(_, p)| p)
                         .unwrap_or(&bands[bands.len() - 1].1);
-                    return Some(self.policy_sigma(node, pol));
+                    return Some(self.raise_sigma(node, prof, "raise", pol));
                 }
             }
             if let Some(pol) = prof
@@ -1633,7 +1687,7 @@ impl PreflopSolver {
                 // player cold-call 3-bets with 70% of all hands.
                 if nd.bucket == BUCKET_VS_3BET && self.is_cold(nd) {
                     if let Some(p) = prof.response.as_ref().and_then(|r| r.cold_reraise.as_ref()) {
-                        return Some(self.policy_sigma(node, p));
+                        return Some(self.raise_sigma(node, prof, "cold_reraise", p));
                     }
                     if let Some(vr) = prof
                         .buckets
@@ -1643,10 +1697,58 @@ impl PreflopSolver {
                         return Some(self.policy_sigma(node, &cold_vs_3bet_policy(vr, pol)));
                     }
                 }
-                return Some(self.policy_sigma(node, pol));
+                let key = match nd.bucket {
+                    BUCKET_VS_RAISE => "raise",
+                    BUCKET_SQUEEZE => "squeeze",
+                    BUCKET_VS_3BET => "reraise",
+                    _ => "",
+                };
+                return Some(self.raise_sigma(node, prof, key, pol));
             }
         }
         None
+    }
+
+    /// `policy_sigma` for an answer to a raise: a profile that measured how the
+    /// answer moves with the raiser's seat and the size plays the moved policy.
+    fn raise_sigma(
+        &self,
+        node: usize,
+        prof: &SeatProfile,
+        key: &str,
+        pol: &BucketPolicy,
+    ) -> Vec<f32> {
+        match self.raise_tilt(node, prof, key) {
+            Some((table, spot)) => self.policy_sigma(node, &dataset::tilt(pol, table, &spot)),
+            None => self.policy_sigma(node, pol),
+        }
+    }
+
+    fn raise_tilt<'a>(
+        &self,
+        node: usize,
+        prof: &'a SeatProfile,
+        key: &str,
+    ) -> Option<(&'a [f32], dataset::RaiseSpot)> {
+        let table = prof.response.as_ref()?.raise_tilts.get(key)?;
+        let nd = &self.nodes[node];
+        let (seat, raiser) = (nd.actor as usize, nd.aggressor as usize);
+        if raiser >= self.n {
+            return None;
+        }
+        let own = self.cfg.stack_of(seat);
+        let covers = (0..self.n)
+            .filter(|&i| i != seat && nd.live & (1 << i) != 0)
+            .map(|i| self.cfg.stack_of(i))
+            .fold(0.0, f64::max);
+        let spot = dataset::RaiseSpot {
+            heads_up: self.n == 2,
+            role: dataset::DatasetModel::role_of(&self.cfg, seat),
+            raiser: dataset::DatasetModel::role_of(&self.cfg, raiser),
+            faced: self.faced_to(node).min(own),
+            effective: own.min(covers),
+        };
+        Some((table, spot))
     }
 
     /// The actor has put nothing in voluntarily yet (blind/ante only).
@@ -2378,23 +2480,29 @@ impl PreflopSolver {
 
     /// Terminal values for traverser p (per class), times the product of the
     /// other players' reach mass: chip deltas, or prize-equity changes in bb
-    /// equivalents when the game has ICM payouts.
+    /// equivalents when the game has ICM payouts. With card removal the mass
+    /// is each class's own (see removal.rs).
     fn terminal_value(&self, node: usize, p: usize, reaches: &[Vec<f32>], out: &mut [f32]) {
         #[cfg(test)]
         checkpoint_tests::observe_terminal();
         if let Some(tables) = &self.icm {
-            let mut prob = 1f64;
-            for q in 0..self.n {
-                if q != p {
-                    let s: f32 = reaches[q].iter().sum();
-                    prob *= s as f64;
+            // the others' reach mass: one number, or one per class with card removal
+            let mut prob = [1f64; NUM_CLASSES];
+            let plain = if self.cfg.card_removal {
+                removal::reach_chances(p, reaches, &mut prob)
+            } else {
+                let mut plain = 1f64;
+                for (_, reach) in reaches.iter().enumerate().filter(|&(q, _)| q != p) {
+                    plain *= reach.iter().sum::<f32>() as f64;
                 }
-            }
-            if prob <= 0.0 {
+                prob.fill(plain);
+                plain
+            };
+            if plain <= 0.0 {
                 out.iter_mut().for_each(|v| *v = 0.0);
                 return;
             }
-            self.icm_terminal_value(tables, node, p, reaches, prob, out);
+            self.icm_terminal_value(tables, node, p, reaches, &prob, out);
             return;
         }
         self.chip_terminal_value(node, p, reaches, out);
@@ -2415,9 +2523,9 @@ impl PreflopSolver {
     fn plain_terminal_value(&self, node: usize, p: usize, reaches: &[Vec<f32>], out: &mut [f32]) {
         let nd = &self.nodes[node];
         let mut prob = 1f64;
-        for q in 0..self.n {
+        for (q, reach_q) in reaches.iter().enumerate() {
             if q != p {
-                let s: f32 = reaches[q].iter().sum();
+                let s: f32 = reach_q.iter().sum();
                 prob *= s as f64;
             }
         }
@@ -2449,18 +2557,21 @@ impl PreflopSolver {
                 }
                 // normalized opponent class distributions
                 let mut dists: Vec<Vec<f32>> = Vec::new();
-                for q in 0..self.n {
+                for (q, reach_q) in reaches.iter().enumerate() {
                     if q != p && nd.live & (1 << q) != 0 {
-                        let s: f32 = reaches[q].iter().sum();
+                        let s: f32 = reach_q.iter().sum();
                         if s > 0.0 {
-                            dists.push(reaches[q].iter().map(|&x| x / s).collect());
+                            dists.push(reach_q.iter().map(|&x| x / s).collect());
                         }
                     }
                 }
                 if let (Some(model), true) = (&self.multiway, nd.live.count_ones() >= 3) {
                     let equities = self.multiway_shares(model, &dists);
+                    // a flop three players see: the three-player net's correction, when it is on
+                    let corr = self.leaf3_correction(node, p);
                     for h in 0..NUM_CLASSES {
-                        out[h] = (prob * (pot_eff * equities[h] - inv_p)) as f32;
+                        let learned = corr.map_or(0.0, |c| nd.pot * c[h] as f64);
+                        out[h] = (prob * (pot_eff * equities[h] + learned - inv_p)) as f32;
                     }
                     return;
                 }
@@ -2470,18 +2581,12 @@ impl PreflopSolver {
                     let blend = ((w - 1.0).abs() / 0.08).min(1.0);
                     let dist = &dists[0];
                     let tables = self.balanced_tables();
-                    let rel = &tables.rel[if w < 1.0 { 0 } else { 1 }];
+                    let rel_t = &tables.rel_t[if w < 1.0 { 0 } else { 1 }];
+                    // every class's two sums over the opponent's classes at once (pairwise.rs)
+                    let (raw_shares, relative_shares) =
+                        pairwise::shares(dist, &tables.raw_t, rel_t);
                     for h in 0..NUM_CLASSES {
-                        let mut raw_share = 0.0f32;
-                        let mut relative_share = 0.0f32;
-                        let (raw_row, rel_row) = (
-                            &tables.raw[h * NUM_CLASSES..][..NUM_CLASSES],
-                            &rel[h * NUM_CLASSES..][..NUM_CLASSES],
-                        );
-                        for j in 0..NUM_CLASSES {
-                            raw_share += dist[j] * raw_row[j];
-                            relative_share += dist[j] * rel_row[j];
-                        }
+                        let (raw_share, relative_share) = (raw_shares[h], relative_shares[h]);
                         let share = raw_share + blend * (relative_share - raw_share);
                         let learned = corr.map_or(0.0, |c| nd.pot * c[h] as f64);
                         out[h] = (prob * (pot_eff * share as f64 + learned - inv_p)) as f32;
@@ -2600,8 +2705,8 @@ impl PreflopSolver {
         if let [dist] = opponents {
             // Symmetrized so a two-way pot pays out exactly what is in it
             // despite sampling noise in the equity table.
-            for h in 0..NUM_CLASSES {
-                out[h] = (0..NUM_CLASSES)
+            for (h, slot) in out.iter_mut().enumerate() {
+                *slot = (0..NUM_CLASSES)
                     .map(|j| dist[j] as f64 * self.balanced_raw_equity(h, j) as f64)
                     .sum();
             }
@@ -2684,7 +2789,7 @@ impl PreflopSolver {
                         }
                         if updates_here
                             && (self.iteration < PRUNE_WARMUP
-                                || self.iteration % PRUNE_REFRESH == 0)
+                                || self.iteration.is_multiple_of(PRUNE_REFRESH))
                         {
                             return false;
                         }
@@ -2809,7 +2914,7 @@ impl PreflopSolver {
     fn stop_requested(&self) -> bool {
         self.stop_flag
             .as_ref()
-            .map_or(false, |f| f.load(Ordering::Relaxed))
+            .is_some_and(|f| f.load(Ordering::Relaxed))
     }
 
     pub fn iterate(&mut self) {
@@ -2824,6 +2929,9 @@ impl PreflopSolver {
         let done = self.try_iterate_inner();
         if done && self.leaf_refresh_due(self.iteration) {
             self.refresh_leaf_values();
+        }
+        if done && self.leaf3_refresh_due(self.iteration) {
+            self.refresh_leaf3_values();
         }
         done
     }
@@ -3059,6 +3167,14 @@ impl PreflopSolver {
             .filter(|&x| x > 1e-9)
             .collect();
         others.extend(icm.field.iter().copied());
+        // the players on the flop keep their bounties, the rest are together
+        let bounties = icm.bounties.as_ref().map(|b| Bounties {
+            seats: flop.iter().map(|&i| b.seats[i]).collect(),
+            elsewhere: (0..self.n)
+                .filter(|i| !flop.contains(i))
+                .fold(b.elsewhere, |sum, i| sum + b.seats[i]),
+            ..b.clone()
+        });
         Some(crate::icm::postflop::PostflopIcm {
             payouts: icm.payouts.clone(),
             behind: with_behind.then(|| {
@@ -3068,7 +3184,20 @@ impl PreflopSolver {
             }),
             others,
             field_groups: icm.field_groups.clone(),
+            bounties,
         })
+    }
+
+    /// The payouts (and bounties) a flop leaf of [`Self::hu_flop_leaves`] is
+    /// played for; `None` in a game for chips.
+    pub fn leaf_payouts(&self, leaf: &FlopLeaf) -> Option<crate::icm::postflop::PostflopIcm> {
+        let nd = &self.nodes[leaf.node];
+        let seats: Vec<usize> = self
+            .postflop_order()
+            .into_iter()
+            .filter(|&i| nd.live & (1 << i) != 0)
+            .collect();
+        self.export_icm(nd, &seats, true)
     }
 
     /// Reach-weighted aggregate frequency of each action at `node`.
@@ -3302,8 +3431,8 @@ impl PreflopSolver {
             .collect();
         let range_of = |seat: usize| -> String {
             let mut parts: Vec<String> = Vec::new();
-            for h in 0..NUM_CLASSES {
-                let w = (reaches[seat][h] / class_prob(h)).min(1.0);
+            for (h, &rw) in reaches[seat].iter().enumerate() {
+                let w = (rw / class_prob(h)).min(1.0);
                 if w > 0.995 {
                     parts.push(equity::class_label(h));
                 } else if w > 0.005 {
@@ -3346,8 +3475,8 @@ impl PreflopSolver {
         let (oop, ip) = (live_seats[0], live_seats[1]);
         let range_of = |seat: usize| -> String {
             let mut parts: Vec<String> = Vec::new();
-            for h in 0..NUM_CLASSES {
-                let w = (reaches[seat][h] / class_prob(h)).min(1.0);
+            for (h, &rw) in reaches[seat].iter().enumerate() {
+                let w = (rw / class_prob(h)).min(1.0);
                 if w > 0.995 {
                     parts.push(equity::class_label(h));
                 } else if w > 0.005 {
@@ -3853,8 +3982,7 @@ impl PreflopSolver {
         // the player's raising range, for the re-raise bucket: what it raises
         // with in any of the entry buckets (built first — bucket order)
         let mut raise_range = vec![0f64; NUM_CLASSES];
-        for b in 0..NUM_BUCKETS {
-            let (t_cont, t_raise) = targets[b];
+        for (b, &(t_cont, t_raise)) in targets.iter().enumerate() {
             if b == BUCKET_VS_LIMPS as usize {
                 if let Some(c) = limp_contexts
                     .iter()
@@ -4054,6 +4182,13 @@ impl PreflopSolver {
                     source_stats: Some(stats.clone()),
                     cold_reraise: measured("cold_reraise"),
                     limp_contexts,
+                    // "every raise is a jam" is a what-if, not the measured play
+                    raise_tilts: stats
+                        .dataset
+                        .as_ref()
+                        .filter(|_| stats.raise_size != "jam")
+                        .map(|d| d.raise_tilts.clone())
+                        .unwrap_or_default(),
                 }),
             },
             implied,
@@ -4083,8 +4218,27 @@ fn validate(cfg: &PreflopConfig) -> Result<usize, String> {
     if cfg.posts.len() != n {
         return Err("posts must align with positions".into());
     }
-    if cfg.card_removal && cfg.icm.is_some() {
-        return Err("blockers (card_removal) do not support ICM games yet".into());
+    if let Some(name) = cfg.leaf_net_3p.as_deref() {
+        leaf3::shipped3(name)?;
+        if cfg.realization != "leafnet" {
+            return Err(
+                "the three-player leaf net (leaf_net_3p) needs realization \"leafnet\"".into(),
+            );
+        }
+        if cfg.icm.is_some() {
+            return Err(
+                "the three-player leaf net (leaf_net_3p) does not price tournament payouts".into(),
+            );
+        }
+    }
+    if let Some(name) = cfg.leaf_net_icm.as_deref() {
+        leaf_icm::shipped_icm(name)?;
+        if cfg.realization != "leafnet" || cfg.icm.is_none() {
+            return Err(
+                "the payout net (leaf_net_icm) needs realization \"leafnet\" and tournament payouts"
+                    .into(),
+            );
+        }
     }
     if cfg.utg_straddle && cfg.straddle.is_some() {
         return Err("set `utg_straddle` or `straddle`, not both".into());
@@ -4129,7 +4283,10 @@ fn validate(cfg: &PreflopConfig) -> Result<usize, String> {
         let mut least = 2.0 * cfg.posts[n - 1];
         for &q in seats {
             // (NaN fails this too, so it never reaches the tree)
-            if !(cfg.posts[q] >= least - 1e-9) {
+            if matches!(
+                cfg.posts[q].partial_cmp(&(least - 1e-9)),
+                None | Some(std::cmp::Ordering::Less)
+            ) {
                 return Err(format!(
                     "{}'s straddle must be at least {} bb, double the post before it",
                     cfg.positions[q], least
@@ -4534,6 +4691,10 @@ fn pot_of(cfg: &PreflopConfig, invested: &[f64]) -> f64 {
     }
 }
 
+/// The settled pots: per-seat amounts to award, and (amount, eligible
+/// live-seat mask) per pot.
+type SettledPots = (Vec<f64>, Vec<(f64, u32)>);
+
 /// Settle a POT_SHARE terminal's money: return the top contributor's
 /// uncalled chips, then split the pot into a main pot and side pots by
 /// all-in level. Returns None when nothing changes and there is one pot
@@ -4542,11 +4703,7 @@ fn pot_of(cfg: &PreflopConfig, invested: &[f64]) -> f64 {
 /// Antes, a splash and folded seats' chips are dead money: antes and the
 /// splash go to the main pot, folded chips to every pot their contribution
 /// reaches. Each pot is (amount, mask of live seats eligible to win it).
-fn settle_pots(
-    cfg: &PreflopConfig,
-    invested: &[f64],
-    live: u32,
-) -> Option<(Vec<f64>, Vec<(f64, u32)>)> {
+fn settle_pots(cfg: &PreflopConfig, invested: &[f64], live: u32) -> Option<SettledPots> {
     let n = invested.len();
     let is_live = |i: usize| live & (1 << i) != 0;
     // What each seat bet, on the common base of the per-seat ante: only the
@@ -4651,6 +4808,9 @@ pub struct GpuCounts {
     /// behind (the ones learned flop values price).
     pub heads_up_terminals: u64,
     pub leaf_terminals: u64,
+    /// Three-player flop terminals with one pot and chips behind (the ones
+    /// the three-player leaf net prices, when the game names one).
+    pub leaf3_terminals: u64,
     /// Terminals with side pots, their pots in total, and how many of the
     /// terminals are multiway.
     pub side_pot_terminals: u64,
@@ -4784,6 +4944,18 @@ impl CountWalk<'_> {
         }
         if multiway {
             gpu.multiway_terminals += 1;
+            if live.count_ones() == 3 && pots == 0 {
+                let invested = settled
+                    .as_ref()
+                    .map_or(&st.invested, |(invested, _)| invested);
+                let left = (0..n)
+                    .filter(|&q| live & (1 << q) != 0)
+                    .map(|q| cfg.left(q, invested[q]))
+                    .fold(f64::MAX, f64::min);
+                if left / pot_of(cfg, invested) > 1e-9 {
+                    gpu.leaf3_terminals += 1;
+                }
+            }
             for p in (0..n).filter(|&p| live & (1 << p) != 0) {
                 for q in (0..n).filter(|&q| q != p && live & (1 << q) != 0) {
                     let (word, bit) = (sources[q] as usize / 64, sources[q] % 64);
@@ -5389,14 +5561,8 @@ impl PreflopSolver {
         // the reach mass of the other seats each class's value is scaled by
         // (see terminal_value): one number, or one per class with card removal
         let mut mass = [1f64; NUM_CLASSES];
-        if self.cfg.card_removal && self.icm.is_none() {
-            let mut one = [0f64; NUM_CLASSES];
-            for q in (0..self.n).filter(|&q| q != p) {
-                removal::conditioned_mass(&reaches[q], &mut one);
-                for h in 0..NUM_CLASSES {
-                    mass[h] *= one[h];
-                }
-            }
+        if self.cfg.card_removal {
+            removal::reach_chances(p, &reaches, &mut mass);
         } else {
             let mut plain = 1f64;
             for q in (0..self.n).filter(|&q| q != p) {

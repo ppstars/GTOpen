@@ -65,8 +65,10 @@ fn top_ranks(rank_mask: u16, n: usize, out: &mut [u8; 5]) -> usize {
 }
 
 /// Evaluate the best 5-card hand from 7 cards. Higher return value = stronger.
+/// Five or six cards (a hand on a flop or a turn, as the board lies) will do
+/// too, and compare with each other in the same way.
 pub fn evaluate7(cards: &[Card]) -> u32 {
-    debug_assert_eq!(cards.len(), 7);
+    debug_assert!((5..=7).contains(&cards.len()));
     let mut suit_masks = [0u16; 4];
     let mut rank_counts = [0u8; 13];
     let mut rank_mask = 0u16;
@@ -78,8 +80,8 @@ pub fn evaluate7(cards: &[Card]) -> u32 {
     }
 
     let mut flush_suit: Option<usize> = None;
-    for s in 0..4 {
-        if suit_masks[s].count_ones() >= 5 {
+    for (s, &mask) in suit_masks.iter().enumerate() {
+        if mask.count_ones() >= 5 {
             flush_suit = Some(s);
             break; // at most one suit can have 5+ cards out of 7
         }
@@ -106,11 +108,9 @@ pub fn evaluate7(cards: &[Card]) -> u32 {
                     n_trips += 1;
                 }
             }
-            2 => {
-                if n_pairs < 3 {
-                    pairs[n_pairs] = r as u8;
-                    n_pairs += 1;
-                }
+            2 if n_pairs < 3 => {
+                pairs[n_pairs] = r as u8;
+                n_pairs += 1;
             }
             _ => {}
         }

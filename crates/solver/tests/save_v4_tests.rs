@@ -196,6 +196,7 @@ fn full_save_v4_preserves_icm() {
         behind: Some(vec![40.0, 60.0]),
         others: vec![35.0],
         field_groups: vec![],
+        bounties: None,
     };
     let spot = make_flop_spot(Some(icm.clone()));
     let mut solver = Solver::with_storage(spot, Storage::F32);
@@ -397,6 +398,7 @@ fn legacy_v2_and_v3_still_load() {
         behind: None,
         others: vec![50.0],
         field_groups: vec![],
+        bounties: None,
     };
     let spot_icm = make_flop_spot(Some(icm));
     let mut solver_icm = Solver::with_storage(spot_icm, Storage::F32);
@@ -616,6 +618,7 @@ fn compact_full_save_v4_roundtrip_size_and_fidelity() {
         behind: Some(vec![40.0, 60.0]),
         others: vec![35.0],
         field_groups: vec![],
+        bounties: None,
     };
     let spot_icm = make_flop_spot(Some(icm.clone()));
     let mut solver_icm = Solver::with_storage(spot_icm, Storage::F32);

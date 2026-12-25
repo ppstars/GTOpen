@@ -300,10 +300,11 @@ fn board_solve_reports_what_the_dial_bought() {
         Some(&villain),
         400,
         0.05,
-        Storage::F32,
+        StoragePolicy::Fixed(Storage::F32),
         4000.0,
         None,
         false,
+        None,
         None,
     )
     .unwrap_or_else(|_| panic!("board solve failed"));

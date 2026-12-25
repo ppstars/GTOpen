@@ -210,6 +210,102 @@ fn gpu_with_compressed_cpu_storage() {
     );
 }
 
+/// A start worked out ahead (`GpuReady`: the card's arenas zeroed there, not
+/// sent) and a transfer buffer kept from solve to solve leave every number
+/// of the solve as it was, in both stores, with and without folded suits.
+#[test]
+fn gpu_start_made_ahead_changes_nothing() {
+    let bits = |s: &Solver| -> Vec<u64> {
+        let mut out = Vec::new();
+        for store in s.regrets.iter().chain(&s.strat) {
+            match store {
+                solver::store::Store::F32(b) => {
+                    out.extend(b.as_slice().iter().map(|v| v.to_bits() as u64))
+                }
+                solver::store::Store::I16 { q, scale } => {
+                    out.extend(q.as_slice().iter().map(|v| *v as u16 as u64));
+                    out.extend(scale.as_slice().iter().map(|v| v.to_bits() as u64));
+                }
+                solver::store::Store::U16 { q, scale } => {
+                    out.extend(q.as_slice().iter().map(|v| *v as u64));
+                    out.extend(scale.as_slice().iter().map(|v| v.to_bits() as u64));
+                }
+            }
+        }
+        out
+    };
+    let config = |board: &str| SpotConfig {
+        board: board.to_string(),
+        range_oop: "QQ,JJ,TT,99,AKs,87s".to_string(),
+        range_ip: "AA,KK,AQs,JTs,T9s".to_string(),
+        tree: TreeConfig {
+            starting_pot: 60.0,
+            effective_stack: 200.0,
+            oop: [sizing("50", "60"), sizing("50", ""), sizing("50", "")],
+            ip: [sizing("50", "60"), sizing("50", ""), sizing("50", "")],
+            ..Default::default()
+        },
+    };
+    let _keep = solver::gpu::KeepStaging::new();
+    for storage in [solver::Storage::F32, solver::Storage::Compressed] {
+        for board in ["Th9h2c", "Kh8h3h"] {
+            let spot = Arc::new(Spot::new(config(board)).unwrap());
+            let mut both = Vec::new();
+            for ahead in [false, true] {
+                let mut host = Solver::with_storage(spot.clone(), storage);
+                let mut gpu = if ahead {
+                    let ready = solver::gpu::GpuReady::of_new(&host).expect("a new solver");
+                    GpuSolver::from_ready(&host, ready).unwrap()
+                } else {
+                    GpuSolver::new(&host).unwrap()
+                };
+                for _ in 0..40 {
+                    gpu.iterate().unwrap();
+                }
+                let e = gpu.exploitability(&host).unwrap();
+                gpu.sync_to_cpu(&mut host).unwrap();
+                both.push((e.to_bits(), bits(&host)));
+            }
+            assert!(both[0] == both[1], "{board} {storage:?}");
+        }
+    }
+}
+
+/// Only a solver nothing has touched may skip sending its arenas: one that
+/// has been iterated, locked, restarted or warm started holds something.
+#[test]
+fn gpu_start_is_made_ahead_only_for_a_new_solver() {
+    let spot = Arc::new(
+        Spot::new(SpotConfig {
+            board: "Th9h2c5d".to_string(),
+            range_oop: "QQ,JJ,TT,99,AKs,87s".to_string(),
+            range_ip: "AA,KK,AQs,JTs,T9s".to_string(),
+            tree: TreeConfig {
+                starting_pot: 60.0,
+                effective_stack: 100.0,
+                oop: [sizing("50", ""), sizing("50", ""), sizing("50", "")],
+                ip: [sizing("50", ""), sizing("50", ""), sizing("50", "")],
+                ..Default::default()
+            },
+        })
+        .unwrap(),
+    );
+    let ready = |s: &Solver| solver::gpu::GpuReady::of_new(s).is_some();
+    let mut s = Solver::new(spot.clone());
+    assert!(ready(&s));
+    for _ in 0..5 {
+        s.iterate();
+    }
+    assert!(!ready(&s));
+    let mut warm = Solver::new(spot.clone());
+    warm.warm_start(&s.warm_source(), solver::warm::WARM_CLOCK)
+        .unwrap();
+    assert!(!ready(&warm));
+    s.restart_averages();
+    assert_eq!(s.iteration, 0);
+    assert!(!ready(&s));
+}
+
 /// Suit isomorphism on the GPU: a two-tone board with symmetric ranges must
 /// (a) converge equivalently to the non-isomorphic GPU solver, (b) agree
 /// with GPU exploitability, and (c) produce exactly mirrored strategies on
@@ -293,6 +389,171 @@ fn gpu_suit_isomorphism_equivalence() {
     );
 }
 
+/// Suit swaps that move board cards (the two suits of a pair, the three of
+/// trips, both pairs of a two-pair turn) on the GPU. With the swaps the
+/// solve must (a) converge like the GPU solve without them, (b) report the
+/// gap the CPU finds on the downloaded data, with the shared branches and
+/// with every branch walked on its own, (c) give mirrored strategies on
+/// mirror cards, and (d) do the same arithmetic in turn groups, the layout
+/// used when the card is short of memory.
+#[test]
+fn gpu_pair_and_trips_swaps_equivalence() {
+    use solver::{gpu::HuGpuOptions, PathStep};
+    let cases: [(&str, usize, &[&str]); 3] = [
+        ("7c7dAh", 2, &["4c", "4d"]),
+        ("7c7d7h", 6, &["4c", "4d", "4h"]),
+        ("7c7dAhAs", 4, &["4c", "4d"]),
+    ];
+    for (board, want_perms, mirror_cards) in cases {
+        let config = SpotConfig {
+            board: board.to_string(),
+            range_oop: "TT,99,88,AKs,AQs,KQs,JTs,T9s,AKo".to_string(),
+            range_ip: "QQ,JJ,TT,AKs,AQs,QJs,T9s,AQo".to_string(),
+            tree: TreeConfig {
+                starting_pot: 60.0,
+                effective_stack: 90.0,
+                max_raises: 1,
+                oop: [sizing("50", ""), sizing("50", ""), sizing("50", "")],
+                ip: [sizing("50", ""), sizing("50", ""), sizing("50", "")],
+                ..Default::default()
+            },
+        };
+        let spot = Arc::new(Spot::new(config).unwrap());
+        assert_eq!(spot.suit_perms.len(), want_perms, "{board}");
+        assert!(spot.symmetry_moves_board(), "{board}");
+
+        let mut host_iso = Solver::new(spot.clone()); // use_isomorphism = true
+        let mut gpu_iso = GpuSolver::new(&host_iso).unwrap();
+        let mut host_plain = Solver::new(spot.clone());
+        host_plain.use_isomorphism = false;
+        let mut gpu_plain = GpuSolver::new(&host_plain).unwrap();
+        // resident and turn-grouped in the same layout (compact arenas,
+        // terminal cfvs in the scratch), so they can be compared bit for bit
+        let layout = |k: usize| HuGpuOptions {
+            budget_bytes: None,
+            terminal_scratch: Some(true),
+            full_arenas: Some(false),
+            max_cards_per_group: Some(k),
+            ..Default::default()
+        };
+        let mut gpu_resident = GpuSolver::with_options(&host_iso, &layout(0)).unwrap();
+        let mut gpu_groups = GpuSolver::with_options(&host_iso, &layout(5)).unwrap();
+        assert!(gpu_groups.groups().len() > 1, "{board}");
+
+        // packed arenas hold only the branches the solve visits
+        let packed = gpu_resident.device_bytes().arenas;
+        let packed_plain = GpuSolver::with_options(&host_plain, &layout(0))
+            .unwrap()
+            .device_bytes()
+            .arenas;
+        assert!(
+            packed < packed_plain,
+            "{board}: the swaps should shrink the arenas ({packed} vs {packed_plain})"
+        );
+        for _ in 0..150 {
+            gpu_iso.iterate().unwrap();
+            gpu_plain.iterate().unwrap();
+            gpu_resident.iterate().unwrap();
+            gpu_groups.iterate().unwrap();
+        }
+        let e_iso = gpu_iso.exploitability(&host_iso).unwrap() / 60.0 * 100.0;
+        let e_plain = gpu_plain.exploitability(&host_plain).unwrap() / 60.0 * 100.0;
+        assert!(
+            e_iso < 1.0,
+            "{board}: GPU with swaps should converge, got {e_iso}%"
+        );
+        assert!(
+            e_plain < 1.0,
+            "{board}: plain GPU should converge, got {e_plain}%"
+        );
+        assert!(
+            (e_iso - e_plain).abs() < 0.3,
+            "{board}: with swaps {e_iso}% vs plain {e_plain}%"
+        );
+        assert_eq!(
+            gpu_groups.exploitability(&host_iso).unwrap().to_bits(),
+            gpu_resident.exploitability(&host_iso).unwrap().to_bits(),
+            "{board}: turn groups vs resident"
+        );
+
+        // The CPU's own number on the downloaded data, with the shared
+        // branches and then with every branch walked on its own.
+        gpu_iso.sync_to_cpu(&mut host_iso).unwrap();
+        let e_cpu = host_iso.exploitability() / 60.0 * 100.0;
+        assert!(
+            (e_cpu - e_iso).abs() < 0.02,
+            "{board}: CPU on synced data {e_cpu}% vs GPU {e_iso}%"
+        );
+        host_iso.ensure_symmetric();
+        host_iso.use_isomorphism = false;
+        let e_alone = host_iso.exploitability() / 60.0 * 100.0;
+        host_iso.use_isomorphism = true;
+        assert!(
+            (e_alone - e_iso).abs() < 0.02,
+            "{board}: every branch on its own {e_alone}% vs GPU {e_iso}%"
+        );
+
+        // Root EVs agree with the plain GPU solve.
+        gpu_plain.sync_to_cpu(&mut host_plain).unwrap();
+        let (va, vb) = (
+            host_iso.node_view(&[]).unwrap(),
+            host_plain.node_view(&[]).unwrap(),
+        );
+        for p in 0..2 {
+            let avg = |v: &solver::NodeView| {
+                let (mut n, mut d) = (0f64, 0f64);
+                for h in &v.players[p].hands {
+                    if let Some(ev) = h.ev {
+                        n += ev as f64 * h.reach as f64;
+                        d += h.reach as f64;
+                    }
+                }
+                n / d
+            };
+            let (a, b) = (avg(&va), avg(&vb));
+            assert!(
+                (a - b).abs() < 0.5,
+                "{board} player {p} root EV: with swaps {a} vs plain {b}"
+            );
+        }
+
+        // Mirror cards after check/check carry mirrored strategies.
+        let agg_freq = |card: &str| {
+            let v = host_iso
+                .node_view(&[
+                    PathStep::Action { index: 0 },
+                    PathStep::Action { index: 0 },
+                    PathStep::Card {
+                        card: card.to_string(),
+                    },
+                ])
+                .unwrap();
+            let (mut n, mut d) = (0f64, 0f64);
+            for h in &v.players[0].hands {
+                if let Some(s) = &h.strategy {
+                    n += s[0] as f64 * h.reach as f64;
+                    d += h.reach as f64;
+                }
+            }
+            n / d
+        };
+        let f0 = agg_freq(mirror_cards[0]);
+        for &c in &mirror_cards[1..] {
+            let fc = agg_freq(c);
+            assert!(
+                (f0 - fc).abs() < 1e-4,
+                "{board}: card {c} {fc} vs {} {f0}",
+                mirror_cards[0]
+            );
+        }
+        eprintln!(
+            "{board} ({want_perms} swaps): arenas {} vs {} bytes, gap with swaps {e_iso:.4}%, \
+             plain {e_plain:.4}%, CPU {e_cpu:.4}%, every branch {e_alone:.4}%",
+            packed, packed_plain
+        );
+    }
+}
+
 /// The clairvoyance game has a closed-form solution; the GPU must find it
 /// (exercises fold + showdown kernels and the update path end to end).
 #[test]
@@ -353,9 +614,19 @@ fn gpu_clairvoyance_closed_form() {
 
 /// ICM payoffs on the GPU: each player reads its own terminal values. A
 /// bubble flop solve must converge like the CPU's, and the GPU best response
-/// must agree with the CPU's on the same arenas.
+/// must agree with the CPU's on the same arenas. The same with bounties.
 #[test]
 fn gpu_icm_matches_cpu() {
+    icm_flop_matches_cpu(None);
+    icm_flop_matches_cpu(Some(solver::icm::bounty::Bounties {
+        start: 0.0,
+        seats: vec![15.0, 6.0],
+        elsewhere: 12.0,
+        paid: 0.5,
+    }));
+}
+
+fn icm_flop_matches_cpu(bounties: Option<solver::icm::bounty::Bounties>) {
     let config = SpotConfig {
         board: "Th9h2c".to_string(),
         range_oop: "QQ,JJ,TT,99,AhKh,AsKs,87s".to_string(),
@@ -371,6 +642,7 @@ fn gpu_icm_matches_cpu() {
                 behind: Some(vec![20.0, 31.0]),
                 others: vec![12.0, 25.0],
                 field_groups: vec![],
+                bounties,
             }),
             ..Default::default()
         },
@@ -404,4 +676,141 @@ fn gpu_icm_matches_cpu() {
         (e_gpu - e_gpu_own).abs() < 0.02,
         "GPU best response {e_gpu_own}% vs CPU {e_gpu}%"
     );
+}
+
+/// A warm start (warm.rs) on the card: the device takes the carried regrets
+/// and the warm clock from the host solver, the solve reaches its target in
+/// fewer rounds than one from nothing, and a neighbour of another shape
+/// (compressed host arenas, suit symmetry on) works the same.
+#[test]
+fn gpu_warm_start_is_a_head_start() {
+    use solver::{warm::WARM_CLOCK, Storage};
+    let spot = |bet: &str, stack: f64| {
+        Arc::new(
+            Spot::new(SpotConfig {
+                board: "Th9h2c".to_string(),
+                range_oop: "QQ-22,AKs-A9s,KQs-KTs,QJs,JTs,T9s,98s,87s,76s,AKo-AJo,KQo".to_string(),
+                range_ip: "AA-55,AKs-A2s,KQs-K9s,QJs,QTs,JTs,T9s,98s,AKo-ATo,KQo,KJo".to_string(),
+                tree: TreeConfig {
+                    starting_pot: 60.0,
+                    effective_stack: stack,
+                    oop: [sizing("50", "60"), sizing("75", ""), sizing("75", "")],
+                    ip: [sizing(bet, "60"), sizing("75", ""), sizing("75", "")],
+                    ..Default::default()
+                },
+            })
+            .unwrap(),
+        )
+    };
+    // rounds on the device to 0.3% of the pot, measured every 10
+    let rounds_to = |host: &mut Solver| {
+        let base = host.iteration;
+        let mut gpu = GpuSolver::new(host).unwrap();
+        assert_eq!(gpu.iteration, base, "the device starts on the host's clock");
+        let mut x = f64::INFINITY;
+        while x > 0.3 && gpu.iteration - base < 1000 {
+            for _ in 0..10 {
+                gpu.iterate().unwrap();
+            }
+            x = gpu.exploitability(host).unwrap() / 60.0 * 100.0;
+        }
+        gpu.sync_to_cpu(host).unwrap();
+        host.ensure_symmetric();
+        // the device's own measure and the host's best response agree
+        let on_host = host.exploitability() / 60.0 * 100.0;
+        assert!((x - on_host).abs() < 0.02, "device {x}% vs host {on_host}%");
+        (host.iteration - base, x)
+    };
+    for (stack, storage) in [(600.0, Storage::F32), (150.0, Storage::Compressed)] {
+        let mut first = Solver::with_storage(spot("33", stack), storage);
+        rounds_to(&mut first);
+        let from = first.into_warm_source();
+        let mut cold = Solver::with_storage(spot("75", stack), storage);
+        let (n_cold, x_cold) = rounds_to(&mut cold);
+        let mut warm = Solver::with_storage(spot("75", stack), storage);
+        let st = warm.warm_start(&from, WARM_CLOCK).unwrap();
+        let (n_warm, x_warm) = rounds_to(&mut warm);
+        println!(
+            "stack {stack} {storage:?}: cold {n_cold} rounds ({x_cold:.3}%), warm {n_warm} ({x_warm:.3}%), carried {:.0}%",
+            st.share * 100.0
+        );
+        assert!(x_cold <= 0.3 && x_warm <= 0.3);
+        assert!(n_warm < n_cold, "warm {n_warm} rounds, cold {n_cold}");
+    }
+}
+
+/// Locks that change under a running device solve (warm.rs,
+/// `restart_after_locks`): the device's averages keep saying what they said,
+/// count as `WARM_CLOCK` rounds from there on, and the new answer comes in
+/// fewer rounds than by outweighing the old one.
+#[test]
+fn gpu_lock_change_restarts_the_averages_in_place() {
+    use solver::{warm::WARM_CLOCK, LockMode, PathStep, Storage};
+    let spot = Arc::new(
+        Spot::new(SpotConfig {
+            board: "Kh9d5c2h".to_string(),
+            range_oop: "AA,KK,99,55,AK,KQ,KJs,QJs,JTs,T9s,T8s,76s,A5s,A4s,65s".to_string(),
+            range_ip: "AK,KQ,KJ,KTs,QQ,JJ,TT,A9s,98s,55,22,QJs,JTs,87s,A5s".to_string(),
+            tree: TreeConfig {
+                starting_pot: 100.0,
+                effective_stack: 600.0,
+                oop: [sizing("", ""), sizing("75", "60"), sizing("75", "60")],
+                ip: [sizing("", ""), sizing("50", "60"), sizing("75", "60")],
+                ..Default::default()
+            },
+        })
+        .unwrap(),
+    );
+    let target = 0.15;
+    let rounds_to = |gpu: &mut GpuSolver, host: &Solver| {
+        let base = gpu.iteration;
+        while gpu.exploitability(host).unwrap() > target && gpu.iteration - base < 3000 {
+            for _ in 0..10 {
+                gpu.iterate().unwrap();
+            }
+        }
+        gpu.iteration - base
+    };
+    let play = |s: &mut Solver| {
+        s.ensure_symmetric();
+        s.node_view(&[]).unwrap().players[0]
+            .hands
+            .iter()
+            .flat_map(|h| h.strategy.clone().unwrap())
+            .collect::<Vec<f32>>()
+    };
+    let path = [PathStep::Action { index: 0 }];
+    let never_bets = LockMode::Range {
+        freqs: vec![1.0, 0.0],
+    };
+    let mut rounds = vec![];
+    for restart in [false, true] {
+        let mut host = Solver::with_storage(spot.clone(), Storage::Compressed);
+        let mut gpu = GpuSolver::new(&host).unwrap();
+        for _ in 0..200 {
+            gpu.iterate().unwrap();
+        }
+        gpu.sync_to_cpu(&mut host).unwrap();
+        let before = play(&mut host);
+        host.lock_node(&path, never_bets.clone(), "x".into())
+            .unwrap();
+        assert!(host.locks_moved());
+        if restart {
+            host.restart_after_locks(gpu.iteration);
+        }
+        gpu.update_locks(&host).unwrap();
+        assert_eq!(gpu.iteration, if restart { WARM_CLOCK } else { 200 });
+        gpu.sync_to_cpu(&mut host).unwrap();
+        for (a, b) in before.iter().zip(&play(&mut host)) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+        rounds.push(rounds_to(&mut gpu, &host));
+        // the device and the host measure the same game
+        gpu.sync_to_cpu(&mut host).unwrap();
+        host.ensure_symmetric();
+        let (x, y) = (gpu.exploitability(&host).unwrap(), host.exploitability());
+        assert!((x - y).abs() < 0.02, "device {x}, host {y}");
+    }
+    println!("went on {} rounds, restarted {}", rounds[0], rounds[1]);
+    assert!(rounds[1] * 2 <= rounds[0], "{rounds:?}");
 }

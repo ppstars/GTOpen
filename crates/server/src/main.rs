@@ -17,6 +17,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use solver::{
     cfr::{Algorithm, Solver},
+    check_plan::CheckPlan,
     game::{Spot, SpotConfig},
     query::PathStep,
     range::Range,
@@ -28,8 +29,13 @@ type ApiError = (StatusCode, String);
 
 mod batch_simplify;
 mod batch_solve;
+#[cfg(any(feature = "gpu", test))]
+use solver::check_plan::CopyPace;
+
 mod hands;
 mod multiway_api;
+mod pipeline;
+mod practice;
 mod rangelab;
 mod report_queue;
 mod save_dispatch;
@@ -55,6 +61,8 @@ mod preflop_memory_tests;
 mod preflop_stop_tests;
 #[cfg(test)]
 mod preflop_trust_tests;
+#[cfg(test)]
+mod resolve_tests;
 #[cfg(test)]
 mod save_resume_tests;
 #[cfg(test)]
@@ -369,6 +377,8 @@ struct PfEnginePlan {
 const PF_TREE_BYTES_PER_NODE: f64 = 400.0;
 
 /// What the machine offers a GPU solve.
+// the gpu build and the tests make these; a CPU-only build only sees NoEngine
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 #[derive(Clone, Copy)]
 enum PfCard {
     /// Built without the GPU engine.
@@ -411,7 +421,8 @@ fn pf_engine_plan(
 
 /// `gpu_need_mb` is what the normal GPU solve needs and `gpu_large_mb` what
 /// its large-game mode needs (infinite when the mode does not cover the
-/// game). The normal solve is used whenever it fits, as the solve does.
+/// game). A game that fits in one piece is shown as that; when it only just
+/// fits, the solve may still take it in parts, which is faster then.
 fn pf_engine_plan_on(
     card: PfCard,
     arena_mb: f64,
@@ -541,6 +552,10 @@ struct StatusInfo {
     #[serde(default)]
     gpu_note: String,
     iteration: u32,
+    /// Solves started on this spot. (`iteration` does not say whether a solve
+    /// ran since a lock was set: the count restarts with it.)
+    #[serde(default)]
+    solves: u32,
     exploit_chips: f64,
     exploit_pct: f64,
     elapsed_secs: f64,
@@ -881,12 +896,116 @@ fn mem_cap_mb() -> f64 {
     }
 }
 
-/// Arena storage for new/loaded solves: compressed unless SOLVER_COMPRESS=0.
+/// Arena storage for new/loaded interactive solves: compressed unless SOLVER_COMPRESS=0.
 fn storage_from_env() -> Storage {
     match std::env::var("SOLVER_COMPRESS").as_deref() {
         Ok("0") => Storage::F32,
         _ => Storage::Compressed,
     }
+}
+
+/// Arena storage policy for batch solves (reports, size sweeps, My Hands):
+/// full-precision `F32` when the solve goes to the graphics card and the tree
+/// and its working copies fit under `cap_mb`; 16-bit `Compressed` otherwise
+/// (tight host RAM, or a solve on the processor, where `F32` is a little
+/// slower). Setting `SOLVER_COMPRESS=0` or `SOLVER_COMPRESS=1` forces a
+/// fixed format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoragePolicy {
+    Auto,
+    Fixed(Storage),
+}
+
+fn batch_storage_policy_from(env: Option<&str>) -> StoragePolicy {
+    match env {
+        Some("0") => StoragePolicy::Fixed(Storage::F32),
+        Some("1") => StoragePolicy::Fixed(Storage::Compressed),
+        _ => StoragePolicy::Auto,
+    }
+}
+
+pub(crate) fn batch_storage_policy() -> StoragePolicy {
+    batch_storage_policy_from(std::env::var("SOLVER_COMPRESS").ok().as_deref())
+}
+
+impl StoragePolicy {
+    /// Widest storage this policy may choose, used to bound `Spot::new_with_limit`
+    /// before the exact arena bytes are known.
+    pub(crate) fn budget_storage(self) -> Storage {
+        match self {
+            StoragePolicy::Auto => Storage::Compressed,
+            StoragePolicy::Fixed(s) => s,
+        }
+    }
+
+    /// Pick arena storage for `spot` under `cap_mb`. In `Auto` mode
+    /// `Storage::F32` needs a graphics card whose budget (`card_mb`, MB; `None`
+    /// when no card is usable) takes the whole solve, and room for
+    /// `f32_factor` copies of the arenas (plus `tree_mb`) under `cap_mb`.
+    ///
+    /// Returns `Ok((storage, arena_mb))` when the chosen storage fits under
+    /// `cap_mb`, or `Err((storage, arena_mb))` when even the fallback exceeds it.
+    pub(crate) fn choose(
+        self,
+        spot: &Spot,
+        cap_mb: f64,
+        f32_factor: f64,
+        card_mb: Option<f64>,
+    ) -> Result<(Storage, f64), (Storage, f64)> {
+        let pick = match self {
+            StoragePolicy::Fixed(s) => s,
+            StoragePolicy::Auto => {
+                let f32_mb = spot.arena_bytes_for(Storage::F32) as f64 / 1e6;
+                let tree_mb = spot.tree_bytes() as f64 / 1e6;
+                let on_card =
+                    card_mb.is_some_and(|card| spot.vram_estimate_bytes() as f64 / 1e6 <= card);
+                if on_card && f32_mb * f32_factor + tree_mb <= cap_mb {
+                    Storage::F32
+                } else {
+                    Storage::Compressed
+                }
+            }
+        };
+        let arena_mb = spot.arena_bytes_for(pick) as f64 / 1e6;
+        if arena_mb > cap_mb {
+            Err((pick, arena_mb))
+        } else {
+            Ok((pick, arena_mb))
+        }
+    }
+}
+
+/// The graphics card's budget (MB) for a batch solve's `StoragePolicy::choose`,
+/// or `None` when no card is usable (then `Auto` keeps the 16-bit store).
+pub(crate) fn batch_card_mb() -> Option<f64> {
+    let (budget_mb, usable) = gpu_budget();
+    usable.then_some(budget_mb as f64)
+}
+
+/// Arena-copy headroom multiplier required before `StoragePolicy::Auto` picks
+/// `Storage::F32` for a report board, so working copies (warm-start `Carry`,
+/// `WHY` aside forks, or trust-dial `free_arenas`) are not starved on tight RAM.
+fn report_f32_factor(villain: Option<&ReportVillain>, has_why: bool, has_carry: bool) -> f64 {
+    let has_trust = villain.is_some_and(|v| v.trust.is_some());
+    let mut factor = 1.0;
+    if has_carry {
+        // Carry keeps up to two warm sources (regrets only = 2 * 0.5 arenas);
+        // with a villain, leave_copy adds 0.5 and trust free_arenas adds 0.5.
+        factor += if has_trust {
+            2.0
+        } else if villain.is_some() {
+            1.5
+        } else {
+            1.0
+        };
+    } else if has_why && !has_trust {
+        // board_why may fork one full copy of the solver alongside the board.
+        factor += 1.0;
+    } else if has_trust {
+        // Trust the read allocates one player's free_arenas (0.5 of the arenas).
+        factor += 0.5;
+    }
+    factor
 }
 
 /// True when the memory cap is a manual SOLVER_MEM_MB override (an absolute
@@ -1084,17 +1203,28 @@ async fn build_spot(
     // The new spot is valid and fits: NOW stop any running solve and drop
     // the old session, freeing its arena before the new one is allocated.
     let st = state.clone();
-    tokio::task::spawn_blocking(move || {
-        stop_current(&st, true);
+    let old = tokio::task::spawn_blocking(move || {
+        let old = stop_current(&st, true);
         // One postflop spot at a time: a loaded 3-way spot goes too.
         multiway_api::drop_session();
+        old
     })
     .await
     .map_err(|e| bad_request(e.to_string()))?;
 
-    let solver = tokio::task::spawn_blocking(move || Solver::with_storage(spot, storage))
-        .await
-        .map_err(|e| bad_request(e.to_string()))?;
+    let room_mb = cap_mb - arena_mb - tree_mb;
+    let solver = tokio::task::spawn_blocking(move || {
+        let last = old.and_then(|old| last_answer(old, &spot, room_mb));
+        let mut solver = Solver::with_storage(spot, storage);
+        if let Some(last) = last {
+            if let Err(e) = solver.carry_regrets(&last) {
+                println!("the new spot starts from nothing: {e}");
+            }
+        }
+        solver
+    })
+    .await
+    .map_err(|e| bad_request(e.to_string()))?;
 
     let session = Session {
         solver: Arc::new(Mutex::new(solver)),
@@ -1115,6 +1245,26 @@ async fn build_spot(
     Ok(Json(info))
 }
 
+/// What the replaced session learned, when the new spot is an edit of its
+/// spot: the new solve starts from there and needs fewer rounds. `None` when
+/// the two have too little in common, when the old solve does not fit in
+/// memory (`room_mb`) beside the new one, or when somebody still reads it.
+fn last_answer(old: Session, spot: &Spot, room_mb: f64) -> Option<solver::warm::WarmSource> {
+    if !sweep::warm_enabled() {
+        return None;
+    }
+    let mut last = Arc::try_unwrap(old.solver).ok()?.into_inner().ok()?;
+    let held_mb = (last.regret_bytes() + last.spot.tree_bytes()) as f64 / 1e6;
+    if held_mb > room_mb || !last.is_near(spot) {
+        return None;
+    }
+    if last.spot.suit_perms != spot.suit_perms {
+        // the new ranges are alike by suit in other ways than the old ones
+        last.ensure_symmetric();
+    }
+    Some(last.into_warm_source())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SolveRequest {
@@ -1124,8 +1274,10 @@ struct SolveRequest {
     max_seconds: Option<f64>,
     #[serde(default = "default_target")]
     target_exploit_pct: f64,
-    #[serde(default = "default_check_every")]
-    check_every: u32,
+    /// Measure the accuracy every so many rounds. Left out (the page does),
+    /// the solve works out by itself when to look (`CheckPlan`).
+    #[serde(default)]
+    check_every: Option<u32>,
     /// "dcfr" (default), "cfr+" or "pcfr+".
     #[serde(default)]
     algorithm: Option<String>,
@@ -1144,9 +1296,6 @@ fn default_max_iterations() -> u32 {
 }
 fn default_target() -> f64 {
     0.3
-}
-fn default_check_every() -> u32 {
-    20
 }
 
 async fn start_solve(
@@ -1216,6 +1365,8 @@ async fn start_solve(
             solver = lock_unpoisoned(&session.solver);
         }
         solver.algo = algo;
+        // an edited spot starts from the last answer (see `last_answer`)
+        solver.begin_carried();
     }
 
     // the dial and the sweep plan, set before the worker reads its base
@@ -1270,6 +1421,7 @@ async fn start_solve(
     {
         let mut status = state.status.lock().unwrap();
         status.state = "running".to_string();
+        status.solves += 1;
         status.gpu = false;
         status.gpu_note = String::new();
         status.error = String::new();
@@ -1498,6 +1650,21 @@ fn record_last_measurement(
     });
 }
 
+/// A solve is about to go on after its locks changed (`Solver::locks_moved`):
+/// restart it from its last answer, unless that still meets the target as it
+/// stands (`pct`, % pot) and there is next to nothing to relearn. True when it
+/// restarted. A running least-exploitable fit always changes the game, which
+/// the measurement does not see.
+fn restart_for_locks(s: &mut Solver, pct: f64, target: f64) -> bool {
+    if pct <= target && !s.has_fits() {
+        s.accept_locks();
+        return false;
+    }
+    let epoch = s.average_epoch;
+    s.restart_after_locks(s.iteration);
+    s.average_epoch != epoch
+}
+
 /// CPU solve loop. `base` is the solver's cumulative iteration at the start
 /// of THIS run: termination compares (iteration - base) against the request's
 /// max_iterations (per-run semantics, like report_solve), while the status
@@ -1511,11 +1678,22 @@ fn cpu_solve_loop(
 ) {
     let start = std::time::Instant::now();
     let mut level_start = std::time::Instant::now();
-    let pot = lock_unpoisoned(&solver).spot.tree.config.starting_pot;
+    let (pot, mut seen_epoch) = {
+        let mut s = lock_unpoisoned(solver);
+        let pot = s.spot.tree.config.starting_pot;
+        if s.iteration > solver::warm::WARM_CLOCK && s.locks_moved() {
+            let pct = s.exploitability() / pot * 100.0;
+            if restart_for_locks(&mut s, pct, req.target_exploit_pct) {
+                base = s.iteration;
+            }
+        }
+        (pot, s.average_epoch)
+    };
+    let mut plan = CheckPlan::postflop(base, req.target_exploit_pct).every(base, req.check_every);
     loop {
         if stop.load(Ordering::Relaxed) {
             let (note, last) = {
-                let mut s = lock_unpoisoned(&solver);
+                let mut s = lock_unpoisoned(solver);
                 let note = finish_fits(&mut s);
                 s.ensure_symmetric();
                 // the number shown for a stopped solve belongs to what it leaves
@@ -1532,15 +1710,22 @@ fn cpu_solve_loop(
             st.state = "stopped".to_string();
             break;
         }
-        let it = {
-            let mut s = lock_unpoisoned(&solver);
+        let (it, epoch) = {
+            let mut s = lock_unpoisoned(solver);
+            if s.locks_moved() {
+                // a lock set or removed while the solve runs
+                let rounds = s.iteration;
+                s.restart_after_locks(rounds);
+            }
             s.iterate();
-            s.iteration
+            (s.iteration, s.average_epoch)
         };
-        if it <= base {
-            // the dial moved mid-solve (POST /api/trust): the new level
-            // restarted the count, so its budget and chart start again
+        if epoch != seen_epoch || it <= base {
+            // the dial (POST /api/trust) or a lock moved mid-solve and
+            // restarted the averages: the budget and chart start again
+            seen_epoch = epoch;
             base = it - 1;
+            plan.restart(base);
             level_start = std::time::Instant::now();
             app.status.lock().unwrap().history.clear();
         }
@@ -1548,16 +1733,15 @@ fn cpu_solve_loop(
         let timed_out = req
             .max_seconds
             .is_some_and(|lim| lim.is_finite() && lim > 0.0 && level_start.elapsed().as_secs_f64() >= lim);
-        let check =
-            run_it % req.check_every.max(1) == 0 || run_it >= req.max_iterations || timed_out;
-        if check {
+        if plan.due(it) || run_it >= req.max_iterations || timed_out {
             let (e, fits, fit_err) = {
-                let s = lock_unpoisoned(&solver);
+                let s = lock_unpoisoned(solver);
                 let fits = s.fits_view();
                 let err = fits.iter().map(|f| f.max_error as f64).fold(0.0, f64::max);
                 (s.exploitability(), fits, err)
             };
             let pct = e / pot * 100.0;
+            plan.measured(it, pct);
             let mut st = app.status.lock().unwrap();
             st.iteration = it;
             st.exploit_chips = e;
@@ -1574,7 +1758,7 @@ fn cpu_solve_loop(
                 || timed_out
             {
                 drop(st);
-                let mut s = lock_unpoisoned(&solver);
+                let mut s = lock_unpoisoned(solver);
                 let readout = s.trust_readout().ok();
                 if finish_level(
                     &mut s,
@@ -1584,6 +1768,8 @@ fn cpu_solve_loop(
                     level_start.elapsed().as_secs_f64(),
                 ) {
                     base = s.iteration;
+                    plan.restart(base);
+                    seen_epoch = s.average_epoch;
                     level_start = std::time::Instant::now();
                     continue;
                 }
@@ -1607,8 +1793,8 @@ fn cpu_solve_loop(
 }
 
 /// GPU-backed solve loop: iterations run in VRAM; the CPU solver is FULLY
-/// refreshed (regrets + strategy, sync_to_cpu) every 4th exploitability check
-/// and at stop/finish, so between syncs the CPU always holds a coherent
+/// refreshed (regrets + strategy, sync_to_cpu) now and then (`CopyPace`) and
+/// at stop/finish, so between syncs the CPU always holds a coherent
 /// (regret, strategy, iteration) triple from the same GPU checkpoint.
 ///
 /// Fallback guarantee: on any mid-solve GPU error this function attempts one
@@ -1628,23 +1814,45 @@ fn gpu_solve_loop(
     base: u32,
 ) -> Result<(), String> {
     use solver::gpu::GpuSolver;
-    let (mut gpu, pot) = {
+    let started = std::time::Instant::now();
+    let budget = gpu_budget().0 * 1_000_000;
+    let headstart = first_pass(solver, stop, app, req, budget, started);
+    let started = headstart.as_ref().map(|_| started);
+    if stop.load(Ordering::Relaxed) && app.discard_solve.load(Ordering::Relaxed) {
+        // another spot takes its place: nobody will look at this one
+        end_sweep(app);
+        app.status.lock().unwrap().state = "stopped".to_string();
+        return Ok(());
+    }
+    let (mut gpu, pot, base) = {
         let mut s = lock_unpoisoned(&solver);
         // fits restart their node's average before the arenas are uploaded
         s.prepare_fits();
-        let cap_mb = gpu_budget().0;
-        // the normal layout whenever it fits; a tree too big for it is swept
-        // a part at a time rather than sent to the CPU (GpuSolver::new_auto)
-        (
-            GpuSolver::new_auto(&s, cap_mb * 1_000_000)?,
-            s.spot.tree.config.starting_pot,
-        )
+        // the normal layout whenever it fits; a tree too big for it is solved
+        // in smaller numbers, or a part at a time, rather than sent to the
+        // CPU (GpuSolver::new_auto)
+        let base = headstart.as_ref().map_or(base, |_| s.iteration);
+        let mut gpu = GpuSolver::new_auto_from(&s, budget, headstart)?;
+        let pot = s.spot.tree.config.starting_pot;
+        let mut base = base;
+        if s.iteration > solver::warm::WARM_CLOCK && s.locks_moved() {
+            let pct = gpu.exploitability(&s)? / pot * 100.0;
+            if restart_for_locks(&mut s, pct, req.target_exploit_pct) {
+                base = s.iteration;
+                if gpu.groups().is_empty() {
+                    gpu.update_locks(&s)?;
+                } else {
+                    // solved a part at a time (the last lock was removed):
+                    // the restarted averages are uploaded again
+                    drop(gpu);
+                    gpu = GpuSolver::new_auto(&s, budget)?;
+                }
+            }
+        }
+        (gpu, pot, base)
     };
-    if !gpu.groups().is_empty() {
-        println!(
-            "the tree does not fit the GPU whole: solving it {} parts at a time",
-            gpu.groups().len()
-        );
+    if !gpu.groups().is_empty() || gpu.small_numbers().is_some() {
+        println!("the tree does not fit the GPU as it is: {}", gpu.describe());
     }
     {
         let mut st = app.status.lock().unwrap();
@@ -1652,13 +1860,53 @@ fn gpu_solve_loop(
         st.gpu_note = String::new();
     }
     println!("solving on GPU");
-    let result = gpu_solve_inner(&mut gpu, solver, stop, lock_gen, app, req, base, pot);
+    // the time shown is the user's wait, so a first pass counts
+    let start = started.unwrap_or_else(std::time::Instant::now);
+    let result = gpu_solve_inner(&mut gpu, solver, stop, lock_gen, app, req, base, pot, start);
     if result.is_err() {
         // best-effort final sync — see the fallback guarantee above
         let mut s = lock_unpoisoned(&solver);
         let _ = gpu.sync_to_cpu(&mut s);
     }
     result
+}
+
+/// Give a solve that starts from nothing its quick first pass
+/// (`solver::first_pass`) where that saves time. When it had one the solver
+/// holds a warm start, and what comes back is its start on the card. Whatever
+/// goes wrong here, the solve just starts from nothing, as it would have
+/// without.
+#[cfg(feature = "gpu")]
+fn first_pass(
+    solver: &Arc<Mutex<Solver>>,
+    stop: &AtomicBool,
+    app: &Arc<AppState>,
+    req: &SolveRequest,
+    budget: u64,
+    started: std::time::Instant,
+) -> Option<solver::gpu::GpuReady> {
+    use solver::first_pass::{FirstPass, Plan};
+    let (plan, mut pass) = {
+        let s = lock_unpoisoned(solver);
+        let plan = Plan::of(&s, req.target_exploit_pct)?;
+        (plan, FirstPass::new(&s, plan, budget).ok()?)
+    };
+    app.status.lock().unwrap().gpu = true;
+    let mut rounds = 0;
+    // STOP: go on with what it knows by now (`gpu_solve_inner` then plays one
+    // round of the real game and measures that)
+    while !stop.load(Ordering::Relaxed) {
+        match pass.round() {
+            Ok(true) => rounds += 1,
+            Ok(false) => break,
+            Err(_) => return None,
+        }
+        let mut st = app.status.lock().unwrap();
+        st.iteration = plan.counts_as(rounds);
+        st.elapsed_secs = started.elapsed().as_secs_f64();
+    }
+    let mut s = lock_unpoisoned(solver);
+    pass.hand_over(&mut s).ok()
 }
 
 #[cfg(feature = "gpu")]
@@ -1672,13 +1920,16 @@ fn gpu_solve_inner(
     req: &SolveRequest,
     mut base: u32,
     pot: f64,
+    start: std::time::Instant,
 ) -> Result<(), String> {
-    let start = std::time::Instant::now();
     let mut level_start = std::time::Instant::now();
     let mut seen_gen = lock_gen.load(Ordering::Relaxed);
-    let mut check_n = 0u32;
+    let mut plan = CheckPlan::postflop(base, req.target_exploit_pct).every(base, req.check_every);
+    let mut copies = CopyPace::new();
     loop {
-        if stop.load(Ordering::Relaxed) {
+        // a warm start has no strategy to show before its first round
+        let bare = base == solver::warm::WARM_CLOCK && gpu.iteration == base;
+        if stop.load(Ordering::Relaxed) && !bare {
             let mut s = lock_unpoisoned(&solver);
             // the number shown for a stopped solve belongs to what it leaves
             // (best response on the device, as at every check)
@@ -1709,12 +1960,21 @@ fn gpu_solve_inner(
             // added mid-solve restarts its node's average on both sides
             gpu.download_fits(&mut s)?;
             let fresh = s.prepare_fits();
+            if s.locks_moved() {
+                if gpu.groups().is_empty() {
+                    // counted on the card: the copy here is of the last sync
+                    s.restart_after_locks(gpu.iteration);
+                }
+                s.accept_locks();
+            }
+            let prev_epoch = gpu.average_epoch();
             gpu.update_locks(&s)?;
             gpu.update_fits(&s, &fresh)?;
-            if gpu.iteration < base {
-                // a new trust level (POST /api/trust) restarted the count:
-                // its budget and chart start again
+            if gpu.average_epoch() != prev_epoch || gpu.iteration < base {
+                // a new trust level (POST /api/trust) or a lock restarted the
+                // averages: the budget and chart start again
                 base = gpu.iteration;
+                plan.restart(base);
                 level_start = std::time::Instant::now();
                 app.status.lock().unwrap().history.clear();
             }
@@ -1727,17 +1987,15 @@ fn gpu_solve_inner(
         let timed_out = req
             .max_seconds
             .is_some_and(|lim| lim.is_finite() && lim > 0.0 && level_start.elapsed().as_secs_f64() >= lim);
-        let check =
-            run_it % req.check_every.max(1) == 0 || run_it >= req.max_iterations || timed_out;
-        if check {
-            check_n += 1;
+        if plan.due(it) || run_it >= req.max_iterations || timed_out {
             let mut advanced = false;
             let (e, finished, fits, note) = {
                 let mut s = lock_unpoisoned(&solver);
                 // best response runs on the GPU (~50ms); the full arena
-                // download is only paid at checkpoints and when it ends
+                // download is only paid now and then and when it ends
                 let e = gpu.exploitability(&s)?;
                 let pct = e / pot * 100.0;
+                plan.measured(it, pct);
                 // running fits: their lines' arenas and bounties are tiny,
                 // so the readout and stopping rule stay fresh every check
                 let fits = if s.has_fits() {
@@ -1766,6 +2024,7 @@ fn gpu_solve_inner(
                     ) {
                         gpu.update_locks(&s)?;
                         base = gpu.iteration;
+                        plan.restart(base);
                         level_start = std::time::Instant::now();
                         finished = false;
                         advanced = true;
@@ -1776,13 +2035,6 @@ fn gpu_solve_inner(
                     gpu.sync_to_cpu(&mut s)?;
                     note = finish_fits(&mut s);
                     s.ensure_symmetric();
-                } else if check_n % 4 == 0 {
-                    // FULL sync, not strategy-only: keeps mid-solve browsing
-                    // fresh without paying PCIe at every check, and leaves a
-                    // coherent regret+strategy checkpoint for the CPU
-                    // fallback (a strategy-only sync would strand the CPU on
-                    // fresh averages over stale regrets if the GPU dies)
-                    gpu.sync_to_cpu(&mut s)?;
                 }
                 (e, finished, fits, note)
             };
@@ -1806,6 +2058,19 @@ fn gpu_solve_inner(
                 return Ok(());
             }
         } else {
+            if run_it % QUEUED_ROUNDS == 0 {
+                gpu.synchronize()?;
+            }
+            if copies.due() {
+                // FULL sync, not strategy-only: keeps mid-solve browsing
+                // fresh, and leaves a coherent regret+strategy checkpoint
+                // for the CPU fallback (a strategy-only sync would strand
+                // the CPU on fresh averages over stale regrets if the GPU
+                // dies)
+                gpu.synchronize()?;
+                let mut s = lock_unpoisoned(&solver);
+                copies.copied(|| gpu.sync_to_cpu(&mut s))?;
+            }
             let mut st = app.status.lock().unwrap();
             st.iteration = it;
             st.elapsed_secs = start.elapsed().as_secs_f64();
@@ -1813,11 +2078,18 @@ fn gpu_solve_inner(
     }
 }
 
+/// Rounds the graphics card may have waiting between two accuracy checks: more
+/// would only make STOP slower to answer.
+#[cfg(feature = "gpu")]
+const QUEUED_ROUNDS: u32 = 10;
+
 async fn stop_solve(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let st = state.clone();
-    tokio::task::spawn_blocking(move || stop_current(&st, false))
-        .await
-        .ok();
+    tokio::task::spawn_blocking(move || {
+        stop_current(&st, false);
+    })
+    .await
+    .ok();
     Json(serde_json::json!({"ok": true}))
 }
 
@@ -1842,7 +2114,9 @@ fn install_session(state: &Arc<AppState>, session: Session, status: StatusInfo) 
     state.why.forget_aside();
 }
 
-fn stop_current(state: &Arc<AppState>, drop_session: bool) {
+/// Stop the running solve and wait for its end. With `drop_session` the
+/// session goes too: it is returned, to be dropped or learned from.
+fn stop_current(state: &Arc<AppState>, drop_session: bool) -> Option<Session> {
     let mut guard = state.session.lock().unwrap();
     if let Some(session) = guard.as_mut() {
         if drop_session {
@@ -1853,14 +2127,16 @@ fn stop_current(state: &Arc<AppState>, drop_session: bool) {
             let _ = handle.join();
         }
         if drop_session {
-            *guard = None;
+            let old = guard.take();
             let mut status = state.status.lock().unwrap();
             *status = StatusInfo {
                 state: "idle".to_string(),
                 ..Default::default()
             };
+            return old;
         }
     }
+    None
 }
 
 async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusInfo> {
@@ -1899,22 +2175,12 @@ async fn get_node(
 // Preflop solver (multiway, equity-model postflop)
 // ---------------------------------------------------------------------------
 
-/// The 169-class pairwise equity table: built once (Monte Carlo, rayon) and
-/// cached on disk; ~1 minute cold, instant afterwards.
+/// The 169-class pairwise equity table, exact: read from disk once.
 fn preflop_equity() -> Arc<solver::preflop::equity::EquityTable> {
     static T: std::sync::OnceLock<Arc<solver::preflop::equity::EquityTable>> =
         std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        let samples = std::env::var("PREFLOP_EQ_SAMPLES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(20_000);
-        Arc::new(solver::preflop::equity::EquityTable::load_or_build(
-            "cache/preflop_eq169.bin",
-            samples,
-        ))
-    })
-    .clone()
+    T.get_or_init(|| Arc::new(solver::preflop::equity::EquityTable::standard()))
+        .clone()
 }
 
 /// Stop a running preflop solve AND reap its worker thread before the
@@ -2024,13 +2290,15 @@ async fn pf_build(
     let arena_mb = built.arena_mb();
     let multiway_equity_model = built.multiway_equity_model();
     let icm = built.icm_summary();
-    let mut status = PreflopStatus::default();
-    status.size = Some(size);
-    status.state = "idle".into();
-    status.hero = built.hero;
-    status.frozen = built.seat_frozen.clone();
-    status.realization_note = built.realization_note.clone();
-    status.multiway_equity_model = multiway_equity_model.into();
+    let status = PreflopStatus {
+        size: Some(size),
+        state: "idle".into(),
+        hero: built.hero,
+        frozen: built.seat_frozen.clone(),
+        realization_note: built.realization_note.clone(),
+        multiway_equity_model: multiway_equity_model.into(),
+        ..Default::default()
+    };
     pf_install_session(
         &state,
         PreflopSession {
@@ -2091,28 +2359,32 @@ async fn pf_estimate(
 struct PfSolveRequest {
     #[serde(default = "pf_default_iterations")]
     iterations: u32,
-    #[serde(default = "pf_default_check")]
-    check_every: u32,
+    /// Measure the accuracy every so many rounds. Left out (the page does),
+    /// the solve works out by itself when to look (`CheckPlan`).
+    #[serde(default)]
+    check_every: Option<u32>,
     /// Stop when the summed best-response gap (bb) drops below this.
     #[serde(default = "pf_default_target")]
     target_gap: f64,
-    /// Versioned opt-in: publish real learned snapshots at iteration2, then every10.
+    /// Versioned opt-in: publish real learned snapshots from iteration 2 on.
+    // only a GPU solve publishes previews; the field keeps the opt-in on the wire
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     #[serde(default)]
     early_preview: bool,
 }
 fn pf_default_iterations() -> u32 {
     2000
 }
-fn pf_default_check() -> u32 {
-    50
-}
 fn pf_default_target() -> f64 {
     0.01
 }
 
+/// The first preview comes after two rounds, later ones when `copies` says so.
 /// Cadence is independent of the accuracy/convergence schedule and solver math.
-fn pf_preview_due(done: u32, enabled: bool) -> bool {
-    enabled && (done == 2 || (done >= 10 && done % 10 == 0))
+// only a GPU solve publishes previews; the tests pin the cadence
+#[cfg(any(feature = "gpu", test))]
+fn pf_preview_due(done: u32, enabled: bool, copies: &CopyPace) -> bool {
+    enabled && (done == 2 || (done > 2 && copies.due()))
 }
 
 /// Caller holds the solver mutex throughout the transactional download and
@@ -2237,16 +2509,14 @@ struct PfPublished<T> {
     publication: PfPublication,
 }
 
-fn pf_session(
-    state: &AppState,
-) -> Result<
-    (
-        Arc<Mutex<solver::preflop::PreflopSolver>>,
-        Arc<AtomicBool>,
-        Arc<Mutex<PreflopStatus>>,
-    ),
-    ApiError,
-> {
+/// The live preflop game's handles: solver, stop flag and status.
+type PfSessionHandles = (
+    Arc<Mutex<solver::preflop::PreflopSolver>>,
+    Arc<AtomicBool>,
+    Arc<Mutex<PreflopStatus>>,
+);
+
+fn pf_session(state: &AppState) -> Result<PfSessionHandles, ApiError> {
     state
         .preflop
         .lock()
@@ -2330,7 +2600,6 @@ async fn pf_solve(
         // non-"running" state.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let max = req.iterations.max(1);
-            let check = req.check_every.max(1);
             let mut done = 0u32;
             // cooperative stop: the CPU traversal polls this at its fan-out
             // nodes and the GPU engine between per-player sweeps, so STOP lands
@@ -2359,7 +2628,38 @@ async fn pf_solve(
                     let budget = gpu_budget().0;
                     let s = lock_unpoisoned(&solver);
                     match solver::preflop::gpu::PreflopGpu::new_throughput(&s, budget) {
-                        Ok((g, selection)) => {
+                        Ok((mut g, selection)) => {
+                            // Pots with three or more players: learn on a rotating
+                            // share of the sample deals, check on all of them. The
+                            // engine says where that does not apply (the trust
+                            // dial, no such pots) and stays as it was.
+                            // A game already measured as close to solved starts on
+                            // every sample, as the check below switches a running one.
+                            // GTOPEN_FULL_SAMPLES=1 is for comparing against it.
+                            let close = {
+                                let st = status.lock().unwrap();
+                                st.accuracy_iteration == Some(s.iteration)
+                                    && st.gap_total < solver::preflop::gpu::ROTATE_ABOVE_GAP
+                            };
+                            let rotation = if std::env::var_os("GTOPEN_FULL_SAMPLES").is_some() {
+                                Err("GTOPEN_FULL_SAMPLES is set".to_string())
+                            } else {
+                                g.learn_on_samples(
+                                    &s,
+                                    solver::preflop::gpu::LEARN_SAMPLES,
+                                    solver::preflop::gpu::LEARN_SEED,
+                                )
+                                .and_then(|()| g.set_rotating(!close))
+                            };
+                            match &rotation {
+                                Ok(()) => println!(
+                                    "preflop learning on {} of 1024 multiway samples a pass",
+                                    g.learning_samples()
+                                ),
+                                Err(why) => {
+                                    println!("preflop learning on every multiway sample: {why}")
+                                }
+                            }
                             let mut st = status.lock().unwrap();
                             st.gpu = true;
                             st.gpu_note = if selection.mode == "large_game" {
@@ -2407,6 +2707,24 @@ async fn pf_solve(
             // device work runs. Only the device worker advances this private clock.
             #[cfg(feature = "gpu")]
             let mut gpu_iteration = lock_unpoisoned(&solver).iteration;
+            // Tracks whether the CPU solver already holds an exact snapshot of the
+            // device arenas at `gpu_iteration`, avoiding duplicate full-arena
+            // downloads when Leafnet refreshes, previews, and checkpoints coincide.
+            #[cfg(feature = "gpu")]
+            let mut gpu_synced_iter: Option<u32> = Some(gpu_iteration);
+            // Previews of a running solve are for the reader alone.
+            #[cfg(feature = "gpu")]
+            let mut copies = CopyPace::new();
+
+            // The solve's own round count plans the checks, so they fall on the
+            // rounds Leafnet refreshes at, also when a stopped solve goes on.
+            let (start_round, mut plan) = {
+                let s = lock_unpoisoned(&solver);
+                let slow = s.leaf_terminals().is_some() && s.live_seats().iter().all(|l| *l);
+                let plan = CheckPlan::preflop(s.iteration, req.target_gap, slow)
+                    .every(s.iteration, req.check_every);
+                (s.iteration, plan)
+            };
 
             loop {
                 pf_yield_to_waiters();
@@ -2417,36 +2735,46 @@ async fn pf_solve(
                 let stopping = stop.load(Ordering::Relaxed);
                 let check_at_stop = stopping && !abandon.load(Ordering::Relaxed) && {
                     #[cfg(feature = "gpu")]
-                    let on_device = gpu.is_some().then_some(gpu_iteration);
+                    let solved = if gpu.is_some() {
+                        gpu_iteration
+                    } else {
+                        lock_unpoisoned(&solver).iteration
+                    };
                     #[cfg(not(feature = "gpu"))]
-                    let on_device: Option<u32> = None;
-                    on_device.unwrap_or_else(|| lock_unpoisoned(&solver).iteration) > 0
+                    let solved = lock_unpoisoned(&solver).iteration;
+                    solved > 0
                 };
                 if stopping && !check_at_stop {
                     #[cfg(feature = "gpu")]
-                    if let Some(g) = gpu.as_ref() {
+                    if let Some(g) = gpu.as_mut() {
                         let mut s = lock_unpoisoned(&solver);
-                        if let Err(err) =
-                            pf_publish_gpu_snapshot(&mut s, &status, gpu_iteration, |s| {
-                                g.sync_to_cpu(s)
-                            })
-                        {
-                            // final download failed: browse/save keep serving
-                            // the last successful checkpoint — say so instead
-                            // of silently presenting stale data as current
-                            println!(
-                                "preflop gpu final sync failed ({err}); \
-                             CPU data is from the last checkpoint"
-                            );
-                            let mut st = status.lock().unwrap();
-                            st.gpu = false;
-                            st.gpu_note = format!(
-                                "GPU final sync failed: {err} — browse/save show \
-                             the last completed checkpoint"
-                            );
-                            s.iteration = st.published_iteration;
+                        if gpu_synced_iter != Some(gpu_iteration) {
+                            if let Err(err) =
+                                pf_publish_gpu_snapshot(&mut s, &status, gpu_iteration, |s| {
+                                    g.sync_to_cpu(s)?;
+                                    g.sync_leaf_corr_to_cpu(s)
+                                })
+                            {
+                                // final download failed: browse/save keep serving
+                                // the last successful checkpoint — say so instead
+                                // of silently presenting stale data as current
+                                println!(
+                                    "preflop gpu final sync failed ({err}); \
+                                 CPU data is from the last checkpoint"
+                                );
+                                let mut st = status.lock().unwrap();
+                                st.gpu = false;
+                                st.gpu_note = format!(
+                                    "GPU final sync failed: {err} — browse/save show \
+                                 the last completed checkpoint"
+                                );
+                                s.iteration = st.published_iteration;
+                            } else {
+                                status.lock().unwrap().published_iteration = s.iteration;
+                                let _ = g.leaf_settle_on_gpu(&mut s, gpu_iteration);
+                            }
                         } else {
-                            status.lock().unwrap().published_iteration = s.iteration;
+                            let _ = g.leaf_settle_on_gpu(&mut s, gpu_iteration);
                         }
                     }
                     let mut s = lock_unpoisoned(&solver);
@@ -2470,6 +2798,7 @@ async fn pf_solve(
                                 // GPU state is self-contained after construction. Do not
                                 // make each click wait for another full device iteration.
                                 drop(s);
+                                gpu_synced_iter = None;
                                 let result = g.try_iterate_counter(&mut gpu_iteration, Some(&stop));
                                 s = lock_unpoisoned(&solver);
                                 completed = matches!(result, Ok(true));
@@ -2477,29 +2806,99 @@ async fn pf_solve(
                                     Err(err) => failed = Some(err),
                                     // learned realization: refresh the flop
                                     // corrections from the device's averages
+                                    // (directly on GPU when supported, else CPU fallback)
                                     Ok(true) if s.leaf_refresh_due(gpu_iteration) => {
-                                        match pf_publish_gpu_snapshot(
-                                            &mut s,
-                                            &status,
-                                            gpu_iteration,
-                                            |s| g.sync_to_cpu(s),
-                                        ) {
-                                            Ok(()) => {
-                                                s.refresh_leaf_values();
-                                                if let Err(err) = g.upload_leaf_corr(&s) {
-                                                    failed = Some(format!(
-                                                        "learned correction upload failed: {err}"
-                                                    ));
+                                        match g.refresh_leaf_on_gpu(&mut s, gpu_iteration) {
+                                            Ok(true) => {}
+                                            Ok(false) => {
+                                                match pf_publish_gpu_snapshot(
+                                                    &mut s,
+                                                    &status,
+                                                    gpu_iteration,
+                                                    |s| g.sync_to_cpu(s),
+                                                ) {
+                                                    Ok(()) => {
+                                                        gpu_synced_iter = Some(gpu_iteration);
+                                                        s.refresh_leaf_values();
+                                                        if let Err(err) = g.upload_leaf_corr(&s) {
+                                                            failed = Some(format!(
+                                                                "learned correction upload failed: {err}"
+                                                            ));
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        failed = Some(format!(
+                                                            "learned correction sync failed: {err}"
+                                                        ))
+                                                    }
                                                 }
                                             }
                                             Err(err) => {
                                                 failed = Some(format!(
-                                                    "learned correction sync failed: {err}"
-                                                ))
+                                                    "GPU learned refresh failed: {err}"
+                                                ));
                                             }
                                         }
                                     }
                                     Ok(_) => {}
+                                }
+                                // The three-player net, on the same schedule: on the
+                                // card, or on the host from a download of the solve
+                                // where the card has no room for it.
+                                if completed
+                                    && failed.is_none()
+                                    && g.has_leaf3()
+                                    && s.leaf3_refresh_due(gpu_iteration)
+                                {
+                                    match g.refresh_leaf3_on_gpu(&mut s, gpu_iteration) {
+                                        Ok(true) if gpu_synced_iter == Some(gpu_iteration) => {
+                                            // the host has this round's strategies already
+                                            // (the refresh above downloaded them): give it
+                                            // the corrections that belong to them
+                                            if let Err(err) = g.sync_leaf_corr_to_cpu(&mut s) {
+                                                failed = Some(format!(
+                                                    "three-player correction download failed: {err}"
+                                                ));
+                                            }
+                                        }
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            let synced = if gpu_synced_iter == Some(gpu_iteration) {
+                                                Ok(())
+                                            } else {
+                                                pf_publish_gpu_snapshot(
+                                                    &mut s,
+                                                    &status,
+                                                    gpu_iteration,
+                                                    |s| {
+                                                        g.sync_to_cpu(s)?;
+                                                        g.sync_leaf_corr_to_cpu(s)
+                                                    },
+                                                )
+                                            };
+                                            match synced {
+                                                Ok(()) => {
+                                                    gpu_synced_iter = Some(gpu_iteration);
+                                                    s.refresh_leaf3_values();
+                                                    if let Err(err) = g.upload_leaf3_corr(&s) {
+                                                        failed = Some(format!(
+                                                            "three-player correction upload failed: {err}"
+                                                        ));
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    failed = Some(format!(
+                                                        "three-player correction sync failed: {err}"
+                                                    ))
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            failed = Some(format!(
+                                                "three-player refresh on the card failed: {err}"
+                                            ))
+                                        }
+                                    }
                                 }
                             }
                             None => {
@@ -2508,10 +2907,14 @@ async fn pf_solve(
                         }
                         if let Some(err) = failed {
                             println!("preflop gpu failed mid-solve ({err}); continuing on CPU");
-                            if let Some(g) = gpu.take() {
+                            if let Some(mut g) = gpu.take() {
                                 if let Err(e2) =
                                     pf_publish_gpu_snapshot(&mut s, &status, gpu_iteration, |s| {
-                                        g.sync_to_cpu(s)
+                                        g.sync_to_cpu(s)?;
+                                        if g.sync_leaf_corr_to_cpu(s).is_err() {
+                                            s.leaf_mark_moved();
+                                        }
+                                        Ok(())
                                     })
                                 {
                                     println!(
@@ -2540,13 +2943,16 @@ async fn pf_solve(
                         // longer belongs to them.
                         if !completed {
                             s.leaf_mark_moved();
+                            #[cfg(feature = "gpu")]
+                            if let Some(g) = gpu.as_mut() {
+                                g.leaf_mark_moved();
+                            }
                         }
                         drop(s);
                         continue;
                     }
                     done += 1;
-                    let checkpoint = done % check == 0 || done >= max;
-                    if !checkpoint {
+                    if !plan.due(start_round + done) && done < max {
                         #[cfg(feature = "gpu")]
                         let iteration = if gpu.is_some() {
                             gpu_iteration
@@ -2558,13 +2964,22 @@ async fn pf_solve(
                         // Real learned preview: no extra CFR or accuracy pass. A GPU
                         // download stages BOTH arenas transactionally for coherent reads.
                         #[cfg(feature = "gpu")]
-                        let published = if let Some(g) = gpu.as_ref() {
-                            if pf_preview_due(done, req.early_preview) {
+                        let published = if let Some(g) = gpu.as_mut() {
+                            if gpu_synced_iter == Some(gpu_iteration) {
+                                copies.fresh();
+                                true
+                            } else if pf_preview_due(done, req.early_preview, &copies) {
                                 status.lock().unwrap().phase = "publishing".into();
-                                match pf_publish_gpu_snapshot(&mut s, &status, gpu_iteration, |s| {
-                                    g.sync_to_cpu(s)
+                                match copies.copied(|| {
+                                    pf_publish_gpu_snapshot(&mut s, &status, gpu_iteration, |s| {
+                                        g.sync_to_cpu(s)?;
+                                        g.sync_leaf_corr_to_cpu(s)
+                                    })
                                 }) {
-                                    Ok(()) => true,
+                                    Ok(()) => {
+                                        gpu_synced_iter = Some(gpu_iteration);
+                                        true
+                                    }
                                     Err(err) => {
                                         status.lock().unwrap().preview_note = format!(
                                     "Early preview unavailable ({err}); keeping the previous snapshot.");
@@ -2621,27 +3036,54 @@ async fn pf_solve(
                             // Learned realization: measure against the net's output
                             // at this snapshot's strategies (the gap a reload of it
                             // reports), not the blend the solve iterates on.
+                            let mut gpu_leaf_measured = false;
                             let leaf_ready = if s.leaf_terminals().is_some() {
-                                let synced = if s.leaf_values_stale_at(gpu_iteration) {
-                                    pf_publish_gpu_snapshot(&mut s, &status, gpu_iteration, |s| {
-                                        g.sync_to_cpu(s)
-                                    })
-                                    .map_err(|err| format!("learned correction sync failed: {err}"))
-                                } else {
-                                    Ok(())
-                                };
-                                synced.and_then(|()| {
-                                    s.leaf_measure_begin();
-                                    g.upload_leaf_corr(&s).map_err(|err| {
-                                        format!("learned correction upload failed: {err}")
-                                    })
-                                })
+                                match g.leaf_measure_begin_on_gpu(&mut s, gpu_iteration) {
+                                    Ok(true) => {
+                                        gpu_leaf_measured = true;
+                                        Ok(())
+                                    }
+                                    Ok(false) => {
+                                        let synced =
+                                            if s.leaf_values_stale_at(gpu_iteration)
+                                                && gpu_synced_iter != Some(gpu_iteration)
+                                            {
+                                                pf_publish_gpu_snapshot(
+                                                    &mut s,
+                                                    &status,
+                                                    gpu_iteration,
+                                                    |s| g.sync_to_cpu(s),
+                                                )
+                                                .map(|()| {
+                                                    gpu_synced_iter = Some(gpu_iteration);
+                                                })
+                                                .map_err(|err| {
+                                                    format!("learned correction sync failed: {err}")
+                                                })
+                                            } else {
+                                                Ok(())
+                                            };
+                                        synced.and_then(|()| {
+                                            s.leaf_measure_begin();
+                                            g.upload_leaf_corr(&s).map_err(|err| {
+                                                format!("learned correction upload failed: {err}")
+                                            })
+                                        })
+                                    }
+                                    Err(err) => {
+                                        Err(format!("GPU learned measurement failed: {err}"))
+                                    }
+                                }
                             } else {
                                 Ok(())
                             };
                             match leaf_ready {
                                 Err(err) => {
-                                    s.leaf_measure_end();
+                                    if gpu_leaf_measured {
+                                        let _ = g.leaf_measure_end_on_gpu(&mut s);
+                                    } else {
+                                        s.leaf_measure_end();
+                                    }
                                     gpu_err = Some(err);
                                 }
                                 Ok(()) => {
@@ -2651,24 +3093,49 @@ async fn pf_solve(
                                     let measured = g.gaps_and_evs();
                                     s = lock_unpoisoned(&solver);
                                     // back to the corrections the solve iterates on
-                                    s.leaf_measure_end();
-                                    let restored = g.upload_leaf_corr(&s).map_err(|err| {
-                                        format!("learned correction upload failed: {err}")
-                                    });
+                                    let restored = if gpu_leaf_measured {
+                                        g.leaf_measure_end_on_gpu(&mut s).map_err(|err| {
+                                            format!("GPU learned restore failed: {err}")
+                                        })
+                                    } else {
+                                        s.leaf_measure_end();
+                                        g.upload_leaf_corr(&s).map_err(|err| {
+                                            format!("learned correction upload failed: {err}")
+                                        })
+                                    };
                                     match measured.and_then(|ge| restored.map(|()| ge)) {
                                         Ok(ge) => {
                                             // keep browse/export in sync with the device
-                                            match pf_publish_gpu_snapshot(
-                                                &mut s,
-                                                &status,
-                                                gpu_iteration,
-                                                |s| g.sync_to_cpu(s),
-                                            ) {
-                                                Ok(()) => ge_gpu = Some(ge),
-                                                Err(err) => {
-                                                    gpu_err = Some(format!(
-                                                        "checkpoint sync failed: {err}"
-                                                    ))
+                                            // (skip if already synced at this iteration by a
+                                            // Leafnet refresh or measurement sync above)
+                                            if gpu_synced_iter == Some(gpu_iteration) {
+                                                match g.sync_leaf_corr_to_cpu(&mut s) {
+                                                    Ok(()) => ge_gpu = Some(ge),
+                                                    Err(err) => {
+                                                        gpu_err = Some(format!(
+                                                            "checkpoint leaf sync failed: {err}"
+                                                        ))
+                                                    }
+                                                }
+                                            } else {
+                                                match pf_publish_gpu_snapshot(
+                                                    &mut s,
+                                                    &status,
+                                                    gpu_iteration,
+                                                    |s| {
+                                                        g.sync_to_cpu(s)?;
+                                                        g.sync_leaf_corr_to_cpu(s)
+                                                    },
+                                                ) {
+                                                    Ok(()) => {
+                                                        gpu_synced_iter = Some(gpu_iteration);
+                                                        ge_gpu = Some(ge);
+                                                    }
+                                                    Err(err) => {
+                                                        gpu_err = Some(format!(
+                                                            "checkpoint sync failed: {err}"
+                                                        ))
+                                                    }
                                                 }
                                             }
                                         }
@@ -2679,10 +3146,14 @@ async fn pf_solve(
                         }
                         if let Some(err) = gpu_err {
                             println!("preflop gpu checkpoint failed ({err}); on CPU");
-                            if let Some(g) = gpu.take() {
+                            if let Some(mut g) = gpu.take() {
                                 if let Err(e2) =
                                     pf_publish_gpu_snapshot(&mut s, &status, gpu_iteration, |s| {
-                                        g.sync_to_cpu(s)
+                                        g.sync_to_cpu(s)?;
+                                        if g.sync_leaf_corr_to_cpu(s).is_err() {
+                                            s.leaf_mark_moved();
+                                        }
+                                        Ok(())
                                     })
                                 {
                                     println!(
@@ -2744,6 +3215,24 @@ async fn pf_solve(
                         .filter(|(_, l)| **l)
                         .map(|(g, _)| g)
                         .sum();
+                    // A share of the samples gets a game close; the last stretch
+                    // needs all of them (ROTATE_ABOVE_GAP says why, and why a
+                    // game whose gap rises again goes back to the share).
+                    #[cfg(feature = "gpu")]
+                    if let Some(g) = gpu.as_mut() {
+                        let share = total >= solver::preflop::gpu::ROTATE_ABOVE_GAP;
+                        if g.can_rotate() && g.rotating() != share {
+                            match g.set_rotating(share) {
+                                Ok(()) => println!(
+                                    "preflop learning on {} of 1024 multiway samples a pass from round {iteration} (gap {total:.5})",
+                                    g.learning_samples()
+                                ),
+                                Err(err) => println!("preflop gpu: changing the sample share failed ({err})"),
+                            }
+                        }
+                        copies.fresh();
+                    }
+                    plan.measured(start_round + done, total);
                     let mut st = status.lock().unwrap();
                     st.iteration = iteration;
                     st.phase = "iterating".into();
@@ -2764,6 +3253,10 @@ async fn pf_solve(
                         drop(st);
                         // learned realization: the finished game is priced as it
                         // was just measured, and as a reload will price it
+                        #[cfg(feature = "gpu")]
+                        if let Some(g) = gpu.as_mut() {
+                            let _ = g.leaf_settle_on_gpu(&mut s, gpu_iteration);
+                        }
                         s.leaf_settle(false);
                         pf_finish_preflop(&mut s, &status, reason, end, None);
                         return;
@@ -3299,7 +3792,7 @@ async fn pf_list_games() -> Json<serde_json::Value> {
             }
         }
     }
-    entries.sort_by(|a, b| b.1.cmp(&a.1)); // newest first
+    entries.sort_by_key(|e| std::cmp::Reverse(e.1)); // newest first
     Json(serde_json::json!(entries
         .into_iter()
         .map(|(n, _)| n)
@@ -3396,9 +3889,9 @@ fn report_node_stats(
     pot: f64,
 ) -> (Vec<serde_json::Value>, Option<serde_json::Value>) {
     let mut players = Vec::new();
-    for p in 0..2 {
+    for player in &view.players {
         let (mut wev, mut weq, mut wt) = (0f64, 0f64, 0f64);
-        for h in &view.players[p].hands {
+        for h in &player.hands {
             if let (Some(eq), Some(ev)) = (h.eq, h.ev) {
                 let w = h.reach as f64 * h.valid as f64;
                 wev += ev as f64 * w;
@@ -3553,51 +4046,77 @@ fn report_launch(
             // against the same budget; no old-arena credit — the report never
             // drops the browse session, whose memory MemAvailable already
             // excludes.
-            let storage = Storage::Compressed;
+            let storage = batch_storage_policy();
             let cap_mb = mem_cap_mb();
             let mut solved_flops: Vec<String> = Vec::new();
-            for (i, (board, weight)) in flops.iter().enumerate() {
-                if app.report_stop.load(Ordering::Relaxed) {
-                    stopped = true;
-                    break;
-                }
-                {
-                    let mut r = app.report.lock().unwrap();
-                    r.done = i;
-                    r.board = board.clone();
-                    r.seconds = t0.elapsed().as_secs_f64();
-                }
-                let b = match solve_board(
-                    &app.report_stop,
-                    &req.spot,
-                    board,
-                    req.villain.as_ref(),
-                    req.max_iterations,
-                    req.target,
-                    storage,
-                    cap_mb,
-                    Some(&lines_dir),
-                    req.why,
-                    Some(&app.share),
-                ) {
-                    Ok(b) => b,
-                    Err(BoardErr::Stopped) => {
-                        stopped = true;
-                        break;
+            // While the card solves one flop, the next is set up and the last
+            // is read out (pipeline.rs). Without a card the solve itself uses
+            // every core, so the flops go one after the other.
+            let (room, card) = (pipeline::Room::default(), pipeline::Card::new());
+            let overlap = card.budget_mb().is_some();
+            #[cfg(feature = "gpu")]
+            let _keep = overlap.then(solver::gpu::KeepStaging::new);
+            let job = BoardJob {
+                stop: &app.report_stop,
+                spot: &req.spot,
+                villain: req.villain.as_ref(),
+                max_iterations: req.max_iterations,
+                target: req.target,
+                storage,
+                cap_mb,
+                lines_dir: Some(&lines_dir),
+                why: req.why,
+                share: Some(&app.share),
+                batch: overlap.then_some((&room, &card)),
+            };
+            let mut since = std::time::Instant::now();
+            pipeline::run(
+                flops.len(),
+                overlap,
+                |i| board_set_up(&job, &flops[i].0, None),
+                |i, ready| {
+                    {
+                        let mut r = app.report.lock().unwrap();
+                        r.board = flops[i].0.clone();
+                        r.seconds = t0.elapsed().as_secs_f64();
                     }
-                    Err(BoardErr::Failed(e)) => {
-                        err = e;
-                        break;
+                    card.alone(|| board_play(&job, ready, None))
+                },
+                |i, played| board_read(&job, &flops[i].0, played, None),
+                |i, solved| {
+                    let (board, weight) = &flops[i];
+                    let b = match solved {
+                        Ok(b) => b,
+                        Err(e) => {
+                            match e {
+                                BoardErr::Stopped => stopped = true,
+                                BoardErr::Failed(e) => err = e,
+                            }
+                            // the flop after this one may be on the card
+                            app.report_stop.store(true, Ordering::Relaxed);
+                            return false;
+                        }
+                    };
+                    // the flop's share of the report's time: less than the
+                    // time spent on it, which its neighbours overlap
+                    let mut row = b.row(board, *weight);
+                    row["wall_seconds"] = serde_json::json!(since.elapsed().as_secs_f64());
+                    since = std::time::Instant::now();
+                    rows.push(row);
+                    solved_flops.push(board.clone());
+                    {
+                        let mut r = app.report.lock().unwrap();
+                        r.done = rows.len();
+                        r.seconds = t0.elapsed().as_secs_f64();
                     }
-                };
-                rows.push(b.row(board, *weight));
-                solved_flops.push(board.clone());
-                // a report that was open in the tab must not serve stale boards
-                app.report_cache.lock().unwrap().clear();
-                if rows.len() % 8 == 0 {
-                    let _ = write_report(&path, &req, &rows, false);
-                }
-            }
+                    // a report that was open in the tab must not serve stale boards
+                    app.report_cache.lock().unwrap().clear();
+                    if rows.len().is_multiple_of(8) {
+                        let _ = write_report(&path, &req, &rows, false);
+                    }
+                    true
+                },
+            );
             // SHARE SOLVES may give the flops this report solved to the pool
             share::offer(&app.share, &req.spot, &solved_flops, "report");
             let done = rows.len();
@@ -3742,11 +4261,52 @@ impl BoardSolve {
     }
 }
 
+/// What the boards of a report have in common.
+struct BoardJob<'a> {
+    stop: &'a AtomicBool,
+    spot: &'a SpotRequest,
+    villain: Option<&'a ReportVillain>,
+    max_iterations: u32,
+    target: f64,
+    storage: StoragePolicy,
+    cap_mb: f64,
+    lines_dir: Option<&'a std::path::Path>,
+    why: bool,
+    share: Option<&'a share::ShareState>,
+    /// The other boards of an overlapped report (see pipeline.rs): their
+    /// memory and the card they share. `None`: one board at a time.
+    batch: Option<(&'a pipeline::Room, &'a pipeline::Card)>,
+}
+
+/// A board ready to be solved.
+struct BoardReady<'a> {
+    // before `_room`: the memory is free before the claim on it is
+    solver: Solver,
+    arena_mb: f64,
+    /// Where the round count begins (a warm start's is not 0).
+    clock: u32,
+    card: CardStart,
+    seconds: f64,
+    _room: Option<pipeline::Claim<'a>>,
+}
+
+/// A solved board, still to be read.
+struct BoardPlayed<'a> {
+    solver: Solver,
+    iterations: u32,
+    exploit_pct: f64,
+    adapt_exploit_pct: Option<f64>,
+    engine: &'static str,
+    villain_lock: serde_json::Value,
+    seconds: f64,
+    _room: Option<pipeline::Claim<'a>>,
+}
+
 /// Build, solve and summarize one board of a report: the spot config with
 /// `board` substituted, solved to `target` % pot (then, with a villain, his
 /// profile locked and the hero re-adapted), with the root stats and, when
 /// `lines_dir` is given, the per-node line summaries written beside the
-/// report.
+/// report. A size sweep's way in; a report overlaps the three steps.
 #[allow(clippy::too_many_arguments)]
 fn solve_board(
     stop: &AtomicBool,
@@ -3755,42 +4315,203 @@ fn solve_board(
     villain: Option<&ReportVillain>,
     max_iterations: u32,
     target: f64,
-    storage: Storage,
+    storage: StoragePolicy,
     cap_mb: f64,
     lines_dir: Option<&std::path::Path>,
     why: bool,
     share: Option<&share::ShareState>,
+    mut carry: Option<&mut sweep::Carry>,
 ) -> Result<BoardSolve, BoardErr> {
-    let mut sr = spot.clone();
+    let job = BoardJob {
+        stop,
+        spot,
+        villain,
+        max_iterations,
+        target,
+        storage,
+        cap_mb,
+        lines_dir,
+        why,
+        share,
+        batch: None,
+    };
+    let ready = board_set_up(&job, board, carry.as_deref_mut())?;
+    let played = board_play(&job, ready, carry.as_deref_mut())?;
+    board_read(&job, board, played, carry)
+}
+
+/// The first step of `solve_board`: the tree, and the arenas it is solved
+/// in. Nothing here uses the card.
+fn board_set_up<'a>(
+    job: &BoardJob<'a>,
+    board: &str,
+    carry: Option<&mut sweep::Carry>,
+) -> Result<BoardReady<'a>, BoardErr> {
+    if job.stop.load(Ordering::Relaxed) {
+        return Err(BoardErr::Stopped);
+    }
+    let cap_mb = job.cap_mb;
+    let mut sr = job.spot.clone();
     sr.board = board.to_string();
     let cfg = sr.to_spot_config().map_err(BoardErr::Failed)?;
     // STRICT build (this is a new tree, not a saved one), under the
     // node budget derived from the memory cap.
-    let node_cap = node_budget(cap_mb, &cfg, storage);
+    let node_cap = node_budget(cap_mb, &cfg, job.storage.budget_storage());
     let built = if sr.lines.is_empty() {
         Spot::new_with_limit(cfg, Some(node_cap))
     } else {
         Spot::new_with_lines(cfg, &sr.lines, Some(node_cap))
     }
     .map_err(|e| BoardErr::Failed(format!("{board}: {e}")))?;
-    let arena_mb = built.arena_bytes_for(storage) as f64 / 1e6;
-    if arena_mb > cap_mb {
-        return Err(BoardErr::Failed(format!(
-            "{board}: tree too large ({arena_mb:.0} MB of solver data, \
-             cap {cap_mb:.0} MB); reduce bet sizes or set SOLVER_MEM_MB to override"
-        )));
-    }
+    let has_why = job.lines_dir.is_some() && job.why;
+    let factor = report_f32_factor(job.villain, has_why, carry.is_some());
+    let card_mb = job
+        .batch
+        .map_or_else(batch_card_mb, |(_, card)| card.budget_mb());
+    let (storage, arena_mb) = job
+        .storage
+        .choose(&built, cap_mb, factor, card_mb)
+        .map_err(|(_, arena_mb)| {
+            BoardErr::Failed(format!(
+                "{board}: tree too large ({arena_mb:.0} MB of solver data, \
+                 cap {cap_mb:.0} MB); reduce bet sizes or set SOLVER_MEM_MB to override"
+            ))
+        })?;
+    // all this board will hold until it has been read, its working copies too
+    let room = job
+        .batch
+        .map(|(room, _)| room.claim(arena_mb * factor + batch_tree_mb(&built), cap_mb));
+    let t0 = std::time::Instant::now();
     let mut solver = Solver::with_storage(Arc::new(built), storage);
-    let bt0 = std::time::Instant::now();
-    let (iters, pct, engine) = report_solve(&mut solver, max_iterations, target, stop);
-    if pct < 0.0 {
-        // STOP arrived mid-solve (the -1 sentinel): the board is
-        // unconverged — discard it instead of recording a garbage row
-        return Err(BoardErr::Stopped);
-    }
+    // a size comparison starts from a neighbouring size's solve of this
+    // board when it has one; `clock` is where the round count then begins
+    let clock = match carry {
+        Some(c) => c.start(&mut solver, arena_mb, cap_mb),
+        None => 0,
+    };
+    let card = CardStart::of(&solver, card_mb.is_some());
+    Ok(BoardReady {
+        solver,
+        arena_mb,
+        clock,
+        card,
+        seconds: t0.elapsed().as_secs_f64(),
+        _room: room,
+    })
+}
+
+/// The second step of `solve_board`: the solve, on the card when there is
+/// one, with a villain's profile locked and answered.
+fn board_play<'a>(
+    job: &BoardJob<'a>,
+    ready: BoardReady<'a>,
+    mut carry: Option<&mut sweep::Carry>,
+) -> Result<BoardPlayed<'a>, BoardErr> {
+    let BoardReady {
+        mut solver,
+        arena_mb,
+        clock,
+        card,
+        seconds,
+        _room,
+    } = ready;
+    let (stop, max_iterations, target) = (job.stop, job.max_iterations, job.target);
+    let t0 = std::time::Instant::now();
     let mut lock_summary = serde_json::Value::Null;
     let mut adapt_pct = None;
-    if let Some(v) = villain {
+    let need_final_regrets = |has_trust: bool| job.lines_dir.is_some() && job.why && !has_trust;
+    let (iters, pct, engine) = if let Some(v) = job.villain {
+        // Keep the GpuSolver alive across baseline -> profile lock -> adaptation
+        // so we skip rebuilding GpuPlan, reallocating VRAM, and re-uploading
+        // gigabytes of arenas — and compute trust_readout directly on the GPU.
+        #[cfg(feature = "gpu")]
+        let mut live_gpu: Option<solver::gpu::GpuSolver> = None;
+        #[cfg(feature = "gpu")]
+        let baseline_need_regrets = carry.is_some();
+        let (iters, pct, engine) = {
+            #[cfg(feature = "gpu")]
+            {
+                if gpu_enabled() {
+                    match card.go(&solver) {
+                        Ok(mut gpu) => {
+                            let base = solver.iteration;
+                            match gpu_run_loop(
+                                &mut gpu,
+                                &solver,
+                                base,
+                                max_iterations,
+                                target,
+                                stop,
+                                &|_, _| {},
+                            ) {
+                                GpuRun::Done(it, pct) | GpuRun::TimedOut(it, pct) => {
+                                    match gpu_sync_solver(
+                                        &mut gpu,
+                                        &mut solver,
+                                        baseline_need_regrets,
+                                    ) {
+                                        Ok(()) => {
+                                            live_gpu = Some(gpu);
+                                            (it, pct, "gpu")
+                                        }
+                                        Err(e) => {
+                                            println!(
+                                                "report: GPU readback failed on {} ({e}); solving on CPU",
+                                                solver.spot.config.board
+                                            );
+                                            report_solve_cpu(
+                                                &mut solver,
+                                                max_iterations,
+                                                target,
+                                                stop,
+                                                &|_, _| {},
+                                            )
+                                        }
+                                    }
+                                }
+                                GpuRun::Stopped(it) => (it, -1.0, "gpu"),
+                                GpuRun::Failed(e) => {
+                                    println!(
+                                        "report: no GPU solve of {} ({e}); solving on CPU",
+                                        solver.spot.config.board
+                                    );
+                                    report_solve_cpu(
+                                        &mut solver,
+                                        max_iterations,
+                                        target,
+                                        stop,
+                                        &|_, _| {},
+                                    )
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            println!(
+                                "report: no GPU solve of {} (it does not fit the card: {e}); solving on CPU",
+                                solver.spot.config.board
+                            );
+                            report_solve_cpu(&mut solver, max_iterations, target, stop, &|_, _| {})
+                        }
+                    }
+                } else {
+                    report_solve_cpu(&mut solver, max_iterations, target, stop, &|_, _| {})
+                }
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                report_solve_cpu(&mut solver, max_iterations, target, stop, &|_, _| {})
+            }
+        };
+        if pct < 0.0 {
+            // STOP arrived mid-solve (the -1 sentinel): the board is
+            // unconverged — discard it instead of recording a garbage row
+            return Err(BoardErr::Stopped);
+        }
+        if let Some(c) = carry.as_deref_mut() {
+            // the next size starts from the solve of the spot, not from the
+            // hero's answer to the locked villain: keep a copy before the lock
+            c.leave_copy(&solver, arena_mb, job.cap_mb);
+        }
         match solver.lock_profile_context(v.player, &v.stats, v.aggressor, v.pot_type) {
             Ok(sm) => {
                 lock_summary = serde_json::json!({
@@ -3800,8 +4521,77 @@ fn solve_board(
                 if v.trust.is_some() {
                     solver.set_trust(v.trust).map_err(BoardErr::Failed)?;
                 }
-                // hero re-adapts against the locked villain
-                let (_, pct2, _) = report_solve(&mut solver, max_iterations / 2, target, stop);
+                if solver.locks_moved() {
+                    // the hero answers the locked villain from the solve of
+                    // the spot, whose averages are of another game (the dial
+                    // restarted them already when it moved)
+                    solver.restart_after_locks(iters);
+                }
+                let final_need_regrets = need_final_regrets(v.trust.is_some());
+                #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+                let mut gpu_readout = None;
+                let pct2 = {
+                    #[cfg(feature = "gpu")]
+                    let mut adapted_on_gpu: Option<f64> = None;
+                    #[cfg(feature = "gpu")]
+                    if let Some(mut gpu) = live_gpu.take() {
+                        let adapt_res = gpu.update_locks(&solver).and_then(|()| {
+                            let base = gpu.iteration;
+                            match gpu_run_loop(
+                                &mut gpu,
+                                &solver,
+                                base,
+                                max_iterations / 2,
+                                target,
+                                stop,
+                                &|_, _| {},
+                            ) {
+                                GpuRun::Done(_, p2) | GpuRun::TimedOut(_, p2) => {
+                                    if v.trust.is_some() {
+                                        gpu_readout = gpu.trust_readout(&solver).ok();
+                                    }
+                                    gpu_sync_solver(&mut gpu, &mut solver, final_need_regrets)?;
+                                    Ok(p2)
+                                }
+                                GpuRun::Stopped(_) => Ok(-1.0),
+                                GpuRun::Failed(e) => Err(e),
+                            }
+                        });
+                        match adapt_res {
+                            Ok(p2) => adapted_on_gpu = Some(p2),
+                            Err(e) => {
+                                // Restore regrets if baseline only synced strat so
+                                // the CPU fallback starts from the exact baseline.
+                                if !baseline_need_regrets {
+                                    let _ = gpu.sync_regrets(&mut solver);
+                                }
+                                drop(gpu);
+                                println!(
+                                    "report: GPU adaptation failed on {} ({e}); adapting on CPU",
+                                    solver.spot.config.board
+                                );
+                            }
+                        }
+                    }
+                    #[cfg(feature = "gpu")]
+                    let fallback = adapted_on_gpu;
+                    #[cfg(not(feature = "gpu"))]
+                    let fallback: Option<f64> = None;
+                    match fallback {
+                        Some(p2) => p2,
+                        None => {
+                            let (_, p2, _) = report_solve_with_sync(
+                                &mut solver,
+                                max_iterations / 2,
+                                target,
+                                stop,
+                                final_need_regrets,
+                                CardStart::default(),
+                            );
+                            p2
+                        }
+                    }
+                };
                 if pct2 < 0.0 {
                     // STOP mid-re-adapt: hero is half-adapted to the
                     // locked villain — discard this board too
@@ -3809,26 +4599,76 @@ fn solve_board(
                 }
                 adapt_pct = Some(pct2);
                 if v.trust.is_some() {
-                    // what the dial bought and cost on this board (CPU
-                    // traversals of the synced solve, a few seconds)
-                    if let Ok(r) = solver.trust_readout() {
+                    if let Some(r) = gpu_readout.or_else(|| solver.trust_readout().ok()) {
                         lock_summary["trust"] = serde_json::json!(r);
                     }
                 }
             }
             Err(e) => {
                 return Err(BoardErr::Failed(format!(
-                    "villain lock failed on {board}: {e}"
+                    "villain lock failed on {}: {e}",
+                    solver.spot.config.board
                 )))
             }
         }
-    }
+        (iters - clock, pct, engine)
+    } else {
+        // Ordinary reports only read average strategies (`strat`), never
+        // `regrets`, unless warm-starting a sweep or running WHY aside copies.
+        let need_regrets = carry.is_some() || need_final_regrets(false);
+        let (iters, pct, engine) = report_solve_with_sync(
+            &mut solver,
+            max_iterations,
+            target,
+            stop,
+            need_regrets,
+            card,
+        );
+        if pct < 0.0 {
+            // STOP arrived mid-solve (the -1 sentinel): the board is
+            // unconverged — discard it instead of recording a garbage row
+            return Err(BoardErr::Stopped);
+        }
+        (iters - clock, pct, engine)
+    };
+    Ok(BoardPlayed {
+        solver,
+        iterations: iters,
+        exploit_pct: pct,
+        adapt_exploit_pct: adapt_pct,
+        engine,
+        villain_lock: lock_summary,
+        seconds: seconds + t0.elapsed().as_secs_f64(),
+        _room,
+    })
+}
+
+/// The last step of `solve_board`: what the report keeps of the solve.
+fn board_read(
+    job: &BoardJob,
+    board: &str,
+    played: BoardPlayed,
+    carry: Option<&mut sweep::Carry>,
+) -> Result<BoardSolve, BoardErr> {
+    let BoardPlayed {
+        mut solver,
+        iterations: iters,
+        exploit_pct: pct,
+        adapt_exploit_pct,
+        engine,
+        villain_lock,
+        seconds,
+        _room,
+    } = played;
+    let (stop, max_iterations, target) = (job.stop, job.max_iterations, job.target);
+    let villain = job.villain;
+    let t0 = std::time::Instant::now();
     solver.ensure_symmetric();
     let view = solver.node_view(&[]).map_err(BoardErr::Failed)?;
-    let pot = spot.starting_pot;
+    let pot = job.spot.starting_pot;
     // SHARE SOLVES may give this flop's solve, as it is, to the pool (never
     // one against a villain: that is his play, not the solve of the spot)
-    if let (Some(share), None) = (share, villain) {
+    if let (Some(share), None) = (job.share, villain) {
         share::offer_solved(
             share,
             share::Finished {
@@ -3836,7 +4676,7 @@ fn solve_board(
                 view: Some(&view),
                 iterations: iters,
                 exploit_pct: pct,
-                seconds: bt0.elapsed().as_secs_f64(),
+                seconds: seconds + t0.elapsed().as_secs_f64(),
                 source: "report",
                 lab: None,
             },
@@ -3854,7 +4694,7 @@ fn solve_board(
         }
     }
     let (mut lines_secs, mut n_lines, mut why_secs) = (0.0, 0, 0.0);
-    if let Some(dir) = lines_dir {
+    if let Some(dir) = job.lines_dir {
         // every recorded node of this board, for any-node aggregation
         // (a few MB per board; the solve itself is never kept)
         let lt0 = std::time::Instant::now();
@@ -3862,7 +4702,7 @@ fn solve_board(
         lines_secs = lt0.elapsed().as_secs_f64();
         n_lines = lines.len();
         // the dial's blend of two villains is not one fixed strategy to explain
-        if why && villain.is_none_or(|v| v.trust.is_none()) {
+        if job.why && villain.is_none_or(|v| v.trust.is_none()) {
             let wt0 = std::time::Instant::now();
             // each player's first bet: the root, and the reply to a root check
             let mut spots = vec![(String::new(), Vec::new())];
@@ -3873,7 +4713,8 @@ fn solve_board(
                 ));
             }
             for (key, path) in spots {
-                match board_why(&solver, &path, max_iterations, target, stop) {
+                let card = job.batch.map(|(_, card)| card);
+                match board_why(&solver, &path, max_iterations, target, stop, card) {
                     Err(BoardErr::Stopped) => return Err(BoardErr::Stopped),
                     // no bet to explain here (a check-only node): nothing to keep
                     Err(BoardErr::Failed(_)) => {}
@@ -3891,11 +4732,16 @@ fn solve_board(
         std::fs::write(dir.join(format!("{board}.json")), text)
             .map_err(|e| BoardErr::Failed(format!("{board}: writing line summaries: {e}")))?;
     }
-    let seconds = bt0.elapsed().as_secs_f64();
+    let seconds = seconds + t0.elapsed().as_secs_f64();
+    if let (Some(c), None) = (carry, villain) {
+        // everything has been read from this solve: its regrets go to the
+        // next size of the board
+        c.leave(solver);
+    }
     Ok(BoardSolve {
         iterations: iters,
         exploit_pct: pct,
-        adapt_exploit_pct: adapt_pct,
+        adapt_exploit_pct,
         engine,
         seconds,
         lines_seconds: lines_secs,
@@ -3904,7 +4750,7 @@ fn solve_board(
         players,
         root: root_strat,
         vs_check,
-        villain_lock: lock_summary,
+        villain_lock,
     })
 }
 
@@ -3941,6 +4787,7 @@ fn board_why(
     max_iterations: u32,
     target: f64,
     stop: &AtomicBool,
+    card: Option<&pipeline::Card>,
 ) -> Result<solver::reasons::WhySummary, BoardErr> {
     let shown = solver
         .reasons_plan(path, None, None)
@@ -3951,7 +4798,12 @@ fn board_why(
             Ok(mut copy) => {
                 copy.play_sometimes(path, &[shown.base])
                     .map_err(BoardErr::Failed)?;
-                let (_, pct, _) = report_solve(&mut copy, max_iterations, target, stop);
+                // another board may be on the card: this one takes its turn
+                let mut solve_on = || report_solve(&mut copy, max_iterations, target, stop);
+                let (_, pct, _) = match card {
+                    Some(card) => card.alone(solve_on),
+                    None => solve_on(),
+                };
                 if pct < 0.0 {
                     return Err(BoardErr::Stopped);
                 }
@@ -3974,7 +4826,7 @@ fn board_why(
     let plan = side.as_ref().unwrap_or(&shown);
     let groups = from.story_groups(1 - plan.player);
     let mut acc = from.reasons_acc(plan, &groups).map_err(BoardErr::Failed)?;
-    let step = 4 * rayon::current_num_threads().max(1);
+    let step = plan.turn();
     let mut at = 0;
     while at < plan.len() {
         if stop.load(Ordering::Relaxed) {
@@ -4170,6 +5022,62 @@ fn report_solve(
     report_solve_watch(solver, max_iterations, target, stop, &|_, _| {})
 }
 
+/// Like `report_solve`, allowing callers that only read average strategies
+/// (ordinary reports without warm-start or WHY) to skip downloading regrets.
+fn report_solve_with_sync(
+    solver: &mut Solver,
+    max_iterations: u32,
+    target: f64,
+    stop: &AtomicBool,
+    sync_regrets: bool,
+    card: CardStart,
+) -> (u32, f64, &'static str) {
+    report_solve_inner(
+        solver,
+        max_iterations,
+        target,
+        stop,
+        &|_, _| {},
+        sync_regrets,
+        card,
+    )
+}
+
+/// What the graphics card's start of a solve needs from the processor, when
+/// it was worked out ahead ([`CardStart::of`]); empty, the start does it all.
+#[derive(Default)]
+struct CardStart {
+    #[cfg(feature = "gpu")]
+    ready: Option<solver::gpu::GpuReady>,
+}
+
+impl CardStart {
+    /// `usable`: there is a card to start on.
+    #[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
+    fn of(solver: &Solver, usable: bool) -> CardStart {
+        CardStart {
+            #[cfg(feature = "gpu")]
+            ready: usable
+                .then(|| solver::gpu::GpuReady::of_new(solver))
+                .flatten(),
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn go(self, solver: &Solver) -> Result<solver::gpu::GpuSolver, String> {
+        match self.ready {
+            Some(ready) => solver::gpu::GpuSolver::from_ready(solver, ready),
+            None => solver::gpu::GpuSolver::new(solver),
+        }
+    }
+}
+
+/// Memory (MB) a batch's solve holds beside its arenas: the tree, and about
+/// as much again for the lists the card walks it by.
+fn batch_tree_mb(spot: &Spot) -> f64 {
+    2.0 * spot.tree_bytes() as f64 / 1e6
+}
+
 /// How a solve on the graphics card went.
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 enum GpuRun {
@@ -4183,18 +5091,46 @@ enum GpuRun {
     Failed(String),
 }
 
-/// One solve on the graphics card and nowhere else, to `target` (% of the
-/// pot) or `max_iterations` more iterations. The solver holds the result
-/// only after `Done` or `Stopped`.
+/// Run an existing `GpuSolver` for up to `max_iterations` additional rounds or
+/// until exploitability reaches `target` (% pot), without syncing or dropping
+/// the device engine.
 #[cfg(feature = "gpu")]
-fn gpu_solve(
-    solver: &mut Solver,
+fn gpu_run_loop(
+    gpu: &mut solver::gpu::GpuSolver,
+    solver: &Solver,
+    base: u32,
     max_iterations: u32,
     target: f64,
     stop: &AtomicBool,
     seen: &dyn Fn(u32, f64),
 ) -> GpuRun {
-    gpu_solve_with_options(solver, max_iterations, target, None, stop, &|_| {}, seen)
+    let pot = solver.spot.tree.config.starting_pot;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return GpuRun::Stopped(gpu.iteration);
+        }
+        if let Err(e) = gpu.iterate() {
+            return GpuRun::Failed(format!("the card failed in the middle of the solve: {e}"));
+        }
+        // max_iterations is an ADDITIONAL iteration budget, just like the
+        // CPU path (adaptation starts at a nonzero base).
+        let it = gpu.iteration - base;
+        if it.is_multiple_of(20) || it >= max_iterations {
+            let e = match gpu.exploitability(solver) {
+                Ok(e) => e,
+                Err(e) => {
+                    return GpuRun::Failed(format!(
+                        "the card failed in the middle of the solve: {e}"
+                    ))
+                }
+            };
+            let pct = e / pot * 100.0;
+            seen(it, pct);
+            if pct <= target || it >= max_iterations {
+                return GpuRun::Done(gpu.iteration, pct);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -4229,7 +5165,6 @@ fn gpu_solve_with_options(
     }
     on_engine("gpu");
     let t0 = std::time::Instant::now();
-    let mut last_pct = f64::NAN;
     loop {
         if stop.load(Ordering::Relaxed) {
             let _ = gpu.sync_to_cpu(solver);
@@ -4238,12 +5173,10 @@ fn gpu_solve_with_options(
         if let Err(e) = gpu.iterate() {
             return GpuRun::Failed(format!("the card failed in the middle of the solve: {e}"));
         }
-        // max_iterations is an ADDITIONAL iteration budget, just like the
-        // CPU path (adaptation starts at a nonzero base).
         let it = gpu.iteration - base;
         let timed_out = max_seconds
             .is_some_and(|lim| lim.is_finite() && lim > 0.0 && t0.elapsed().as_secs_f64() >= lim);
-        if it % 20 == 0 || it >= max_iterations || timed_out {
+        if it.is_multiple_of(20) || it >= max_iterations || timed_out {
             let e = match gpu.exploitability(solver) {
                 Ok(e) => e,
                 Err(e) => {
@@ -4253,7 +5186,6 @@ fn gpu_solve_with_options(
                 }
             };
             let pct = e / pot * 100.0;
-            last_pct = pct;
             seen(it, pct);
             if pct <= target || it >= max_iterations {
                 return match gpu.sync_to_cpu(solver) {
@@ -4264,9 +5196,77 @@ fn gpu_solve_with_options(
                 };
             }
             if timed_out {
-                return GpuRun::TimedOut(gpu.iteration, last_pct);
+                return match gpu.sync_to_cpu(solver) {
+                    Ok(_) => GpuRun::TimedOut(gpu.iteration, pct),
+                    Err(e) => GpuRun::Failed(format!(
+                        "the result could not be read back from the card: {e}"
+                    )),
+                };
             }
         }
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_sync_solver(
+    gpu: &mut solver::gpu::GpuSolver,
+    solver: &mut Solver,
+    sync_regrets: bool,
+) -> Result<(), String> {
+    if sync_regrets {
+        gpu.sync_to_cpu(solver)
+    } else {
+        gpu.sync_strategy(solver)
+    }
+}
+
+/// One solve on the graphics card and nowhere else, to `target` (% of the
+/// pot) or `max_iterations` more iterations. The solver holds the result
+/// only after `Done` or `Stopped`.
+#[cfg(feature = "gpu")]
+fn gpu_solve(
+    solver: &mut Solver,
+    max_iterations: u32,
+    target: f64,
+    stop: &AtomicBool,
+    seen: &dyn Fn(u32, f64),
+    card: CardStart,
+) -> GpuRun {
+    gpu_solve_with_sync(solver, max_iterations, target, stop, seen, true, card)
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_solve_with_sync(
+    solver: &mut Solver,
+    max_iterations: u32,
+    target: f64,
+    stop: &AtomicBool,
+    seen: &dyn Fn(u32, f64),
+    sync_regrets: bool,
+    card: CardStart,
+) -> GpuRun {
+    if !gpu_enabled() {
+        return GpuRun::Failed("the graphics card is switched off (SOLVER_GPU=0)".into());
+    }
+    let base = solver.iteration;
+    // Both fresh and profile-adaptation solves can run on the GPU. New
+    // devices upload the current arenas and locks, preserving the baseline.
+    let mut gpu = match card.go(solver) {
+        Ok(gpu) => gpu,
+        Err(e) => return GpuRun::Failed(format!("it does not fit the card: {e}")),
+    };
+    match gpu_run_loop(&mut gpu, solver, base, max_iterations, target, stop, seen) {
+        GpuRun::Done(it, pct) | GpuRun::TimedOut(it, pct) => match gpu_sync_solver(&mut gpu, solver, sync_regrets) {
+            Ok(_) => GpuRun::Done(it, pct),
+            Err(e) => GpuRun::Failed(format!(
+                "the result could not be read back from the card: {e}"
+            )),
+        },
+        GpuRun::Stopped(it) => {
+            let _ = gpu_sync_solver(&mut gpu, solver, sync_regrets);
+            GpuRun::Stopped(it)
+        }
+        GpuRun::Failed(e) => GpuRun::Failed(e),
     }
 }
 
@@ -4277,6 +5277,7 @@ fn gpu_solve(
     _target: f64,
     _stop: &AtomicBool,
     _seen: &dyn Fn(u32, f64),
+    _card: CardStart,
 ) -> GpuRun {
     GpuRun::Failed("this GTOpen was built without the graphics card engine".into())
 }
@@ -4315,9 +5316,8 @@ fn report_solve_watch(
     stop: &AtomicBool,
     seen: &dyn Fn(u32, f64),
 ) -> (u32, f64, &'static str) {
-    let (iters, pct, engine, _) =
-        report_solve_watch_with_timeout(solver, max_iterations, target, None, stop, &|_| {}, seen);
-    (iters, pct, engine)
+    let card = CardStart::default();
+    report_solve_inner(solver, max_iterations, target, stop, seen, true, card)
 }
 
 /// Like `report_solve_watch`, with an optional per-solve timeout in seconds and
@@ -4332,8 +5332,6 @@ fn report_solve_watch_with_timeout(
     on_engine: &dyn Fn(&'static str),
     seen: &dyn Fn(u32, f64),
 ) -> (u32, f64, &'static str, bool) {
-    let pot = solver.spot.tree.config.starting_pot;
-    let base = solver.iteration;
     #[cfg(feature = "gpu")]
     if gpu_enabled() {
         match gpu_solve_with_options(
@@ -4348,6 +5346,40 @@ fn report_solve_watch_with_timeout(
             GpuRun::Done(iterations, pct) => return (iterations, pct, "gpu", false),
             GpuRun::Stopped(iterations) => return (iterations, -1.0, "gpu", false),
             GpuRun::TimedOut(iterations, pct) => return (iterations, pct, "gpu", true),
+            GpuRun::Failed(e) => println!(
+                "report: no GPU solve of {} ({e}); solving on CPU",
+                solver.spot.config.board
+            ),
+        }
+    }
+    on_engine("cpu");
+    report_solve_cpu_with_timeout(solver, max_iterations, target, max_seconds, stop, seen)
+}
+
+fn report_solve_inner(
+    solver: &mut Solver,
+    max_iterations: u32,
+    target: f64,
+    stop: &AtomicBool,
+    seen: &dyn Fn(u32, f64),
+    sync_regrets: bool,
+    card: CardStart,
+) -> (u32, f64, &'static str) {
+    #[cfg(not(feature = "gpu"))]
+    let _ = (sync_regrets, card);
+    #[cfg(feature = "gpu")]
+    if gpu_enabled() {
+        match gpu_solve_with_sync(
+            solver,
+            max_iterations,
+            target,
+            stop,
+            seen,
+            sync_regrets,
+            card,
+        ) {
+            GpuRun::Done(iterations, pct) | GpuRun::TimedOut(iterations, pct) => return (iterations, pct, "gpu"),
+            GpuRun::Stopped(iterations) => return (iterations, -1.0, "gpu"),
             // LOUD fallback: a report silently crawling on CPU because the
             // trees don't fit VRAM is the worst way to lose an afternoon
             GpuRun::Failed(e) => println!(
@@ -4356,7 +5388,31 @@ fn report_solve_watch_with_timeout(
             ),
         }
     }
-    on_engine("cpu");
+    report_solve_cpu(solver, max_iterations, target, stop, seen)
+}
+
+fn report_solve_cpu(
+    solver: &mut Solver,
+    max_iterations: u32,
+    target: f64,
+    stop: &AtomicBool,
+    seen: &dyn Fn(u32, f64),
+) -> (u32, f64, &'static str) {
+    let (it, pct, eng, _) =
+        report_solve_cpu_with_timeout(solver, max_iterations, target, None, stop, seen);
+    (it, pct, eng)
+}
+
+fn report_solve_cpu_with_timeout(
+    solver: &mut Solver,
+    max_iterations: u32,
+    target: f64,
+    max_seconds: Option<f64>,
+    stop: &AtomicBool,
+    seen: &dyn Fn(u32, f64),
+) -> (u32, f64, &'static str, bool) {
+    let pot = solver.spot.tree.config.starting_pot;
+    let base = solver.iteration;
     let t0 = std::time::Instant::now();
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -4366,7 +5422,7 @@ fn report_solve_watch_with_timeout(
         let it = solver.iteration - base;
         let timed_out = max_seconds
             .is_some_and(|lim| lim.is_finite() && lim > 0.0 && t0.elapsed().as_secs_f64() >= lim);
-        if it % 20 == 0 || it >= max_iterations || timed_out {
+        if it.is_multiple_of(20) || it >= max_iterations || timed_out {
             let pct = solver.exploitability() / pot * 100.0;
             seen(it, pct);
             if pct <= target || it >= max_iterations {
@@ -6405,6 +7461,14 @@ async fn main() {
         .route("/api/preflop/node", post(pf_node))
         .route("/api/preflop/action-evs", post(pf_action_evs))
         .route("/api/preflop/export", post(pf_export))
+        .route(
+            "/api/practice",
+            get(practice::rounds).post(practice::keep_round),
+        )
+        .route("/api/practice/deal", post(practice::deal))
+        .route("/api/practice/act", post(practice::act))
+        .route("/api/practice/why", post(practice::why))
+        .route("/api/practice/preflop", post(practice::preflop))
         .route("/api/hands", get(hands::list))
         .route("/api/hands/get", post(hands::get))
         // A session of a few thousand hands, each flop with its two ranges,
@@ -7390,5 +8454,170 @@ mod bind_addr_tests {
             let error = bind_addr(Some(host), 3737).unwrap_err();
             assert!(error.contains("is not an IP address"), "{host:?}: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod batch_storage_tests {
+    use super::*;
+
+    fn tiny_spot() -> Spot {
+        let req: SpotRequest = serde_json::from_value(serde_json::json!({
+            "board": "Ks7h2d3c4s",
+            "range_oop": "QQ,JJ,TT,99,AhKh,AsKs,87s,A5s",
+            "range_ip": "AA,KK,AQs,JTs,T9s,65s",
+            "starting_pot": 60.0,
+            "effective_stack": 300.0,
+            "oop": [
+                {"bet": "75", "raise": "100", "donk": ""},
+                {"bet": "75", "raise": "100", "donk": ""},
+                {"bet": "75", "raise": "100", "donk": ""}
+            ],
+            "ip": [
+                {"bet": "75", "raise": "100", "donk": ""},
+                {"bet": "75", "raise": "100", "donk": ""},
+                {"bet": "75", "raise": "100", "donk": ""}
+            ]
+        }))
+        .unwrap();
+        Spot::new(req.to_spot_config().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn env_override_controls_batch_storage_policy() {
+        assert_eq!(batch_storage_policy_from(None), StoragePolicy::Auto);
+        assert_eq!(batch_storage_policy_from(Some("auto")), StoragePolicy::Auto);
+        assert_eq!(
+            batch_storage_policy_from(Some("0")),
+            StoragePolicy::Fixed(Storage::F32)
+        );
+        assert_eq!(
+            batch_storage_policy_from(Some("1")),
+            StoragePolicy::Fixed(Storage::Compressed)
+        );
+    }
+
+    /// A card budget that takes any test spot.
+    const CARD: Option<f64> = Some(1e9);
+
+    #[test]
+    fn auto_picks_f32_on_the_card_when_it_fits_and_falls_back_to_compressed() {
+        let spot = tiny_spot();
+        let f32_mb = spot.arena_bytes_for(Storage::F32) as f64 / 1e6;
+        let comp_mb = spot.arena_bytes_for(Storage::Compressed) as f64 / 1e6;
+        let tree_mb = spot.tree_bytes() as f64 / 1e6;
+        assert!(f32_mb > comp_mb);
+
+        // Plenty of room: picks F32.
+        let (s, mb) = StoragePolicy::Auto
+            .choose(&spot, f32_mb + tree_mb + 1.0, 1.0, CARD)
+            .unwrap();
+        assert_eq!(s, Storage::F32);
+        assert!((mb - f32_mb).abs() < 1e-9);
+
+        // Enough for Compressed (and even 1x F32), but not 2x F32 (e.g. sweep/WHY):
+        // falls back cleanly to Compressed.
+        let tight_for_double = f32_mb * 1.5 + tree_mb;
+        let (s, mb) = StoragePolicy::Auto
+            .choose(&spot, tight_for_double, 2.0, CARD)
+            .unwrap();
+        assert_eq!(s, Storage::Compressed);
+        assert!((mb - comp_mb).abs() < 1e-9);
+
+        // Between comp_mb and f32_mb + tree_mb: Auto falls back to Compressed,
+        // whereas Fixed(F32) refuses rather than silently compressing.
+        let between = (comp_mb + f32_mb) * 0.5;
+        assert_eq!(
+            StoragePolicy::Auto
+                .choose(&spot, between, 1.0, CARD)
+                .unwrap()
+                .0,
+            Storage::Compressed
+        );
+        assert_eq!(
+            StoragePolicy::Fixed(Storage::F32)
+                .choose(&spot, between, 1.0, CARD)
+                .unwrap_err()
+                .0,
+            Storage::F32
+        );
+        assert_eq!(
+            StoragePolicy::Fixed(Storage::Compressed)
+                .choose(&spot, f32_mb * 10.0, 1.0, CARD)
+                .unwrap()
+                .0,
+            Storage::Compressed
+        );
+
+        // Without a usable card, or with one too small for the whole solve,
+        // the solve runs on the processor, where F32 is slower: Compressed.
+        let roomy = f32_mb * 10.0 + tree_mb;
+        assert_eq!(
+            StoragePolicy::Auto
+                .choose(&spot, roomy, 1.0, None)
+                .unwrap()
+                .0,
+            Storage::Compressed
+        );
+        let vram_mb = spot.vram_estimate_bytes() as f64 / 1e6;
+        assert_eq!(
+            StoragePolicy::Auto
+                .choose(&spot, roomy, 1.0, Some(vram_mb * 0.5))
+                .unwrap()
+                .0,
+            Storage::Compressed
+        );
+        // SOLVER_COMPRESS=0 still forces F32 without a card.
+        assert_eq!(
+            StoragePolicy::Fixed(Storage::F32)
+                .choose(&spot, roomy, 1.0, None)
+                .unwrap()
+                .0,
+            Storage::F32
+        );
+
+        // Below comp_mb: even Auto rejects.
+        assert_eq!(
+            StoragePolicy::Auto
+                .choose(&spot, comp_mb * 0.5, 1.0, CARD)
+                .unwrap_err()
+                .0,
+            Storage::Compressed
+        );
+    }
+
+    #[test]
+    fn f32_headroom_factor_accounts_for_working_copies() {
+        let stats: solver::query::PostflopStats = serde_json::from_value(serde_json::json!({
+            "cbet": [70.0, 60.0, 50.0],
+            "fold_to_bet": [50.0, 50.0, 50.0],
+            "raise_bet": 10.0,
+            "donk": 5.0,
+            "bet_size": "min"
+        }))
+        .unwrap();
+        let villain = ReportVillain {
+            player: 1,
+            name: "V".into(),
+            stats: stats.clone(),
+            aggressor: Some(1),
+            pot_type: None,
+            trust: None,
+        };
+        let trusted = ReportVillain {
+            trust: Some(0.5),
+            ..villain.clone()
+        };
+
+        assert_eq!(report_f32_factor(None, false, false), 1.0);
+        assert_eq!(report_f32_factor(Some(&villain), false, false), 1.0);
+        assert_eq!(report_f32_factor(Some(&trusted), false, false), 1.5);
+        assert_eq!(report_f32_factor(None, true, false), 2.0);
+        assert_eq!(report_f32_factor(Some(&villain), true, false), 2.0);
+        // Trust skips WHY aside forks, so only free_arenas needs headroom.
+        assert_eq!(report_f32_factor(Some(&trusted), true, false), 1.5);
+        assert_eq!(report_f32_factor(None, false, true), 2.0);
+        assert_eq!(report_f32_factor(Some(&villain), false, true), 2.5);
+        assert_eq!(report_f32_factor(Some(&trusted), false, true), 3.0);
     }
 }

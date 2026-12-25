@@ -46,6 +46,7 @@ fn dataset_contexts_replace_position_prior_and_preserve_measured_hands() {
         })
         .collect();
     stats.dataset = Some(DatasetModel {
+        raise_tilts: Default::default(),
         contextual_reraise: None,
         site: "Test".into(),
         min_players: 5,
@@ -362,6 +363,8 @@ fn hu_push_fold_config(stack: f64) -> PreflopConfig {
         bb_ante: 0.0,
         splash: 0.0,
         leaf_net: None,
+        leaf_net_3p: None,
+        leaf_net_icm: None,
         card_removal: false,
         limper_extra: 0.0,
         caller_extra: 0.0,
@@ -555,6 +558,8 @@ fn six_max_limp_tree_sanity() {
         bb_ante: 0.0,
         splash: 0.0,
         leaf_net: None,
+        leaf_net_3p: None,
+        leaf_net_icm: None,
         card_removal: false,
         limper_extra: 0.0,
         caller_extra: 0.0,
@@ -696,6 +701,8 @@ fn hu_limp_config() -> PreflopConfig {
         bb_ante: 0.0,
         splash: 0.0,
         leaf_net: None,
+        leaf_net_3p: None,
+        leaf_net_icm: None,
         card_removal: false,
         limper_extra: 0.0,
         caller_extra: 0.0,
@@ -868,11 +875,11 @@ fn omc_raises_get_respect() {
     pol.raise[aa] = 1.0;
     pol.raise[kk] = 1.0;
     // limps all pairs below KK and strong suited stuff; folds the rest
-    for h in 0..NUM_CLASSES {
+    for (h, call) in pol.call.iter_mut().enumerate() {
         if h != aa && h != kk {
             let (hi, lo, suited) = solver::preflop::equity::class_parts(h);
             if hi == lo || (suited && hi >= 8) {
-                pol.call[h] = 1.0;
+                *call = 1.0;
             }
         }
     }
@@ -934,10 +941,10 @@ fn whale_bleeds_and_gets_exploited() {
     let base_ev_sb = base.evs()[0];
 
     let mut s = legacy_solver(hu_limp_config(), eq).unwrap();
-    let mut buckets: Vec<Option<BucketPolicy>> = vec![None; NUM_BUCKETS];
-    for b in 0..NUM_BUCKETS {
-        buckets[b] = Some(flat_policy(1.0, 0.0)); // never folds, never raises
-    }
+    // never folds, never raises
+    let buckets: Vec<Option<BucketPolicy>> = (0..NUM_BUCKETS)
+        .map(|_| Some(flat_policy(1.0, 0.0)))
+        .collect();
     s.set_table(
         vec![false, false],
         vec![
@@ -1135,6 +1142,8 @@ fn unreached_bucket_falls_back_to_card_appeal() {
         bb_ante: 0.0,
         splash: 0.0,
         leaf_net: None,
+        leaf_net_3p: None,
+        leaf_net_icm: None,
         card_removal: false,
         limper_extra: 0.0,
         caller_extra: 0.0,
@@ -1546,10 +1555,10 @@ fn fully_ruled_frozen_seat_allowed_as_hero() {
     for _ in 0..200 {
         s.iterate();
     }
-    let mut buckets: Vec<Option<BucketPolicy>> = vec![None; NUM_BUCKETS];
-    for b in 0..NUM_BUCKETS {
-        buckets[b] = Some(flat_policy(1.0, 0.0)); // never folds, never raises
-    }
+    // never folds, never raises
+    let buckets: Vec<Option<BucketPolicy>> = (0..NUM_BUCKETS)
+        .map(|_| Some(flat_policy(1.0, 0.0)))
+        .collect();
     s.set_table(
         vec![true, false],
         vec![
@@ -1599,10 +1608,10 @@ fn hero_on_ruled_seat_learns_free_exploit() {
     for _ in 0..200 {
         s.iterate();
     }
-    let mut buckets: Vec<Option<BucketPolicy>> = vec![None; NUM_BUCKETS];
-    for b in 0..NUM_BUCKETS {
-        buckets[b] = Some(flat_policy(1.0, 0.0)); // never folds, never raises
-    }
+    // never folds, never raises
+    let buckets: Vec<Option<BucketPolicy>> = (0..NUM_BUCKETS)
+        .map(|_| Some(flat_policy(1.0, 0.0)))
+        .collect();
     s.set_table(
         vec![false, false],
         vec![
@@ -1982,6 +1991,8 @@ fn call_only_seat_never_raises() {
         bb_ante: 0.0,
         splash: 0.0,
         leaf_net: None,
+        leaf_net_3p: None,
+        leaf_net_icm: None,
         card_removal: false,
         limper_extra: 0.0,
         caller_extra: 0.0,
@@ -2064,6 +2075,8 @@ fn per_seat_size_menus() {
         bb_ante: 0.0,
         splash: 0.0,
         leaf_net: None,
+        leaf_net_3p: None,
+        leaf_net_icm: None,
         card_removal: false,
         limper_extra: 0.0,
         caller_extra: 0.0,
@@ -2144,6 +2157,8 @@ fn banded_vs_raise_tightens_vs_big_opens() {
         bb_ante: 0.0,
         splash: 0.0,
         leaf_net: None,
+        leaf_net_3p: None,
+        leaf_net_icm: None,
         card_removal: false,
         limper_extra: 0.0,
         caller_extra: 0.0,
@@ -2811,6 +2826,8 @@ fn cold_vs_3bet_is_gated_by_the_3betting_hands() {
         bb_ante: 0.0,
         splash: 0.0,
         leaf_net: None,
+        leaf_net_3p: None,
+        leaf_net_icm: None,
         card_removal: false,
         limper_extra: 0.0,
         caller_extra: 0.0,
@@ -2932,6 +2949,8 @@ fn six_max_cfg() -> PreflopConfig {
         bb_ante: 0.0,
         splash: 0.0,
         leaf_net: None,
+        leaf_net_3p: None,
+        leaf_net_icm: None,
         card_removal: false,
         limper_extra: 0.0,
         caller_extra: 0.0,
@@ -3316,6 +3335,7 @@ fn adaptive_profiles_learn_large_responses_and_preserve_locks() {
     let mut p = profile_with(BUCKET_VS_RAISE, flat_policy(1.0, 0.0), "station");
     p.buckets = vec![Some(flat_policy(1.0, 0.0)); NUM_BUCKETS];
     p.response = Some(ProfileResponse {
+        raise_tilts: Default::default(),
         contextual_reraise: None,
         limp_unopened: None,
         adaptive_from: Some(0.25),
@@ -3393,6 +3413,7 @@ fn adaptive_gap_respects_fixed_actions_instead_of_reporting_their_bleed() {
     let mut s = legacy_solver(hu_push_fold_config(10.0), table()).unwrap();
     let mut p = profile_with(BUCKET_UNOPENED, flat_policy(0.0, 0.0), "fold first in");
     p.response = Some(ProfileResponse {
+        raise_tilts: Default::default(),
         contextual_reraise: None,
         limp_unopened: None,
         adaptive_from: Some(0.25),
@@ -3571,4 +3592,114 @@ fn hu_leaf_values_price_a_flop_like_the_terminal_model() {
     // the solver is unchanged afterwards
     assert_eq!(s.cfg.stack, 100.0);
     assert_eq!(s.cfg.rake_pct, 0.0);
+}
+
+/// A measured correction moves the answer to a raise with the raiser's seat
+/// and the size; a profile without one answers every raiser alike.
+#[test]
+fn raise_tilts_tell_raisers_and_sizes_apart() {
+    use solver::preflop::{dataset::TILT_LEN, BucketPolicy, ProfileResponse, SeatProfile};
+    let mut cfg = hu_push_fold_config(40.0);
+    cfg.positions = ["CO", "BTN", "SB", "BB"].map(String::from).to_vec();
+    cfg.posts = vec![0.0, 0.0, 0.5, 1.0];
+    cfg.open_raises = vec![2.0, 8.0];
+    cfg.add_allin = false;
+    let mut s = legacy_solver(cfg, table()).unwrap();
+    s.iterate();
+    let answer = BucketPolicy {
+        raise_multiples: vec![],
+        raise_sizes: vec![],
+        call: vec![0.4; 169],
+        raise: vec![0.0; 169],
+        jam: vec![0.0; 169],
+        raise_size: "max".into(),
+    };
+    let mut t = vec![0f32; TILT_LEN];
+    let at = |context: usize, action: usize| context * 5 * 4 + action;
+    t[at(2, 0)] = 1.0; // against the cutoff: fold more
+    t[at(11, 0)] = 2.0; // against more than 5 bb: fold a lot more
+    let profile = |tilts: &[(&str, Vec<f32>)]| SeatProfile {
+        name: "tilted".into(),
+        buckets: vec![None, None, Some(answer.clone()), None, None],
+        vs_raise_bands: None,
+        postflop: None,
+        limp_defense: None,
+        response: Some(ProfileResponse {
+            raise_tilts: tilts
+                .iter()
+                .map(|(k, t)| (k.to_string(), t.clone()))
+                .collect(),
+            ..Default::default()
+        }),
+    };
+    // the big blind's share of folds after these seats act
+    let folds = |s: &PreflopSolver, plays: &[&str]| -> f32 {
+        let mut path = vec![];
+        for want in plays {
+            let v = s.node_view(&path).unwrap();
+            let i = v
+                .actions
+                .iter()
+                .position(|a| a.label.to_lowercase().contains(want))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no {want} in {:?}",
+                        v.actions.iter().map(|a| &a.label).collect::<Vec<_>>()
+                    )
+                });
+            path.push(i);
+        }
+        let v = s.node_view(&path).unwrap();
+        assert_eq!(v.actor, Some(3));
+        let i = v.actions.iter().position(|a| a.kind == "fold").unwrap();
+        v.strategy.unwrap()[i * 169 + 50]
+    };
+    let co = ["raise 2", "fold", "fold"];
+    let btn = ["fold", "raise 2", "fold"];
+    let big = ["fold", "raise 8", "fold"];
+    s.set_table(vec![false; 4], vec![None, None, None, Some(profile(&[]))])
+        .unwrap();
+    for line in [&co, &btn, &big] {
+        assert!((folds(&s, line) - 0.6).abs() < 1e-5);
+    }
+    s.set_table(
+        vec![false; 4],
+        vec![None, None, None, Some(profile(&[("raise", t.clone())]))],
+    )
+    .unwrap();
+    let odds = |k: f32| 0.6 * k.exp() / (0.6 * k.exp() + 0.4);
+    assert!((folds(&s, &btn) - 0.6).abs() < 1e-4);
+    assert!((folds(&s, &co) - odds(1.0)).abs() < 1e-4);
+    assert!((folds(&s, &big) - odds(2.0)).abs() < 1e-4);
+    assert!(s
+        .set_table(
+            vec![false; 4],
+            vec![None, None, None, Some(profile(&[("raise", vec![0.0; 3])]))],
+        )
+        .is_err());
+    // a measured model hands its corrections to the profile made from it
+    s.set_table(vec![false; 4], vec![None; 4]).unwrap();
+    s.iterate();
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../cache/archetypes.json");
+    let shipped: Vec<solver::preflop::Archetype> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut stats = shipped
+        .into_iter()
+        .map(|m| m.stats)
+        .find(|s| s.dataset.is_some())
+        .expect("a shipped model with measured ranges");
+    stats
+        .dataset
+        .as_mut()
+        .unwrap()
+        .raise_tilts
+        .insert("raise".into(), t);
+    let made = |stats: &solver::preflop::HudStats| {
+        let (p, _) = s.generate_profile(3, stats, "measured").unwrap();
+        p.response.unwrap().raise_tilts.len()
+    };
+    assert_eq!(made(&stats), 1);
+    // ... but not to a what-if where every raise is a jam
+    stats.raise_size = "jam".into();
+    assert_eq!(made(&stats), 0);
 }

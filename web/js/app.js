@@ -11,6 +11,8 @@ import { exportPublicationLabel } from './preflop_preview.js';
 import { findLabExport, labBrowseContext } from './lab_context.js';
 import { initReports } from './reports.js';
 import { initMyHands } from './my_hands.js';
+import { initPractice } from './practice.js';
+import { browsePath, browseCell, roomFor } from './hand_check.js';
 import { initBrowseBestSize } from './best_size.js';
 import { initTrust } from './trust.js';
 import { allinThresholdPercent, allinThresholdRequest } from './threshold.js';
@@ -90,8 +92,12 @@ try { tabBeforeRefresh = sessionStorage.getItem(TAB_STORE); } catch { /* storage
 let tabShown = false;
 function showTab(name) {
   tabShown = true;
+  const was = document.querySelector('.tab.active')?.dataset.tab;
   try { sessionStorage.setItem(TAB_STORE, name); } catch { /* storage off */ }
   tabs.forEach(t => t.classList.toggle('active', t.dataset.tab === name));
+  // a phone has the tabs on one line that slides: keep the open one in view
+  const strip = $('tabs'), on = strip.querySelector('.tab.active');
+  if (on && strip.scrollWidth > strip.clientWidth) strip.scrollLeft = on.offsetLeft - strip.offsetLeft - 40;
   document.querySelectorAll('.view').forEach(v =>
     v.classList.toggle('active', v.id === `view-${name}`));
   $('spot-strip').classList.toggle('hidden', !STRIP_TABS.has(name));
@@ -101,6 +107,8 @@ function showTab(name) {
   if (name === 'browse' && state.built) browser.refresh();
   if (name === 'setup') drawChart(chartHistory); // canvas can't size/draw while hidden
   if (name === 'hands') myHands.show();
+  if (name === 'practice') practice.show();
+  else if (was === 'practice') practice.hide();
   renderStrip();
 }
 tabs.forEach(t => t.addEventListener('click', () => showTab(t.dataset.tab)));
@@ -133,7 +141,7 @@ const STRIP_TABS = new Set(['setup', 'browse', 'reports']);
 // ---------------------------------------------------------------------------
 
 // Tournament payouts (ICM) for the spot, under Pot & stack.
-const postflopIcm = createPostflopIcm(document.querySelector('#panel-money .field-grid'), { seats: 2 });
+const postflopIcm = createPostflopIcm(document.querySelector('#panel-money .field-grid'), { seats: 2, seatNames: () => seatNames() });
 
 /** Range tabs: 0 and 1 are the two-player ranges (OOP, IP), 2 to 4 the
  *  three-player ones in the order they act. Each count keeps its own. */
@@ -183,6 +191,7 @@ function syncSeatNames() {
     const tab = document.querySelector(`.rtab[data-player="${THREE_SLOT + i}"]`);
     if (tab && tab.textContent !== name) tab.textContent = name;
   });
+  postflopIcm.showNames();
 }
 for (let i = 0; i < 3; i++) $(`cfg-seat-${i}`).addEventListener('input', syncSeatNames);
 
@@ -1217,7 +1226,7 @@ window.addEventListener('mouseup', scheduleSessionRefresh);
 /** Build the tree from SETUP. Resolves true when the build landed — shared by
  *  the BUILD TREE button, SOLVE's auto-rebuild on a changed SETUP, and the
  *  reports' OPEN IN BROWSE build-then-solve. */
-async function buildTree({ trigger = 'auto' } = {}) {
+async function buildTree({ trigger = 'auto', quiet = false, sure = false } = {}) {
   if (!await commitRange()) return false;
   if (state.building) return false;
   await positionsReady; // whether the request may carry the position names
@@ -1239,14 +1248,14 @@ async function buildTree({ trigger = 'auto' } = {}) {
   // node locks live only in the session: a new tree throws them away, saved
   // solve or not, so every discard question names them. Editing a field never
   // raises a modal on its own (the run line carries it).
-  const locks = state.built ? await api.locks().catch(() => []) : [];
+  const locks = state.built && !sure ? await api.locks().catch(() => []) : [];
   const lockNote = locks.length
     ? ` It also throws away your ${locks.length} locked decision${locks.length > 1 ? 's' : ''}.` : '';
-  if (state.running &&
+  if (!sure && state.running &&
       !confirm(`A solve is RUNNING. Building a new tree stops and discards it.${lockNote} Continue?`)) {
     return false;
   }
-  if (state.solved && !state.saved &&
+  if (!sure && state.solved && !state.saved &&
       !confirm(`The current solve has not been saved. Building a new tree discards it.${lockNote} Continue?`)) {
     return false;
   }
@@ -1271,6 +1280,7 @@ async function buildTree({ trigger = 'auto' } = {}) {
   try {
     const info = await api.buildSpot(cfg);
     clearError();
+    state.treeInfo = info;
     state.built = true;
     state.running = false; // the server reset its session to "ready"
     state.builtFingerprint = spotFingerprint(cfg); // what the tree now solves
@@ -1297,12 +1307,12 @@ async function buildTree({ trigger = 'auto' } = {}) {
     // solve nothing polls any more, so they kept describing the previous solve
     state.building = false;
     syncGpuMemoryUi(info, cfg);
-    if (shouldAutoOpenGpuModal({ trigger, threeWay: three, treeInfo: info })) {
+    if (!quiet && shouldAutoOpenGpuModal({ trigger, threeWay: three, treeInfo: info })) {
       gpuMemModal.open(info.gpu_memory, { spotLabel: cfg.board || '' });
     }
     refreshSession();
     pollStatus();
-    toast('tree built');
+    if (!quiet) toast('tree built');
     // building used to jump to the Solve tab; SOLVE is now on this page, so
     // only make sure it is in view (and leave Browse or Reports alone)
     if ($('view-setup').classList.contains('active')) {
@@ -1322,10 +1332,10 @@ async function buildTree({ trigger = 'auto' } = {}) {
     state.builtSpot = prevBuiltSpot;
     state.builtFingerprint = prevFingerprint;
     state.building = false;
-    reportError(e, () => buildTree({ trigger }));
+    if (!quiet) reportError(e, () => buildTree({ trigger }));
     refreshSession();
     pollStatus(); // resync pill + header solve bar with the surviving session
-    return false;
+    return quiet ? null : false;
   } finally {
     $('btn-build').disabled = false;
     $('btn-build').textContent = 'BUILD TREE';
@@ -1361,7 +1371,6 @@ async function startSolve(isResolve = false) {
       max_iterations: 1000000,
       max_seconds: +($('run-timeout')?.value || 3000),
       target_exploit_pct: +$('run-target').value,
-      check_every: 10,
       // read by a three-player solve only (the Advanced opener)
       engine: $('run-engine').value,
       algorithm: $('run-algo').value,
@@ -1432,15 +1441,38 @@ function updateIps(st) {
 
 // What a running My Hands check says in the top bar ('' when none runs).
 let handsBusy = () => '';
+// A status read sent before a solve starts (after BUILD, a lock edit, STOP
+// or the page-load poll) can come back after the solve's startPolling(). It
+// still describes the old session, so it must not mark the new run done or
+// stop its polling. Each startPolling() opens a new generation, and replies
+// from an older one are dropped. The next read is scheduled only after the
+// last one came back, so at most one is in flight.
+let statusPollEpoch = 0;
+function stopPolling(epoch) {
+  if (epoch !== statusPollEpoch) return;
+  if (state.polling !== null) clearTimeout(state.polling);
+  state.polling = null;
+  statusPollEpoch++;
+}
 function startPolling() {
-  if (state.polling) clearInterval(state.polling);
-  state.polling = setInterval(pollStatus, 1000);
-  pollStatus();
+  if (state.polling !== null) clearTimeout(state.polling);
+  const epoch = ++statusPollEpoch;
+  const tick = async () => {
+    // finally: a read whose handling threw must not end the chain (with
+    // setInterval the next read came anyway)
+    try { await pollStatus(epoch); } finally {
+      if (epoch === statusPollEpoch && state.polling !== null) {
+        state.polling = setTimeout(tick, 1000);
+      }
+    }
+  };
+  state.polling = setTimeout(tick, 0);
 }
 
-async function pollStatus() {
+async function pollStatus(epoch = statusPollEpoch) {
   let st;
   try { st = await api.status(); } catch { return; }
+  if (epoch !== statusPollEpoch) return;
   state.status = st;
   if (st.state !== 'running') state.stopping = false;
   const pill = $('status-pill');
@@ -1494,10 +1526,7 @@ async function pollStatus() {
     solveErrorShown = st.error;
     reportError(new Error(st.error), null, 'solve');
   }
-  if (st.state === 'error' && state.polling) {
-    clearInterval(state.polling);
-    state.polling = null;
-  }
+  if (st.state === 'error' && state.polling !== null) stopPolling(epoch);
   // solve completion: toast once per run, and refresh an open Browse view so
   // the lock → re-solve → inspect loop shows the adapted strategies (the view
   // renders from a cached node payload until refreshed)
@@ -1507,10 +1536,7 @@ async function pollStatus() {
       toast(`solve ${st.state} — exploitability ${st.exploit_pct.toFixed(3)}% pot${st.fit_note ? ` · ${st.fit_note}` : ''}`);
       if ($('view-browse').classList.contains('active')) browser.refresh();
     }
-    if (state.polling && st.state !== 'running') {
-      clearInterval(state.polling);
-      state.polling = null;
-    }
+    if (state.polling !== null) stopPolling(epoch);
   }
   // first poll after the page loads: the page opens on the Preflop Lab
   // unless this is a refresh (then the tab it was on) or a link to a Browse
@@ -2577,7 +2603,6 @@ const trustDial = initTrust($('trust-panel'), {
       max_iterations: 1000000,
       max_seconds: +($('run-timeout')?.value || 3000),
       target_exploit_pct: +$('run-target').value,
-      check_every: 10,
       sweep: [],
     });
     state.solved = false;
@@ -2715,12 +2740,11 @@ initPreflopLab({
 // Flop reports
 // ---------------------------------------------------------------------------
 
-/** Apply a report's spot + a chosen board into SETUP, then build and solve.
- *  `steps` is where Browse lands: action indices up to the first card, or a
- *  whole Browse path (My Hands). `pin` = `{ player, cell }` also picks a hand
- *  in that player's grid. */
-async function openReportSpot(spot, board, steps = [], pin = null) {
-  setSetupPlayers(2); // reports are two-player spots
+// A spot (a report's, or a hand's from My Hands) and a board put into SETUP.
+// `ranges: false` leaves the range editor alone (the same spot again with
+// other sizes).
+async function applySpot(spot, board, { ranges = true } = {}) {
+  setSetupPlayers(2); // reports and hands are two-player spots
   setPositionFields(spot.positions);
   $('cfg-pot').value = spot.starting_pot;
   $('cfg-stack').value = spot.effective_stack;
@@ -2728,6 +2752,8 @@ async function openReportSpot(spot, board, steps = [], pin = null) {
   $('cfg-rakecap').value = spot.rake_cap;
   $('cfg-allinthr').value = allinThresholdPercent(spot.allin_threshold);
   $('cfg-addallin').checked = spot.add_allin;
+  // its payouts, or none: the last spot's must not stay in the form either
+  postflopIcm.set(spot.icm || null);
   state.board = board.match(/.{2}/g) || [];
   renderBoardInput(); renderDeckPicker();
   for (const who of ['oop', 'ip']) {
@@ -2739,13 +2765,20 @@ async function openReportSpot(spot, board, steps = [], pin = null) {
       }
     });
   }
+  if (!ranges) return;
   editor.setPlayer(1);
   await editor.setWeightsFromText(spot.range_ip);
   editor.setPlayer(0);
   await editor.setWeightsFromText(spot.range_oop);
+}
+
+/** Apply a report's spot + a chosen board into SETUP, then build and solve.
+ *  `steps` is where Browse lands: action indices up to the first card. */
+async function openReportSpot(spot, board, steps = []) {
+  await applySpot(spot, board);
   showTab('setup');
   refreshSession();
-  toast(`${pin ? 'hand' : 'report spot'} loaded on ${board} — building…`);
+  toast(`report spot loaded on ${board} — building…`);
   // await the build directly (polling a client flag raced against in-flight
   // builds), then solve, then land in Browse
   if (!await buildTree()) return;
@@ -2753,7 +2786,36 @@ async function openReportSpot(spot, board, steps = [], pin = null) {
   // land at the report's line on this flop (its action steps up to the
   // first card; the tree is browsable mid-solve)
   if (steps.length) browser.path = steps.map(i => (typeof i === 'number' ? { type: 'action', index: i } : i));
-  if (pin) { browser.player = pin.player; browser.selectedCell = pin.cell; }
+  showTab('browse');
+}
+
+/** A hand of My Hands into SETUP, built, solved and open in Browse at one of
+ *  its decisions with the user's cards picked. `spot` is the hand's flop as
+ *  the check solved it; `menus` are wider Bet sizing for it, widest first
+ *  (`browseMenus`): the first one the machine has room for is kept, and with
+ *  room for none the check's own sizes. `steps` are the hand's own steps to
+ *  the decision, found again in the tree that was built (`browsePath`). */
+async function openHandSpot({ spot, board, menus = [], steps = [], player, cell }) {
+  const tries = [...menus.map(m => ({ ...spot, ...m })), spot];
+  showTab('setup');
+  toast(`hand loaded on ${board} — building…`);
+  let built = false;
+  for (let i = 0; i < tries.length && !built; i++) {
+    await applySpot(tries[i], board, { ranges: i === 0 });
+    refreshSession();
+    const last = i === tries.length - 1;
+    // a wider tree the server refuses (not enough memory) is no error: the
+    // next one down is tried; only the first build asks before it discards
+    const ok = await buildTree({ quiet: !last, sure: i > 0 });
+    if (ok === false) return;
+    built = ok && (last || roomFor(state.treeInfo));
+  }
+  // the hand's line in this tree, read before the solve takes the machine
+  const path = await browsePath(steps, p => api.node(p));
+  startSolve();
+  browser.path = path;
+  browser.player = player;
+  browser.selectedCell = cell;
   showTab('browse');
 }
 
@@ -2790,15 +2852,29 @@ const myHands = initMyHands({
   els: {
     drop: $('mh-drop'), file: $('mh-file'), addNote: $('mh-add-note'),
     sessions: $('mh-sessions'), count: $('mh-count'), main: $('mh-main'),
+    live: $('mh-live'), liveOpen: $('mh-live-open'),
   },
   toast,
   // a hand's flop, solved again in Browse at one of its decisions
-  openHand: ({ spot, board, path, player, cell }) => openReportSpot(spot, board, path, { player, cell }),
+  openHand: openHandSpot,
   // an older server refuses a job that names its Lab export
   namesLab: () => serverShares,
 });
 handsBusy = myHands.busy;
 $('status-pill').addEventListener('click', () => { if (handsBusy()) showTab('hands'); });
+// PRACTICE: hands dealt again from the user's leaks and the open solves
+const practice = initPractice({
+  el: $('practice'),
+  toast,
+  openInMyHands: (session, id, k) => { showTab('hands'); myHands.openAt(session, id, k); },
+  openLine: (path, player, hand) => {
+    browser.path = path;
+    browser.player = player;
+    browser.selectedCell = browseCell(hand);
+    showTab('browse');
+  },
+  goTab: showTab,
+});
 // Browse's TURN REPORT / RIVER REPORT button at the card picker
 browser.onStreetReport = path => { showTab('reports'); reports.buildStreetReport(path); };
 
@@ -2856,8 +2932,7 @@ try {
     setPositionFields(held2.positions);
   }
   refreshSession();
-  // initial status poll
-  pollStatus();
+  // initial status poll (startPolling reads at once)
   startPolling();
 })();
 

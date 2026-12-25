@@ -1,7 +1,7 @@
 // My Hands, the reader (web/js/hand_history.js): a site's text to plain hands.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { amount, readCard, splitHands, readHand, readHistory, stakesLabel, gameOf, usualBb } from '../web/js/hand_history.js';
+import { amount, readCard, splitHands, readHand, readHistory, stakesLabel, sessionLabel, gameOf, usualBb } from '../web/js/hand_history.js';
 
 assert.equal(amount('$1,250.50'), 1250.5);
 assert.equal(amount('₮0.25'), 0.25);
@@ -67,9 +67,66 @@ assert.equal(limped.pre.filter(s => s.a === 'call').length, 4);
 assert.equal(limped.pre.at(-1).a, 'check');
 assert.equal(limped.flop.length, 7);
 
-// ----- hand 5: a tournament hand is listed but not checked -----
-assert.equal(tourney.odd, 'a tournament hand');
+// ----- hand 5: a tournament hand reads like any other, and says it is one -----
+assert.equal(tourney.odd, null);
+assert.equal(tourney.tour, '77');
+assert.equal(river.tour, undefined);
 assert.equal(tourney.n, 3);
+
+// ----- a file of tournament hands -----
+{
+  const file = readFileSync(new URL('./fixtures/hands_tournament.txt', import.meta.url), 'utf8');
+  const read = readHistory(file);
+  assert.equal(read.skipped, 0);
+  const [full, gg, ko, hunters] = read.hands;
+  // a player who sits out is dealt in, posts and folds: six players, not five
+  assert.equal(full.odd, null);
+  assert.equal(full.tour, '345');
+  assert.equal(full.n, 6);
+  assert.equal(full.bb, 100);
+  assert.equal(full.ante, 0.12);
+  assert.deepEqual(full.seats.map(s => s.stack), [20.12, 25.12, 19.12, 21.12, 8.12, 22.62]);
+  assert.equal(full.seats[full.hero].pos, 'BTN');
+  assert.equal(full.river.at(-1).a, 'call');
+  // the other way of writing a level: "Level12(1,250/2,500)"
+  assert.equal(gg.odd, null);
+  assert.equal(gg.bb, 2500);
+  assert.equal(gg.ante, 0.12);
+  assert.equal(gg.seats[gg.hero].stack, 12.12);
+  // a knockout says so: by its seat lines, its buy-in or its name. The bounties
+  // are kept in starting bounties, in the order the players act
+  for (const h of [ko, hunters]) {
+    assert.equal(h.odd, null);
+    assert.equal(h.ko, 'ko');
+    assert.equal(h.n, 3);
+    assert.equal(h.cards.length, 2);
+  }
+  assert.deepEqual(ko.seats.map(s => s.pos), ['BTN', 'SB', 'BB']);
+  assert.deepEqual(ko.heads, [1, 1, 1.5]);
+  // GGPoker writes no bounties at all, and a file without the buy-in's three
+  // parts does not say what they started at
+  assert.equal(hunters.heads, undefined);
+  const seatsOnly = readHistory(file.replace('$4.60+$4.60+$0.80', '$9.20+$0.80')).hands[2];
+  assert.equal(seatsOnly.ko, 'ko');
+  assert.equal(seatsOnly.heads, undefined);
+  const buyInOnly = readHistory(file.replace(/, \$[\d.]+ bounty/g, '')).hands[2];
+  assert.equal(buyInOnly.ko, 'ko');
+  assert.equal(buyInOnly.heads, undefined);
+  assert.equal(readHistory(file.replace('Bounty Hunters', 'Mystery Bounty')).hands[3].ko, 'mystery');
+  // big buy-ins: a comma is not a decimal point, and whole dollars have none
+  const high = readHistory(file.replace('$4.60+$4.60+$0.80', '$1,000+$1,000+$100').replace('$6.90 bounty', '$2,250.50 bounty').replaceAll('$4.60 bounty', '$1,000 bounty')).hands[2];
+  assert.deepEqual(high.heads, [1, 1, 2.2505]);
+  assert.equal(full.ko, undefined);
+  assert.equal(full.heads, undefined);
+  // in a cash game a player who sits out is not in the hand
+  const cash = readHistory(file.replace(/Tournament #345, \S+ USD /, '').replace('Level IV (50/100)', '(50/100)')).hands[0];
+  assert.equal(cash.tour, undefined);
+  assert.equal(cash.n, 5);
+  // what a session of them is called
+  assert.equal(sessionLabel(read.hands), 'Tournaments');
+  assert.equal(sessionLabel([full]), 'Tournament');
+  assert.equal(sessionLabel([river, turn, full]), 'NL100');
+}
 
 // ----- things a hand cannot be checked with -----
 const lines = splitHands(text)[0];
@@ -132,8 +189,8 @@ assert.equal(gameOf("PokerStars Hand #1: Hold'em No Limit ($1/$2)"), 'holdem');
   // the bomb pot and the Omaha hand are counted and left out; nothing is unreadable
   assert.deepEqual(coin.left, { bomb: 1, other: 1 });
   assert.equal(coin.skipped, 0);
-  const [hu, extra, shove, twice, straddle, anted, even, splash, short] = coin.hands;
-  assert.equal(coin.hands.length, 9);
+  const [hu, extra, shove, twice, straddle, anted, even, splash, short, river, mucked] = coin.hands;
+  assert.equal(coin.hands.length, 11);
   assert.equal(usualBb(coin.hands), 0.1);
 
   // "NLH" is no-limit hold'em; "RETURN" and "Dealt to <player>" without cards are passed over
@@ -195,6 +252,39 @@ assert.equal(gameOf("PokerStars Hand #1: Hold'em No Limit ($1/$2)"), 'holdem');
   assert.equal(short.odd, null);
   assert.deepEqual(short.posts, [0, 0, 0.5, 1]);
   assert.equal(short.board.length, 5);
+
+  // ----- how a hand ended: the shown cards, who took the pot -----
+  // won without a showdown: the pot, in big blinds, and nobody's cards
+  assert.deepEqual(hu.end, { won: { 0: 2 } });
+  assert.deepEqual(straddle.end, { won: { 1: 12.8 } });
+  // a river bet called: both hands are turned over, the file's words for them kept
+  assert.equal(river.odd, null);
+  assert.deepEqual(river.end, {
+    won: { 2: 59.2 },
+    shown: { 1: ['2s', '2d'], 2: ['Ah', '7h'] },
+    rank: { 1: 'One Pair', 2: 'Straight' },
+  });
+  // a hand that is mucked is not shown; the user's own cards are known anyway
+  assert.deepEqual(mucked.end, { won: { 3: 57 }, shown: { 3: ['Qd', 'Tc'] }, rank: { 3: 'Full House' } });
+  // run two times: `won` is the total, `runs` has each board with its winner
+  assert.deepEqual(twice.end.won, { 0: 57, 1: 57 });
+  assert.deepEqual(twice.end.shown, { 0: ['Kh', 'Qh'], 1: ['Qs', 'Qc'] });
+  assert.deepEqual(twice.end.runs, [
+    { board: ['Qd', '7h', '2h', '9c', '3s'], won: { 1: 57 }, rank: { 0: 'One Pair', 1: 'Three Of A Kind' } },
+    { board: ['Qd', '7h', '2h', 'Ah', '5d'], won: { 0: 57 }, rank: { 0: 'Flush', 1: 'Three Of A Kind' } },
+  ]);
+  // the second board changes nothing of what was read before it
+  assert.deepEqual(twice.board, ['Qd', '7h', '2h', '9c', '3s']);
+  // a cash-out is not money from the pot
+  assert.deepEqual(splash.end.won, { 1: 108.5 });
+  assert.deepEqual(splash.end.out, { 3: 25 });
+  assert.deepEqual(Object.keys(splash.end.shown), ['1', '3']);
+  // nobody's name gets into the ending
+  assert.ok(!/[a-f]\d[a-f]\d/.test(JSON.stringify(coin.hands.map(h => h.end))));
+  // PokerStars text: "collected ... from pot" right after the last fold, no showdown
+  assert.deepEqual(readHistory(text).hands[0].end, { won: { 3: 21.65 } });
+  // a file that says nothing of the ending gives no `end`
+  assert.equal(readHistory(text).hands[1].end, undefined);
 
   // read on their own, the other games say what they are
   const blocks = splitHands(readFileSync(new URL('./fixtures/hands_coinpoker.txt', import.meta.url), 'utf8'));

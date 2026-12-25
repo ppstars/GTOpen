@@ -656,28 +656,27 @@ fn inspect_profile(
         None
     };
     let mut fallback = None;
-    if request.bucket == BUCKET_VS_3BET {
-        if response
+    if request.bucket == BUCKET_VS_3BET
+        && response
             .and_then(|r| r.contextual_reraise.as_ref())
             .is_some()
-        {
-            if let Some(input) = &request.context {
-                let prediction = preview.as_ref().unwrap();
-                if prediction.policy.is_some() {
-                    return Ok(contextual_evidence(
-                        profile,
-                        prediction.note.clone(),
-                        cfg,
-                        seat,
-                        Some(input),
-                    ));
-                }
-                fallback = Some(prediction.note.clone());
-            } else if let Some(note) = contextual::support_note(cfg) {
-                fallback = Some(note);
-            } else {
-                return Ok(contextual_evidence(profile,"Select a concrete entry, raise depth and price to inspect the prediction. Adaptive or point locks can override it in a game.".into(),cfg,seat,None));
+    {
+        if let Some(input) = &request.context {
+            let prediction = preview.as_ref().unwrap();
+            if prediction.policy.is_some() {
+                return Ok(contextual_evidence(
+                    profile,
+                    prediction.note.clone(),
+                    cfg,
+                    seat,
+                    Some(input),
+                ));
             }
+            fallback = Some(prediction.note.clone());
+        } else if let Some(note) = contextual::support_note(cfg) {
+            fallback = Some(note);
+        } else {
+            return Ok(contextual_evidence(profile,"Select a concrete entry, raise depth and price to inspect the prediction. Adaptive or point locks can override it in a game.".into(),cfg,seat,None));
         }
     }
     let mut policy_key = key(request.bucket).to_string();
@@ -798,6 +797,26 @@ impl PreflopSolver {
         strategy_note: Option<&str>,
     ) -> Option<ModelEvidence> {
         let mut e = self.node_model_evidence_inner(node, strategy_note)?;
+        let tilted = e.policy_key.as_deref().and_then(|key| {
+            let key = if key.starts_with("raise_") {
+                "raise"
+            } else {
+                key
+            };
+            let profile = self.seat_profiles[self.nodes[node].actor as usize].as_ref()?;
+            self.raise_tilt(node, profile, key)
+        });
+        if let Some((_, spot)) = tilted {
+            e.details.insert(
+                0,
+                format!(
+                    "Corrected for this raise: made by {}, {:.1} bb to face with {:.1} bb effective.",
+                    self.cfg.positions[self.nodes[node].aggressor as usize],
+                    spot.faced,
+                    spot.effective
+                ),
+            );
+        }
         if let Some(sizing) = e.sizing.as_mut() {
             if !self.nodes[node].actions.iter().any(|a| a.kind == "raise") {
                 sizing.details.insert(0, sizing.summary.clone());

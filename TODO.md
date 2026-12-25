@@ -9,8 +9,9 @@ a laptop) before and after any change.
 
 ## 1. M5 — Calibrated equity-realization model — **DONE 2026-07-08** 🎉
 
-All four phases complete; `realization: "calibrated"` ships as the lab
-default (dropdown: calibrated / positional / raw). Engine model:
+All four phases complete; `realization: "calibrated"` shipped as the lab
+default. New games have since moved on to `leafnet` (item 6); `calibrated`
+stays for saved games and the API. Engine model:
 **measured per-class realization** (169 reach-weighted, count-shrunk bases
 from 91k observations of the engine's own postflop solves) × the mild
 positional weight, clipped, at HU flop terminals with chips behind;
@@ -192,7 +193,7 @@ lines — measures realization in the pots Matthew actually plays).
 
 ---
 
-## 2. Preflop player profiles — SHIPPED except P5 (updated 2026-07-05)
+## 2. Preflop player profiles — SHIPPED, point-lock UI open (updated 2026-12-25)
 
 P1–P4 are live and battle-tested (full design + phase history: git log
 2026-07-04..05 and the commit messages on `preflop/mod.rs`). In brief:
@@ -231,9 +232,12 @@ table solve on GPU 16 s/50 it (bleed 1.9 bb), hero-BTN re-solve 6 s/50 it.
 The calibrated realization model also runs on the GPU since 2026-09-06.
 
 **Remaining:**
-- Point-lock UI for spot-specific reads — engine + API
-  (`/api/preflop/lock|unlock`, precedence point-lock > profile > solver)
-  already exist and are tested; needs frontend only.
+- Point-lock UI for spot-specific reads (issue 312, mock-ups in pull request
+  314). The engine and the API (`/api/preflop/lock|unlock`, precedence
+  point-lock > profile > solver) exist and are tested: a lock holds call,
+  raise and jam shares per hand class. Two things are missing in the server:
+  shares per raise size for each hand (a lock has one size mix for all
+  hands), and a list of the locks, which the page needs after loading a save.
 
 ## 2b. Postflop player profiles — DONE (2026-07-05)
 
@@ -263,6 +267,9 @@ positional / raw) in the lab scenario panel, carried through config,
 saved games, and loads. If a decision survives all three models, the
 model isn't deciding it.
 
+The choice left the page in 1.5.3: every new game uses the learned flop
+values of item 6.
+
 ## 4. Tier 2 — heads-up full-game preflop solver (desktop-class project)
 
 True preflop solving for 2 players (SB vs BB): preflop street + flop chance
@@ -276,30 +283,24 @@ chance layer, and memory planning (each flop subtree ≈ a current spot;
 ×95 boards → needs small per-street size menus + the 128 GB desktop).
 Validate against item 1's data and published HU charts.
 
-## 5. RNR robustness dial for exploitation (research-backed, high value)
+## 5. RNR robustness dial for exploitation — DONE
 
-Hero mode and postflop EXPLOIT both compute FULL best responses against the
-modeled table — maximally profitable, maximally exploitable if the read is
-off. Restricted Nash Response (Johanson/Zinkevich/Bowling 2007; see also
-Ganzfried & Sandholm, Safe Opponent Exploitation) fixes this with one knob:
-solve hero against an opponent who plays the PROFILE with probability p and
-plays FREELY (adversarially, regret-updating) with probability 1-p. p=1 is
-today's max exploit; p≈0.8 gives up a little EV vs the read but stays
-near-unexploitable when the read is wrong. Implementation: mixture in the
-sigma source for ruled/frozen seats (preflop engine) and for profile-locked
-nodes (postflop: lock sigma = p·raked + (1-p)·live), plus a slider in the
-hero panel / EXPLOIT bar labeled "trust the read". Report both numbers:
-EV vs the profile AND own exploitability at each p.
+Shipped as **Trust the read**: a slider from the full exploit to the
+equilibrium (Restricted Nash Response, Johanson/Zinkevich/Bowling 2007) in
+the Preflop Lab's hero mode, in Browse and in reports against a player
+model. Code: `preflop/rnr.rs` and `rnr.rs`; how it works and what it
+reports is in docs/technical_reference.md.
 
-## 6. M6 — range-conditional leaf values via a small value net (after M5)
+## 6. M6 — range-conditional leaf values via a small value net — DONE
 
-The DeepStack/ReBeL/commercial-AI-solver architecture, scaled to a study
-tool: train a small net on GTOpen's OWN batch solves (M5 Phase B data —
-inputs: both 169-class reach vectors + pot + SPR + position; outputs:
-per-class EV vectors at the flop root) and use it as the Preflop Lab's
-terminal evaluator ("learned" realization mode). Strictly supervised — no
-self-play loop needed for study purposes. 3090 is ample. Depends on M5's
-data pipeline; supersedes calibrated-R when validated.
+Shipped as the `leafnet` realization, which every new Preflop Lab game uses:
+nets trained on exact flop solves price two-player flops from both ranges,
+the pot, the stack behind and the rake (`preflop/leafnet.rs`), a second net
+prices three-player flops in games without payouts (`preflop/leaf3.rs`) and
+a third corrects games with payouts (`preflop/leaf_icm.rs`). Shipped nets,
+checks and limits are in docs/technical_reference.md. Still open: three-player
+flops in games with payouts, and flops four or more players see, are priced
+as a check-down.
 
 ## 7. Flop reports — DONE 2026-07-09 (phases 1-3 shipped); AGGREGATED (any-node) REPORTS DONE 2026-09-06
 
@@ -341,50 +342,19 @@ defends vs CO 2.5x" (95), "NL10 BB is a WHALE vs CO 2.5x" (47 flops —
 the locked-villain hero re-adapt is CPU-bound; regenerate at 95 on the
 desktop or a high-vCPU pod when wanted). M5's realization extraction
 shares this pipeline as designed. Ops gotchas live in item 8 ("Report
-solver: log GPU fallback") and the memory file (SOLVER_THREADS).
+solver: warn before a CPU fallback") and the memory file (SOLVER_THREADS).
 
 ## 8. Smaller items
 
-- **Preflop CUDA: VALIDATED on the home 3090 too (2026-09-06, native
-  Windows build: gpu 6/6, preflop_gpu 5/5 incl. calibrated + seat-mode
-  equivalence).** Earlier: (2026-07-07, cloud RTX 4090) — both engines
-  pass on real hardware: postflop 6/6, preflop 2/2 (blind kernels' first
-  execution; the equivalence test now uses principled criteria — see
-  below). Bench: 6-max limp tree 166k nodes, 48.5 it/s on a 4090 vs 3.7
-  on a 54-thread CPU (~13x; ~20x the laptop). NVRTC arch is now
-  device-dynamic (dd765a6), so A100/H100 rentals work too. The home 3090
-  needs no separate validation — same test suite, run it once for
-  confidence. Original item follows for context: implemented 2026-07-04
-  (`preflop/gpu.rs` + `preflop/kernels.cu`: level-synchronous CFR
-  mirroring the CPU exactly; server falls back to CPU + system RAM when
-  the game exceeds free VRAM or CUDA errors, mid-solve included) but
-  written on a GPU-less laptop: the kernels have NEVER RUN. On the 3090
-  box, before trusting GPU output, run
-  `cargo test --release --features gpu --test preflop_gpu -- --test-threads=1`
-  (CPU-vs-GPU strategy equivalence + push/fold anchors). NVRTC compiles
-  kernels at runtime, so kernel syntax errors surface there as a
-  "GPU unavailable" fallback note with the compiler message. This run
-  also UNBLOCKS item 2's P5 (GPU seat-mode kernels): plan both for the
-  same desktop session.
 - **Blind-seat generation wart**: in buckets where checking is free (BB
   unopened / BB vs limps), "continue" = 1.0 for every class because there
   is no fold action, which inflates the baseline continue% used for
   tightening ratios when GENERATING a profile from a blind seat (fine
   from UTG, the common case). Fix idea: treat free-check nodes as
   no-signal (exclude from bucket summaries) rather than 100%-continue.
-- **Multiway all-in equity refinement**: product approximation is slightly
-  pessimistic 3+-way; for POT_SHARE terminals with everyone all-in, an
-  on-demand Monte-Carlo 3-way table (cached like the pairwise one in
-  `preflop/equity.rs`) would make jam-heavy multiway trees near-exact.
 - **EV heatmap mode for the lab grid**: per-class EVs fall out of
   `PreflopSolver::traverse(mode=1)`; wire into `paintGrid` like Browse's EV
   mode.
-- **EXPLOIT mode hands panel**: the per-combo side panel in Browse still
-  shows current-strategy data in EXPLOIT mode (the matrix uses the
-  `handsFor()` exploit overlay; `cellHandData()` — which feeds both the
-  HANDS tab and the 2026-07-05 grid-hover popup — bypasses it). Route
-  `cellHandData` through `handsFor` and both fix at once; check that
-  `handIdx` combo→index mapping matches the exploit payload's hand order.
 - **Side pots in the GPU throughput variants**: side-pot trees run on the
   normal GPU plan; retained cohorts and static CDFs decline them
   (docs/technical_reference.md, "Per-seat stacks and side pots").
@@ -408,12 +378,10 @@ solver: log GPU fallback") and the memory file (SOLVER_THREADS).
   whole-branch skip (2026-07-05) rarely fires on 1326-hand vectors (some
   hand always keeps mass on an action); needs per-hand masking or sampled
   traversal to pay off. Measure before building.
-- **Report solver: log (and pre-check) GPU fallback**: `report_solve`'s
-  `if let Ok(gpu) = GpuSolver::new(..)` silently drops to CPU on init
-  failure (e.g. staging+arenas > VRAM — the NL10 trees need 24-25 GB and
-  wedged a 24 GB 4090 for 105 min/flop on 4 vCPUs). Log the fallback
-  with the reason, and estimate staging vs free VRAM up front so a
-  report run can fail fast or warn instead of silently crawling.
+- **Report solver: warn before a CPU fallback**: a flop the card cannot
+  solve is logged with the reason and solved on the CPU, and each board
+  records its engine. Still open: tell the user on the page before the run
+  starts, so a report does not crawl on the CPU unnoticed.
 - **Size-sensitive fold-vs-bet**: postflop profiles use ONE fold-vs-bet
   number per street regardless of the size faced, but real players fold
   more to pot-sized bets than to 33% stabs. Add per-size anchors (e.g.
@@ -457,3 +425,123 @@ says: nits and maniacs are must-identify (80-460 bb/100 for a wrong read), the m
 collapse to the fish counter-strategy within ~12 bb/100. Still open: fold to 4-bet as its own
 stat (a 3-bettor facing a 4-bet reuses the VS 3-BET policy); postflop cross-exploit for the
 station/folder modifiers via the report engine; mixed-table studies; the live read-training drill.
+
+## 10. Things to add or improve (notes, 2026-12-18)
+
+Notes from a look at what a study solver can offer today and where GTOpen
+is short. Nothing here is decided or scheduled. Each item says what is
+missing, what we have, and the first step. Two rules stand for all of
+them: no new technical settings for the user (the app works out the best
+method from the machine), and nothing ships that makes a solve slower.
+
+### Getting it running
+
+- **An installer.** Today a player installs Rust, Git and (on Windows) the
+  Visual Studio build tools, then waits for a build. Wanted: one setup file
+  for Windows and one app for Apple silicon that hold the built server and
+  the page, need nothing else, and offer the next version when the app
+  opens. First steps: build a release in CI from every green master; move
+  `saves/` and `cache/` out of the program folder into the user's own data
+  folder (an update must never touch them); check whether the CUDA runtime
+  compiler may be shipped inside the setup or must be fetched on first
+  run; decide what replaces `git pull` + restart and the header's "restart
+  GTOpen" note. Running from a checkout stays as it is, for contributors
+  and the compute pool. An unsigned setup file gets a Windows warning, so
+  say so in the README or buy a certificate.
+
+### Hardware
+
+- **Graphics cards that are not NVIDIA.** GPU solving is CUDA only, so
+  Apple silicon and AMD / Intel cards solve on the CPU. The kernels
+  (`crates/solver/src/gpu/`, `preflop/kernels.cu`) are close to plain C:
+  see how much of one kernel source can serve CUDA and OpenCL, and what a
+  Metal port costs. Start with the heads-up postflop engine and keep the
+  CPU-against-GPU equivalence tests as the gate.
+- **CPU and GPU on one solve.** A flop tree that does not fit the card is
+  solved on the card a part at a time, or on the CPU. The turn subtrees
+  of a flop tree do not depend on each other within a pass, so the card
+  can take some turn cards while the CPU threads walk the others. It
+  should also help on machines where memory is shared. Automatic, and
+  only where it measures faster than what we do now.
+- **Pick the device by measuring.** A short benchmark the first time the
+  app is idle (a few trees of different sizes on each device), kept per
+  machine, would let the app choose CPU, GPU or both by tree size instead
+  of always trying the card first.
+
+### Solve speed (for the performance sprint)
+
+Measure each on the bench flop and on small turn and river trees, to the
+same exploitability, before keeping any of them.
+
+- **Discount schedule.** Gamma went from the published 2 to 4 in 1.66.1
+  (`Discounts::for_iteration` in `cfr.rs`): about a tenth fewer rounds,
+  the full flop included. Solves that start on the river keep 2: polar
+  ranges against bluff catchers there took up to four times the rounds with
+  4 (`Discounts::for_solve`). Alpha (1.5) and beta (0) are still the
+  published values. Try alpha 1.3, and beta 0 for the first 50 rounds
+  then 0.5.
+  `WARM_CLOCK` (20, `warm.rs`) was chosen with gamma 2 and stays right:
+  with gamma 4, 16 warm starts on four turns took 1,310 rounds with 20,
+  1,400 with 10 and 1,380 with 40 (`warm_bench`; 2,440 from nothing).
+- **Pruning on the CPU.** Skip an action whose current strategy is zero
+  for every hand that can still hold it at the node, freeze its regrets,
+  and look again every eighth round. Item 8 has the reason whole-branch
+  skips rarely fire on 1,326-hand vectors; this rule is narrower and may
+  fire more. Results are then close to, not identical with, an unpruned
+  solve, which needs a yes before it ships.
+- **No rows for a decision with one action** (a forced check, a street
+  that is checked down), and a check-down to showdown built as one
+  showdown node. Check what `tree.rs` does today first.
+- **When averaging starts.** Start the strategy average late, or restart
+  it once, and see whether a target is reached in fewer rounds.
+- **Browse before the solve is done.** Open Browse once a solve is within
+  about 1.5% of the pot and let it run on to its target underneath.
+
+### Study features
+
+- **Heads-up preflop with the flops played out** (item 4, parked). Notes
+  for when it is picked up: value every all-in and checked-down line of a
+  flop from one hand-against-hand table per flop instead of keeping the
+  runouts; say how much memory the tree takes before building it; measure
+  how few flops are enough (start at 50 to 100, weighted so that who is
+  ahead matches all flops) and how much is lost by stopping the betting
+  at the flop against the turn; and add a check that locks a solved
+  preflop strategy into a larger game and reports what it gives up in
+  bb/100.
+- **Practice from a Browse node.** The drill itself shipped in 1.60.0 as the
+  PRACTICE tab (your leaks, the open solve, preflop). Still open: a "Drill
+  here" button that starts it at the node Browse shows.
+- **Other bet sizes at a node, in place.** At any decision, re-solve the
+  subtree with other sizes for the player to act and show the result on
+  the same page, with one step back to the original. The ranges that
+  reach the node stay fixed, so it is for comparing sizes and not an
+  exploitability claim. On turns and rivers this can run by itself and
+  show the best size, which is "Find best size" without the wait.
+- **Solve further from a node.** Carry on solving only below the node on
+  screen, to a tighter target, without touching the play above it.
+- **One hand on every runout.** For a hand picked in the grid, a map of
+  turn card by river card that shows its most common line on each
+  runout, and a second view of how much it puts in.
+- **A lock described in words.** "Folds 60% to this bet, weakest hands
+  first" becomes a proposed lock the user can edit before locking. The
+  model only writes a small description of the lock; the server checks
+  it and does the arithmetic. Needs a model key, so it is optional.
+- **Smaller saves.** Save a solve without its rivers (or flop only) and
+  solve the missing streets again when they are browsed.
+- **Limit hold'em trees.** Bets in big blinds with a raise cap per
+  street. Low priority.
+
+### Working with other tools
+
+- **Read PioSOLVER's files.** Tree configuration files (the `#Key#Value`
+  header) into Setup, and a folder of ranges with one file per action,
+  named by its line, into the Preflop Lab as a range set. Item 8's
+  "External range import" is the small version of this.
+- **Report export.** CSV of a report per flop, per hand class and per
+  combo, in the layout other tools already read.
+- **A text interface for scripts.** A solver that can be driven line by
+  line over stdin and stdout with the commands study scripts already
+  use. `solve-cli` covers batch work; this is for people with scripts.
+- **A same-machine benchmark against PioSOLVER**, speed and equilibrium
+  EVs on a few standard trees, published in `docs/`. Professional players
+  ask for exactly this before they trust a new solver.

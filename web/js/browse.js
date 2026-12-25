@@ -7,7 +7,7 @@ import { api, toast } from './api.js';
 import { cleanPositions, positionLabel, samePositions } from './positions.js';
 import { placeGridTip } from './tip_place.js';
 import { paintGridText, remeasureGridText, textOn, BLACK } from './cell_text.js';
-import { GAINS, WHY_COLORS, WHY_REST, WHY_PENDING, WHY_COST, GAIN_NOTES,
+import { GAINS, WHY_COLORS, WHY_REST, WHY_PENDING, WHY_COST, gainsKey,
          GROUPS, storyGroup, kindKey, readWhy, cellStory, handTypeRows, rangeStory, popRows,
          popFoot, verbsOf, netOf, comboStories, comboKinds, subsetWords, rareLines, sideNote, howRarely,
          partLabel, betType, typeLabel, sortOfGroups, rangeBet, rangeBetText, MIXES } from './why.js';
@@ -15,6 +15,8 @@ import { hasContextualBetting, rootBettingEvidence } from './postflop_context.js
 import { rangeStats, compareRows } from './range_compare.js';
 import { classify, suitTags, MADE_LABELS, MADE_ORDER, DRAW_LABELS, DRAW_ORDER,
          EQS_LABELS, EQA_LABELS } from './classify.js';
+
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 // Strategy color palette.
 const ACTION_COLORS = {
@@ -50,6 +52,13 @@ function frozenNote(out) {
 /** An action label without its "(50%)" pot share: "Bet 4.25 (50%)" -> "Bet 4.25". */
 export function shortAction(label) {
   return String(label || '').replace(/\s*\(\d+(\.\d+)?%\)\s*$/, '');
+}
+
+/** Solves of the spot that have ended, from the server's status. The one that
+ *  runs is left out: it takes in a lock set now. (A server from before
+ *  `solves` never restarts its iteration count, so that count tells too.) */
+export function solvesEnded(st) {
+  return st.solves == null ? st.iteration : st.solves - (st.state === 'running' ? 1 : 0);
 }
 
 /** Where a lock sits, from the actions that lead to it: "first decision",
@@ -169,7 +178,7 @@ export class Browser {
       }
     } catch { /* storage off */ }
     this.pendingLockEdits = 0;  // lock/fit edits since the last finished solve
-    this._pendingBase = null;   // solve iteration those edits were made against
+    this._pendingBase = null;   // solves ended when those edits were made (solvesEnded)
     this._pendingGen = 0;
     this.panelBusy = false;     // pointer/focus inside the filters/blockers panel
     this.loadingNode = false;   // a /api/node fetch is in flight (not "no spot")
@@ -494,7 +503,7 @@ export class Browser {
     if (this._pendingBase == null) {
       const gen = ++this._pendingGen;
       api.status().then(st => {
-        if (gen === this._pendingGen && this._pendingBase == null) this._pendingBase = st.iteration;
+        if (gen === this._pendingGen && this._pendingBase == null) this._pendingBase = solvesEnded(st);
       }).catch(() => { /* no baseline: the note is still true */ });
     }
     this.onLockEdit?.(); // app.js resyncs the server's trust readout
@@ -742,7 +751,7 @@ export class Browser {
     if (!this.pendingLockEdits || this._pendingBase == null) return;
     const base = this._pendingBase;
     api.status().then(st => {
-      if (st.state === 'running' || st.iteration <= base) return;
+      if (st.state === 'running' || solvesEnded(st) <= base) return;
       this.pendingLockEdits = 0;
       this._pendingBase = null;
       this.renderLocksBar();
@@ -2247,8 +2256,8 @@ export class Browser {
   whyCellWord(i, j, story, preview = false) {
     const why = this.why;
     const groups = new Set(this.whyCellHands(i, j, preview).map(h => why.own[why.byCombo.get(comboIndex(h.c1, h.c2))]));
-    const type = betType(story.parts, { river: why.river, sort: sortOfGroups(groups) });
-    return { value: 'value', denial: 'eq. denial', bluff: 'bluff', semi: 'semi-bluff', block: 'block' }[type?.main] || '';
+    const type = betType(story.parts, { river: why.river, told: why.told, base: why.verbs.base, size: why.verbs.size, sort: sortOfGroups(groups) });
+    return { value: 'value', denial: 'eq. denial', stops: 'stops bluffs', bluff: 'bluff', semi: 'semi-bluff', block: 'block', chop: 'chop' }[type?.main] || '';
   }
 
   /** "working out…" with a bar: under the grid and in the WHY tab. */
@@ -2273,7 +2282,7 @@ export class Browser {
     return `<span class="why-wait"><span class="why-prog"><i style="width:${(f * 100).toFixed(1)}%"></i></span>` +
       `<span>Working out why ${who} ${verbs.head}… <b class="why-pct">${ask?.total ? `${Math.round(f * 100)}%` : ''}</b></span>` +
       `<button type="button" class="info-dot" data-tip-click data-tip="Each hand the other player can hold is priced on its own. ` +
-      `A flop takes a minute or two; turns and rivers take seconds. Once it is done, coming back to this spot is instant.">?</button></span>`;
+      `A flop takes a few seconds; turns and rivers take less. Once it is done, coming back to this spot is instant.">?</button></span>`;
   }
 
   /** Why a hand's popup shows its strategy and not its reasons in the WHY
@@ -2336,14 +2345,9 @@ export class Browser {
     }
     const rest = this.why.verbs.restKey;
     // the river has no card to come: nothing to draw to, no free card to deny
-    const river = this.why.river;
-    const means = n => river && n === 'denial' ? 'worse hands fold before they can bluff' : GAIN_NOTES[n];
-    const v = this.why.verbs;
-    const says = n => n !== 'draw' ? means(n)
-      : river ? `better hands call, for less than a ${v.base} costs`
-      : `better hands call, and it still beats ${v.basing}`;
-    el.innerHTML = GAINS.map(n =>
-      `<span class="key why-key"><i style="background:${WHY_COLORS[n]}"></i><b>${partLabel(n, { river })}</b>${says(n)}</span>`).join('') +
+    const { told, river } = this.why;
+    el.innerHTML = gainsKey({ told, river, base: this.why.verbs.base }).map(k =>
+      `<span class="key why-key"><i style="background:${WHY_COLORS[k.part]}"></i><b>${k.label}</b>${k.note}</span>`).join('') +
       `<span class="key why-key"><i style="background:${WHY_REST};border:1px solid #3e3e3e"></i>${rest}</span>`;
   }
 
@@ -2369,7 +2373,7 @@ export class Browser {
     const why = this.why, v = why.verbs;
     const who = this.posLabel(this.view.player);
     if (!why.rows) {
-      const opts = { base: v.base, river: why.river };
+      const opts = { base: v.base, size: v.size, river: why.river, told: why.told };
       why.rows = handTypeRows(why.hands, (h, i) => why.own[i], opts);
       why.all = rangeStory(why.hands);
     }
@@ -2384,7 +2388,7 @@ export class Browser {
       const kind = typeLabel(r.type, v);
       const type = kind ? `<b class="ty">${kind}.</b> ` : '';
       const gains = r.gains.map(g => {
-        const label = partLabel(g.part, { river: why.river, own: r.own });
+        const label = partLabel(g.part, { told: why.told, river: why.river, own: r.own });
         return label === kind ? g.text[0].toUpperCase() + g.text.slice(1)
           : `<em>${label}:</em> ${g.text}`;
       }).join('; ');
@@ -2401,7 +2405,7 @@ export class Browser {
         `<div class="why-row quiet sel" data-key="kind:${key}"><div class="n">${title}</div><div class="f"></div><div class="b"></div>` +
         `<div class="t">No line here: fewer than two combos. Click to take the filter off.</div></div>`).join('');
     const a = why.all;
-    const allLabel = n => partLabel(n, { river: why.river });
+    const allLabel = n => partLabel(n, { told: why.told, river: why.river });
     // the range hardly ever checks: said once on top, for the range as a whole
     const range = rangeBet(why.hands, why.baseShare, v, why.eps);
     const all = a.any
@@ -2439,7 +2443,7 @@ export class Browser {
       const gain = r.amount > 0;
       return `<div class="pr"><span class="l">${r.label}</span>` +
         `<span class="v${gain ? '' : ' cost'}">${this.whyNum(r.amount)}</span>` +
-        `<span class="bar"><i style="width:${(r.width * 100).toFixed(0)}%;background:${gain ? WHY_COLORS[r.part] : WHY_COST}"></i></span>` +
+        `<span class="bar"><i style="width:${(r.width * 100).toFixed(0)}%;background:${(gain && WHY_COLORS[r.part]) || WHY_COST}"></i></span>` +
         `<span class="w">${r.only ? `<b class="only">Only ${this.whySubsetHtml(r.only)}:</b> ` : ''}${r.text}</span></div>`;
     }).join('');
   }
@@ -2458,7 +2462,7 @@ export class Browser {
   whyComboStories(i, j) {
     const why = this.why, v = why.verbs;
     return comboStories(this.whyCellHands(i, j), {
-      base: v.base, river: why.river,
+      base: v.base, size: v.size, river: why.river, told: why.told,
       ownOf: h => why.own[why.byCombo.get(comboIndex(h.c1, h.c2))],
     });
   }
@@ -2477,12 +2481,12 @@ export class Browser {
     const ownOf = h => why.own[why.byCombo.get(comboIndex(h.c1, h.c2))];
     // a reason that is only some combos' says so (Q8s on a spade flop: only
     // Q♠8♠, the flush, is called by worse)
-    const body = this.whyPartRows(popRows(agg, { own, sort, base: v.base, river: why.river, hands: hs }));
+    const body = this.whyPartRows(popRows(agg, { own, sort, base: v.base, river: why.river, told: why.told, hands: hs }));
     // the kind of bet: the hand's, or when its combos make different kinds,
     // the kind most of them make and then the others by name
-    const kinds = agg.bet > MIXES ? comboKinds(hs, { river: why.river, ownOf }) : null;
+    const kinds = agg.bet > MIXES ? comboKinds(hs, { base: v.base, size: v.size, river: why.river, told: why.told, ownOf }) : null;
     const type = agg.bet <= MIXES ? ''
-      : !kinds ? typeLabel(betType(agg.parts, { sort, river: why.river }), v)
+      : !kinds ? typeLabel(betType(agg.parts, { sort, river: why.river, told: why.told, base: v.base, size: v.size }), v)
       : typeLabel(kinds.main.type, v) + ` <span class="ex">(${kinds.others.length > 2 ? 'the other combos differ'
           : kinds.others.map(k => `${this.whySubsetHtml(k.sub)}: ${typeLabel(k.type, v).toLowerCase()}`).join('; ')})</span>`;
     const combos = this.whyComboStories(i, j);
@@ -3363,6 +3367,17 @@ export class Browser {
       const segs = [];
       const lines = [];
       const ev = k => (h.evs && h.evs[k] != null ? fmt(h.evs[k]) : '—');
+      // A colour block's tip, laid out like the reports' tips: the action
+      // with its colour and the hand, then the two numbers in a small table.
+      const combo = [a, b].map(c => RANKS[rank(c)] + SUIT_GLYPH[SUITS[suit(c)]]).join('');
+      const segTip = (k, f) => {
+        const text = `${acts[k].label} with ${combo}\nHow often ${freqPct(f)}\nEV ${ev(k)}`;
+        const html = `<div class="rep-tip-heading"><b><i class="rep-tip-swatch" style="background:${colors[k]}"></i>${esc(acts[k].label)}</b>` +
+          `<span class="dim">with ${name}</span></div>` +
+          `<div class="tip-rows sr-tipfacts"><span class="dim">How often</span><span>${freqPct(f)}</span>` +
+          `<span class="dim">EV</span><span>${ev(k)}</span></div>`;
+        return `data-tip="${esc(text)}" data-tip-html="${esc(html)}"`;
+      };
       const line = (k, f, off) =>
         `<div class="hand-line${off ? ' off' : ''}"><span class="hl-lab">${mini ? this.miniLabel(acts[k]) : acts[k].label}</span>` +
         `<span class="hl-f">${freqPct(f)}</span>` +
@@ -3374,9 +3389,7 @@ export class Browser {
           if (best) lines.push(line(k, 0, true));
           continue;
         }
-        segs.push(
-          `<div style="flex:${f.toFixed(4)};background:${colors[k]}" ` +
-          `data-tip="${acts[k].label}: ${freqPct(f)} of the time · EV ${ev(k)}"></div>`);
+        segs.push(`<div style="flex:${f.toFixed(4)};background:${colors[k]}" ${segTip(k, f)}></div>`);
         lines.push(line(k, f, false));
       }
       const headRow = mini ? '' : `<div class="hand-line hl-head"><span class="hl-lab"></span>${heads}</div>`;

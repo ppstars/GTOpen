@@ -16,6 +16,8 @@
 // user's own the action is priced (roughly: `rough`) and the rest is left.
 
 import { RARE_STEP, UNSOLVED_LINE } from './preflop_reach.js';
+import { straddleSeats } from './preflop_straddle.js';
+import { needToWin } from './icm.js';
 
 export const RANKS = '23456789TJQKA';
 /** Under this many bb a loss is noise of the solve, not a mistake. */
@@ -28,12 +30,47 @@ export const ADDED_WEIGHT = 0.05;
  *  another game: it is not checked. A smaller gap is a note on the row. */
 export const FAR_BB = 0.25;
 
+/** A tournament hand is checked when its stacks are within this share of the
+ *  game's. In a cash game most hands start near the same depth and the odd one
+ *  gets a note; in a tournament every level is another depth. */
+export const FAR_DEPTH = 0.25;
+
+/** In a game with payouts the prizes have to weigh about the same too: how
+ *  often an all-in must win to break even may be this far from the game's.
+ *  Measured on solves of 3, 4 and 6 players: up to here the grades are as good
+ *  as a chips game's a quarter off in depth, past it one right play in seven to
+ *  ten was called a mistake. */
+export const FAR_NEED = 0.05;
+
+// A game's ante as it falls on each player of a hand: a hand keeps one ante
+// for everybody, so a big blind ante (`bb_ante`) counts as each player's share.
+const anteFor = (game, n) => (+game.ante || 0) + (n > 0 ? (+game.bb_ante || 0) / n : 0);
+const r2 = x => Math.round(x * 100) / 100;
+// The two antes in words, `[the hand's, the game's]` (null for none). Who pays
+// is said only where the game's is the big blind's.
+function anteWords(hand, game) {
+  const each = +game.ante || 0, one = +game.bb_ante || 0;
+  const words = [each ? `an ante of ${r2(each)} bb` : '', `a big blind ante of ${r2(one)} bb`].filter(Boolean).join(' and ');
+  return [
+    hand.ante > 0 ? `an ante of ${r2(hand.ante)} bb${one ? ' from each player' : ''}` : null,
+    one ? words : each ? `${r2(each)} bb` : null,
+  ];
+}
+
 /** The 169-class index of two cards, in the solver's order. */
 export function classIndex(cards) {
   const [a, b] = cards.map(c => [RANKS.indexOf(c[0]), c[1]]);
   const hi = Math.max(a[0], b[0]), lo = Math.min(a[0], b[0]);
   if (hi === lo) return hi * 14;
   return a[1] === b[1] ? hi * 13 + lo : lo * 13 + hi;
+}
+
+/** Where a hand is in Browse's grid, [row, column]: pairs on the diagonal,
+ *  suited hands above it, offsuit ones below. */
+export function browseCell(cards) {
+  const [a, b] = cards.map(c => [RANKS.indexOf(c[0]), c[1]]);
+  const hi = 12 - Math.max(a[0], b[0]), lo = 12 - Math.min(a[0], b[0]);
+  return hi === lo ? [hi, hi] : a[1] === b[1] ? [hi, lo] : [lo, hi];
 }
 
 /** "AQo", "T9s", "77". */
@@ -45,10 +82,108 @@ export function className(cards) {
 
 // ----------------------------------------------------------- the game --
 
+// The stack a game seat starts with, in bb.
+const gameStack = (game, seat) => +(game?.stacks?.[seat] ?? game?.stack);
+
+// A progressive knockout pays part of a bounty and puts the rest on the
+// winner's head.
+const progressive = bounties => bounties.paid > 0 && bounties.paid < 1;
+
+/** Each game seat's bounty at a knockout hand's table, in the unit of the
+ *  game's payouts: the hand's own where its file has them, counted from the
+ *  same starting bounty, else the game's (and so for seats the hand did not
+ *  have). */
+function headsOf(hand, game, offset) {
+  const { seats, start } = game.icm.bounties;
+  return seats.map((b, i) => (hand.heads && start > 0 && i >= offset ? hand.heads[i - offset] * start : b));
+}
+
+// Why a hand's bounties are not the game's kind, or null. Every hand is asked,
+// not only a tournament's file: one typed in or from a cash table has none,
+// and a game with bounties calls far wider than it should.
+function bountyMisfit(hand, game) {
+  const b = game.icm?.bounties;
+  if (!hand.ko) return b ? 'the game has bounties, the hand has none' : null;
+  if (!b) return 'a knockout tournament, the game has no bounties';
+  if (hand.ko === 'mystery' && progressive(b)) return 'a mystery bounty tournament, the game’s bounties are progressive';
+  // bounties only come to differ where part of each goes on the winner's head
+  const grown = hand.heads?.some(x => Math.abs(x - 1) > 0.01);
+  return grown && !progressive(b) ? 'a progressive knockout, the game’s bounties are not' : null;
+}
+
+// Why a tournament hand is not one this game answers for, or null. What
+// counts is what could be won or lost: the user's stack against the biggest
+// other one, and against each player who put money in by choice; and, with
+// payouts, what the prizes ask of an all-in, which every stack at the table has
+// a say in (10 bb beside 100 and 12 is not 10 bb beside 56 and 56).
+function tourMisfit(hand, game, offset) {
+  if (+game.rake_pct > 0) return 'a tournament hand, the game takes rake';
+  const bb = x => `${x < 10 ? Math.round(x * 10) / 10 : Math.round(x)} bb`;
+  // a site's stacks are before the ante, the Preflop Lab's after it
+  const mine = i => hand.seats[i].stack - hand.ante, theirs = i => gameStack(game, i + offset);
+  const far = (a, b) => b > 0 && Math.abs(a / b - 1) > FAR_DEPTH + 1e-9;
+  const me = hand.hero, rest = hand.seats.map((_, i) => i).filter(i => i !== me);
+  const deep = stack => Math.max(...rest.map(stack));
+  const had = Math.min(mine(me), deep(mine)), has = Math.min(theirs(me), deep(theirs));
+  if (far(had, has)) return `${mine(me) <= deep(mine) ? 'you had' : 'the others had at most'} ${bb(had)}, the game has ${bb(has)}`;
+  const paid = new Set(hand.pre.filter(s => s.p !== me && (s.a === 'call' || s.a === 'raise')).map(s => s.p));
+  for (const i of paid) {
+    const a = Math.min(mine(me), mine(i)), b = Math.min(theirs(me), theirs(i));
+    if (far(a, b)) return `${hand.seats[i].pos} had ${bb(mine(i))}, the game has ${bb(theirs(i))}`;
+  }
+  return game.icm ? prizeMisfit(hand, game, offset, mine, paid) : null;
+}
+
+// What an all-in against each other seat has to win in the game: the same for
+// every hand of a session, so kept.
+const gameNeeds = new WeakMap();
+function gameNeed(game, me, them) {
+  if (!gameNeeds.has(game)) gameNeeds.set(game, new Map());
+  const kept = gameNeeds.get(game), stacks = game.positions.map((_, i) => gameStack(game, i));
+  return them.map(v => {
+    const key = `${me},${v}`;
+    if (!kept.has(key)) kept.set(key, needToWin(stacks, me, [v], game.icm)[0]);
+    return kept.get(key);
+  });
+}
+
+// Payouts and bounties that weigh differently at the hand's table: against a
+// player who put money in by choice (`paid`), or on average against everyone still in when the
+// user first acts. One odd stack among five that may yet fold moves little, so
+// the worst seat alone does not decide. Seats the hand did not have keep the
+// game's stack, as they do after the flop (`handIcm`). With bounties the other
+// player's side counts as well: a big bounty on the user's head changes nothing
+// for the user's own price, and gets their all-ins called far wider.
+function prizeMisfit(hand, game, offset, mine, paid) {
+  const first = hand.pre.findIndex(s => s.p === hand.hero);
+  if (first < 0) return null;
+  const out = new Set(hand.pre.slice(0, first).filter(s => s.a === 'fold').map(s => s.p));
+  const them = hand.seats.map((_, i) => i).filter(i => i !== hand.hero && !out.has(i));
+  const stacks = [...Array.from({ length: offset }, (_, i) => gameStack(game, i)), ...hand.seats.map((_, i) => mine(i))];
+  const seat = i => i + offset;
+  const heads = game.icm.bounties && headsOf(hand, game, offset);
+  const had = needToWin(stacks, seat(hand.hero), them.map(seat), game.icm, heads), has = gameNeed(game, seat(hand.hero), them.map(seat));
+  const view = (i, had, has, theirs) => ({ i, had, has, theirs, by: had != null && has != null ? Math.abs(had - has) : -1 });
+  const gaps = them.map((i, k) => {
+    const mine = view(i, had[k], has[k], false);
+    if (!heads) return mine;
+    const me = seat(hand.hero), theirs = view(i, needToWin(stacks, seat(i), [me], game.icm, heads)[0], gameNeed(game, seat(i), [me])[0], true);
+    return theirs.by > mine.by ? theirs : mine;
+  }).filter(g => g.by >= 0).sort((a, b) => b.by - a.by);
+  const far = by => by > FAR_NEED + 1e-6;
+  const worst = gaps.find(g => paid.has(g.i) && far(g.by)) || (far(gaps.reduce((a, g) => a + g.by, 0) / gaps.length) ? gaps[0] : null);
+  if (!worst) return null;
+  const pct = x => `${Math.round(100 * x)}%`;
+  const pos = hand.seats[worst.i].pos;
+  return `with these stacks${hand.heads ? ' and bounties' : ''} ${worst.theirs ? `${pos}’s all-in against you` : `an all-in against ${pos}`} has to win ${pct(worst.had)} of the time, in the game ${pct(worst.has)}`;
+}
+
 /**
  * Can this hand be walked down this Preflop Lab game? `{ ok, offset }` or
  * `{ ok: false, why }`. A hand with fewer players than the game has seats is
- * played from the later seats, the earlier ones having folded.
+ * played from the later seats, the earlier ones having folded. `game` is the
+ * game's own config, never a summary of it: the blinds, who pays the ante and
+ * a straddle are all compared.
  */
 export function gameFit(hand, game) {
   const seats = game?.positions?.length || 0;
@@ -57,30 +192,49 @@ export function gameFit(hand, game) {
   if (hand.n > seats) return { ok: false, why: `${hand.n} players, the game has ${seats} seats` };
   // another game altogether: an ante or a small blind far from the game's
   const bb = x => `${Math.round(x * 100) / 100} bb`;
-  const ante = +game.ante || 0;
-  if (Math.abs(hand.ante - ante) > FAR_BB) {
-    return { ok: false, why: `played with ${hand.ante ? `an ante of ${bb(hand.ante)}` : 'no ante'}, the game has ${ante ? bb(ante) : 'none'}` };
+  if (Math.abs(hand.ante - anteFor(game, hand.n)) > FAR_BB) {
+    const [mine, theirs] = anteWords(hand, game);
+    return { ok: false, why: `played with ${mine || 'no ante'}, the game has ${theirs || 'none'}` };
   }
   const small = hand.posts?.[hand.n - 2], theirs = game.posts?.[seats - 2];
   if (small >= 0 && theirs >= 0 && Math.abs(small - theirs) > FAR_BB) {
     return { ok: false, why: `the small blind was ${bb(small)}, the game’s is ${bb(theirs)}` };
   }
-  return { ok: true, offset: seats - hand.n };
+  // a straddle changes who acts first and what a raise costs: only a game
+  // with the same one can answer for the hand
+  const offset = seats - hand.n;
+  const posted = straddleSeats(game), mine = hand.straddle;
+  if (mine || posted.length) {
+    const who = i => game.positions[i] || 'another seat';
+    if (!mine) return { ok: false, why: `the game has a straddle (${posted.map(who).join(', ')}), the hand had none` };
+    if (!posted.length) return { ok: false, why: `a straddle (${hand.seats[mine.seat].pos}), the game has none` };
+    if (posted.length > 1 || posted[0] !== mine.seat + offset || game.straddle?.utg_first) {
+      return { ok: false, why: `${hand.seats[mine.seat].pos} straddled, the game’s straddle is another one` };
+    }
+    const to = game.posts?.[posted[0]];
+    if (Math.abs(mine.to - to) > FAR_BB) return { ok: false, why: `the straddle was ${bb(mine.to)}, the game’s is ${bb(to)}` };
+  }
+  const why = bountyMisfit(hand, game) || (hand.tour != null ? tourMisfit(hand, game, offset) : null);
+  if (why) return { ok: false, why };
+  return { ok: true, offset };
 }
 
 /** Notes on how far the hand's table is from the game it is checked in. */
 export function gameNotes(hand, game) {
   const notes = [];
   if (!game) return notes;
-  const ante = +game.ante || 0;
-  if (Math.abs(ante - hand.ante) > 0.02) {
-    notes.push(hand.ante > 0 ? `played with an ante of ${hand.ante} bb, the game has ${ante || 'none'}` : `played without an ante, the game has ${ante} bb`);
+  if (Math.abs(anteFor(game, hand.n) - hand.ante) > 0.02) {
+    const [mine, theirs] = anteWords(hand, game);
+    notes.push(`played ${mine ? `with ${mine}` : 'without an ante'}, the game has ${theirs || 'none'}`);
   }
   const stack = +game.stack || 0;
   const mine = hand.seats[hand.hero]?.stack;
-  if (stack > 0 && mine > 0 && (mine < stack * 0.7 || mine > stack * 1.5)) {
+  // (a tournament hand has been held against every seat's own stack)
+  if (hand.tour == null && stack > 0 && mine > 0 && (mine < stack * 0.7 || mine > stack * 1.5)) {
     notes.push(`you had ${Math.round(mine)} bb, the game is solved at ${Math.round(stack)} bb`);
   }
+  if (hand.ko && !hand.heads) notes.push('the file does not say what each player’s bounty was: the game’s bounties were used');
+  if (hand.tour != null && game.payouts === false) notes.push('this tournament hand was checked for chips: the game has no tournament payouts');
   return notes;
 }
 
@@ -204,6 +358,35 @@ export const DEFAULT_MENU = {
 };
 const DEFAULT_ALLIN = 67;
 
+// OPEN IN BROWSE builds a hand's flop with more to study than the check's
+// own menus hold: a small bet, a big one and an overbet on every street, and
+// leads into the player who bet last, beside the sizes the hand was played
+// with. A tree that wide does not always fit (a single-raised pot 100 bb
+// deep with every size is over 70 GB on a graphics card, a 3-bet pot 16 GB),
+// so the menus are a ladder, widest first, and the page takes the first one
+// the machine has room for (`roomFor`). Each step down drops what costs the
+// most for what it shows: the flop overbet and the leads first, then turn
+// sizes, then river sizes.
+const rung = (flop, turn, river, lead = '') => ({
+  oop: { bet: [flop, turn, river], raise: ['60', '60', '60'], donk: ['', lead, lead] },
+  ip: { bet: [flop, turn, river], raise: ['60', '60', '60'], donk: ['', '', ''] },
+});
+export const BROWSE_MENUS = [
+  rung('33 75 125', '33 75 125', '33 75 125', '33'),
+  rung('33 75', '33 75', '33 75 125', '33'),
+  rung('33 75', '33 75', '33 75 125'),
+  rung('33 75', '33 75', '33 75'),
+  rung('33 75', '75', '33 75 125'),
+  rung('33 75', '75', '33 75'),
+  rung('33 75', '75', '75'),
+];
+/** With no graphics card in use, the most decision points a wider menu may
+ *  make (about twice a single-raised pot on the check's menus). */
+export const CPU_ROOM = 1_000_000;
+// A real bet this close to a menu size (as a share of that size) is the same
+// bet for study: it takes the menu size's place instead of sitting beside it.
+const SAME_BET = 0.15;
+
 /** What everybody had put in when the flop came, and who was still in. */
 export function atTheFlop(hand) {
   const put = [...hand.posts];
@@ -233,12 +416,30 @@ function withSize(list, pct) {
   return [...new Set(sizes)].join(' ');
 }
 
-/**
- * The job for the hands worker, or `{ skip }` with the reason in words.
- * `exp` is `/api/preflop/export` at the line's end; `held` how much of the
- * user's hand class each game seat holds there; `offset` from `gameFit`.
- */
-export function flopJob(hand, exp, { held = [], offset = 0, menu = DEFAULT_MENU } = {}) {
+// A size list with `pct` on it: in place of a menu size that is about the
+// same bet, or else beside the others, smallest first.
+function addSize(list, pct) {
+  const sizes = String(list || '').split(/[\s,;]+/).filter(Boolean);
+  const want = Math.max(1, Math.round(pct));
+  const num = s => (/^[\d.]+%?$/.test(s) ? parseFloat(s) : NaN);
+  let near = -1;
+  sizes.forEach((s, i) => {
+    const v = num(s);
+    if (!(Math.abs(v - want) <= v * SAME_BET)) return;
+    if (near < 0 || Math.abs(v - want) < Math.abs(num(sizes[near]) - want)) near = i;
+  });
+  if (near >= 0) sizes[near] = String(want);
+  else sizes.push(String(want));
+  const pcts = [...new Set(sizes.filter(s => Number.isFinite(num(s))))].sort((a, b) => num(a) - num(b));
+  return [...pcts, ...sizes.filter(s => !Number.isFinite(num(s)))].join(' ');
+}
+
+// The hand after the flop as a tree to solve: who acts first, the menus with
+// the real sizes on them, and the hand's steps. `wide` keeps the menu's own
+// sizes beside the real ones (OPEN IN BROWSE); without it a real size takes
+// the nearest menu size's place and real raises are the only raises (the
+// check, which solves a whole session and wants small trees).
+function handTree(hand, menu, wide) {
   if (hand.board.length < 3) return { skip: 'no flop' };
   const flop = atTheFlop(hand);
   if (flop.players.length !== 2) return { skip: `${flop.players.length} players saw the flop` };
@@ -253,7 +454,8 @@ export function flopJob(hand, exp, { held = [], offset = 0, menu = DEFAULT_MENU 
   if (!(stack > 0.01)) return { skip: 'all-in before the flop' };
   const hero = who(hand.hero);
 
-  // the real sizes go on the menus, in place of the nearest menu size
+  // the real sizes go on the menus
+  const place = wide ? addSize : withSize;
   const sides = ['oop', 'ip'];
   const sizes = sides.map(s => [0, 1, 2].map(st => ({ bet: menu[s].bet[st], raise: menu[s].raise[st], donk: s === 'oop' ? menu[s].donk[st] : '' })));
   const steps = [];
@@ -277,7 +479,7 @@ export function flopJob(hand, exp, { held = [], offset = 0, menu = DEFAULT_MENU 
           // a lead into the player who bet last on the street before
           const donk = w === 0 && st > 0 && aggressor === 1;
           const key = donk ? 'donk' : 'bet';
-          sizes[w][st][key] = withSize(sizes[w][st][key], pct);
+          sizes[w][st][key] = place(sizes[w][st][key], pct);
         }
         // the tree turns a bet that commits most of the stack into all-in:
         // a real bet that did, and was not all-in, turns that rule off
@@ -290,11 +492,87 @@ export function flopJob(hand, exp, { held = [], offset = 0, menu = DEFAULT_MENU 
       steps.push(step);
     }
     for (const w of [0, 1]) {
-      if (raises[w].length) sizes[w][st].raise = [...new Set(raises[w].map(m => `${Math.max(1.01, m).toFixed(2)}x`))].join(' ');
+      if (!raises[w].length) continue;
+      const real = raises[w].map(m => `${Math.max(1.01, m).toFixed(2)}x`);
+      const kept = wide ? String(sizes[w][st].raise || '').split(/[\s,;]+/).filter(Boolean) : [];
+      sizes[w][st].raise = [...new Set([...kept, ...real])].join(' ');
     }
     pot += put[0] + put[1];
     aggressor = streetAgg;
   }
+  return { flop, first, last, stack, hero, sizes, steps, lastMine, allin };
+}
+
+/**
+ * The Bet sizing OPEN IN BROWSE may fill in for a hand, widest first: each
+ * of `BROWSE_MENUS` with every size the hand was really played with on it
+ * (`{ oop, ip, allin_threshold }`, as a spot holds them). Empty when the
+ * hand has no two-player flop.
+ */
+export function browseMenus(hand, menus = BROWSE_MENUS) {
+  const out = [], seen = new Set();
+  for (const menu of menus) {
+    const t = handTree(hand, menu, true);
+    if (t.skip) return [];
+    const m = { oop: t.sizes[0], ip: t.sizes[1], allin_threshold: t.allin };
+    const key = JSON.stringify(m);
+    if (!seen.has(key)) { seen.add(key); out.push(m); }
+  }
+  return out;
+}
+
+/** Whether a built tree (`/api/spot`'s answer) solves whole on the graphics
+ *  card as it is now, or, with no card in use, is small enough for the
+ *  processor. */
+export function roomFor(info) {
+  if (!info) return false;
+  if (info.gpu_available) return info.vram_mb > 0 && info.vram_mb <= info.gpu_cap_mb;
+  return info.action_nodes <= CPU_ROOM;
+}
+
+/**
+ * Where a hand's steps lead in the tree that is built now: Browse's path.
+ * `steps` are a job's (`{ kind: 'card', card }` or `{ kind: 'action', who,
+ * action, to }`), `node(path)` reads a decision point (`api.node`). An action
+ * takes the tree's own of its kind, a bet or raise the nearest in size (as
+ * the hands worker does, `pick_action`); the walk ends early where the tree
+ * does, or where the hand does not fit it.
+ */
+export async function browsePath(steps, node) {
+  const path = [];
+  for (const s of steps) {
+    let view;
+    try { view = await node(path); } catch { break; }
+    if (s.kind === 'card') {
+      if (view.player != null || !(view.available_cards || []).includes(s.card)) break;
+      path.push({ type: 'card', card: s.card });
+      continue;
+    }
+    if (view.player !== s.who) break;
+    const acts = view.actions || [];
+    let pick = -1;
+    if (s.action === 'bet' || s.action === 'raise') {
+      acts.forEach((a, i) => {
+        if (a.kind !== 'bet' && a.kind !== 'raise') return;
+        if (pick < 0 || Math.abs(a.amount - s.to) < Math.abs(acts[pick].amount - s.to)) pick = i;
+      });
+    } else pick = acts.findIndex(a => a.kind === s.action);
+    if (pick < 0) break;
+    path.push({ type: 'action', index: pick });
+  }
+  return path;
+}
+
+/**
+ * The job for the hands worker, or `{ skip }` with the reason in words.
+ * `exp` is `/api/preflop/export` at the line's end; `held` how much of the
+ * user's hand class each game seat holds there; `offset` from `gameFit`;
+ * `game` the Preflop Lab game's config, for the players not in the hand.
+ */
+export function flopJob(hand, exp, { held = [], offset = 0, menu = DEFAULT_MENU, game = null } = {}) {
+  const tree = handTree(hand, menu, false);
+  if (tree.skip) return tree;
+  const { flop, first, last, stack, hero, sizes, steps, lastMine, allin } = tree;
   if (lastMine < 0) return { skip: 'you had nothing to decide after the flop' };
 
   // the user's cards are in the range that reaches the flop, or are added
@@ -320,10 +598,37 @@ export function flopJob(hand, exp, { held = [], offset = 0, menu = DEFAULT_MENU 
       add_allin: false,
       oop: sizes[0],
       ip: sizes[1],
-      ...(exp.icm ? { icm: exp.icm } : {}),
+      ...(exp.icm ? { icm: handIcm(exp.icm, hand, tree, offset, game) } : {}),
       positions: [hand.seats[first].pos, hand.seats[last].pos],
     },
   };
+}
+
+// The game's payouts with the hand's own stacks and bounties. The export has
+// the game's: they price another hand's prizes, and the server refuses a flop
+// played deeper than they are. Seats the hand did not have keep the game's, as
+// before the flop, and the other tables stay as the game has them. The two
+// players' stacks are rounded as `effective_stack` is: the shorter one may not
+// be under it, and must have nothing left after an all-in, or their bounty
+// would not be paid.
+function handIcm(icm, hand, { flop, first, last }, offset, game) {
+  const near = x => Math.round(x * 1e3) / 1e3;
+  const folded = hand.seats.map((_, i) => i).filter(i => i !== first && i !== last).map(i => near(flop.behind[i]));
+  const absent = Array.from({ length: offset }, (_, i) => gameStack(game, i));
+  const out = {
+    ...icm,
+    behind: [first, last].map(i => round(flop.behind[i])),
+    others: [...absent, ...folded, ...(game?.icm?.field || [])].filter(x => x > 1e-9),
+  };
+  if (icm.bounties && game?.icm?.bounties) {
+    const heads = headsOf(hand, game, offset), two = [first, last].map(i => i + offset);
+    out.bounties = {
+      ...icm.bounties,
+      seats: two.map(i => heads[i]),
+      elsewhere: heads.reduce((a, b, i) => (two.includes(i) ? a : a + b), game.icm.bounties.elsewhere || 0),
+    };
+  }
+  return out;
 }
 
 const round = x => Math.round(x * 1e4) / 1e4;

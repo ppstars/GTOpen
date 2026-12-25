@@ -19,7 +19,9 @@
 //!   time, as WHY does (`Solver::play_sometimes`), and is solved on before
 //!   the values are read (`aside: true`);
 //! - after the other player's such action nothing is solved and nobody can
-//!   say what range takes it, so the walk ends there (`cut`).
+//!   say what range takes it, so the walk ends there (`cut`). The cut keeps
+//!   the user's equity against the whole range the other player had before
+//!   it (`eq`), for the pot odds of the user's answer.
 //!
 //! A session is two files in `saves/hands/`: `<name>.json`, a document the
 //! page owns (the hands, the check before the flop, a `summary` for the
@@ -178,14 +180,14 @@ fn flops_path(doc: &std::path::Path) -> std::path::PathBuf {
     doc.with_extension("flops.json")
 }
 
-fn write_atomic(path: &std::path::Path, v: &serde_json::Value) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &std::path::Path, v: &serde_json::Value) -> Result<(), String> {
     let text = serde_json::to_string(v).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-fn read_json(path: &std::path::Path) -> Option<serde_json::Value> {
+pub(crate) fn read_json(path: &std::path::Path) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
@@ -194,6 +196,32 @@ fn read_results(doc: &std::path::Path) -> BTreeMap<String, serde_json::Value> {
     read_json(&flops_path(doc))
         .and_then(|v| serde_json::from_value(v["results"].clone()).ok())
         .unwrap_or_default()
+}
+
+/// Keeps a hand's new result. A hand that was checked before keeps that
+/// check until another one succeeds: solving its flop again (the WHY button
+/// under it) can fail or be left out for want of room on the card, and that
+/// must not cost the user what they had. The failure goes beside the kept
+/// check as `refresh_failed` (`error`, and `left` as in a result of its own),
+/// which the next result that succeeds takes away. True when the earlier
+/// check was kept.
+fn keep_result(
+    results: &mut BTreeMap<String, serde_json::Value>,
+    id: &str,
+    result: serde_json::Value,
+) -> bool {
+    if result["ok"] != true {
+        if let Some(checked) = results.get_mut(id).filter(|r| r["ok"] == true) {
+            let mut failed = result;
+            if let Some(f) = failed.as_object_mut() {
+                f.remove("ok");
+            }
+            checked["refresh_failed"] = failed;
+            return true;
+        }
+    }
+    results.insert(id.to_string(), result);
+    false
 }
 
 // ------------------------------------------------- two programs, one folder --
@@ -349,7 +377,7 @@ fn pick_action(
 }
 
 /// How often the acting range takes each action (weighted by reach).
-fn range_freqs(view: &solver::query::NodeView) -> Vec<f64> {
+pub(crate) fn range_freqs(view: &solver::query::NodeView) -> Vec<f64> {
     let na = view.actions.len();
     let Some(actor) = view.player else {
         return vec![0.0; na];
@@ -368,7 +396,7 @@ fn range_freqs(view: &solver::query::NodeView) -> Vec<f64> {
         .collect()
 }
 
-fn same_combo(h: (u8, u8), want: (u8, u8)) -> bool {
+pub(crate) fn same_combo(h: (u8, u8), want: (u8, u8)) -> bool {
     (h.0 == want.0 && h.1 == want.1) || (h.0 == want.1 && h.1 == want.0)
 }
 
@@ -386,6 +414,377 @@ fn loss_of(evs: &[Option<f32>], freqs: &[f64], chosen: usize) -> Option<f64> {
     Some((best - mine).max(0.0))
 }
 
+/// One decision of the user's, as the splits need it: the solve, the steps
+/// to the decision, its view, the user's seat and their two cards.
+#[derive(Clone, Copy)]
+struct Decision<'a> {
+    solver: &'a Solver,
+    path: &'a [PathStep],
+    view: &'a solver::query::NodeView,
+    who: usize,
+    want: (u8, u8),
+}
+
+/// One split as the results keep it, or why there is none (`split_of`).
+type Split = Result<serde_json::Value, &'static str>;
+
+/// What is worked out once at one decision: the splits by `(base, target)`
+/// (`why_of` and `whys_of` ask for some of the same ones), and what the
+/// other player holds there (`opp_of`), which every split shares.
+#[derive(Default)]
+struct Splits {
+    known: Vec<((usize, usize), Split)>,
+    opp: Option<serde_json::Value>,
+}
+
+/// A hand's place in a 13 x 13 chart, as one number: a pair `13 * r + r`, a
+/// suited hand `13 * high + low`, an offsuit hand `13 * low + high` (ranks
+/// from 0 for a two to 12 for an ace). `whoCell` in web/js/hand_who.js reads it.
+fn chart_cell(c1: u8, c2: u8) -> u16 {
+    let (a, b) = (
+        solver::cards::rank(c1) as u16,
+        solver::cards::rank(c2) as u16,
+    );
+    let (hi, lo) = (a.max(b), a.min(b));
+    if solver::cards::suit(c1) == solver::cards::suit(c2) {
+        13 * hi + lo
+    } else {
+        13 * lo + hi
+    }
+}
+
+/// A kind of hand as one number: `8 * made + draw` of `report::classify`
+/// (`MADE` and `DRAW` there, the page's classify.js lists in the same order).
+/// A holding LEVEL with the user's cards (the same hand in other suits) is
+/// no better or weaker hand of its kind: it is `SAME_HAND`, as in WHY's
+/// words.
+fn kind_of(board: &[u8], c1: u8, c2: u8, level: bool) -> u16 {
+    if level {
+        return solver::reasons::SAME_HAND;
+    }
+    let (made, draw) = solver::report::classify(board, c1, c2);
+    8 * made as u16 + draw as u16
+}
+
+/// A share of the other player's range in hundredths of a percent, and an
+/// amount in thousandths of a big blind: whole numbers, so the many small
+/// entries of `from` and `opp` stay short in the results file.
+fn share_bp(x: f64) -> i64 {
+    (x * 1e4).round() as i64
+}
+fn milli_bb(x: f64) -> i64 {
+    (x * 1e3).round() as i64
+}
+
+/// What the other player holds at a decision, as the user's two cards meet
+/// it: `{kinds: [kind, ahead, behind, ...], cells: [cell, share, ...]}`,
+/// flat lists of whole numbers. A kind (`kind_of`) with the share of the
+/// range that is that kind and that the user's cards are ahead of on the board
+/// as it lies, and the share they are behind (the same hand, `SAME_HAND`, is
+/// neither: all of it comes first); a chart cell (`chart_cell`) with the
+/// share of the range it is. Shares in hundredths of a percent.
+fn opp_of(
+    solver: &Solver,
+    who: usize,
+    board: &[u8],
+    against: &[solver::reasons::Against],
+) -> serde_json::Value {
+    let hands = &solver.spot.hands[1 - who];
+    let mut kinds: BTreeMap<u16, [f64; 2]> = BTreeMap::new();
+    let mut cells: BTreeMap<u16, f64> = BTreeMap::new();
+    for a in against {
+        let h = &hands[a.hand as usize];
+        // the same hand is neither side's: all of it in the first place
+        let side = usize::from(!a.ahead && !a.level);
+        kinds
+            .entry(kind_of(board, h.c1, h.c2, a.level))
+            .or_default()[side] += a.share as f64;
+        *cells.entry(chart_cell(h.c1, h.c2)).or_default() += a.share as f64;
+    }
+    let kinds: Vec<i64> = kinds
+        .iter()
+        .flat_map(|(&k, s)| [k as i64, share_bp(s[0]), share_bp(s[1])])
+        .collect();
+    let cells: Vec<i64> = cells
+        .iter()
+        .filter(|(_, &s)| share_bp(s) > 0)
+        .flat_map(|(&c, &s)| [c as i64, share_bp(s)])
+        .collect();
+    serde_json::json!({ "kinds": kinds, "cells": cells })
+}
+
+/// Which of the other player's hands each part of a split comes from: one
+/// entry per part (`PARTS`' order), `[]` for a part that is nothing, else
+/// `[[kind, amount, share, ...], [cell, share, ...], raises]`, flat lists of
+/// whole numbers. Per kind of hand (`kind_of`) what it adds to the part, in
+/// thousandths of a big blind, and how much of the range is hands of that
+/// kind giving the reply the part is about (a holding that calls a bet 60%
+/// of the time counts 60% of itself in "called by"), in hundredths of a
+/// percent; the same share per chart cell (`chart_cell`), for a small chart
+/// of the hands a line of WHY means.
+///
+/// A RAISE can feed a part named for a call (a weaker hand's raise is value,
+/// a better hand's can be a draw or a block): it counts like a call, and
+/// `raises` says how much of the part's share is raises, so the page can say
+/// "call or raise".
+fn from_of(
+    solver: &Solver,
+    who: usize,
+    board: &[u8],
+    against: &[solver::reasons::Against],
+) -> serde_json::Value {
+    let hands = &solver.spot.hands[1 - who];
+    let np = solver::reasons::PARTS.len();
+    let mut kinds: Vec<BTreeMap<u16, [f64; 2]>> = vec![BTreeMap::new(); np];
+    let mut cells: Vec<BTreeMap<u16, f64>> = vec![BTreeMap::new(); np];
+    let mut raises = vec![0f64; np];
+    for a in against {
+        let h = &hands[a.hand as usize];
+        let (kind, cell) = (kind_of(board, h.c1, h.c2, a.level), chart_cell(h.c1, h.c2));
+        for r in &a.replies {
+            let part = r.part as usize;
+            let does = a.share as f64 * r.often as f64;
+            if r.raise && solver::reasons::PARTS[part] != "raised" {
+                raises[part] += does;
+            }
+            let k = kinds[part].entry(kind).or_default();
+            k[0] += r.amount as f64;
+            k[1] += does;
+            *cells[part].entry(cell).or_default() += does;
+        }
+    }
+    let parts: Vec<serde_json::Value> = (0..np)
+        .map(|part| {
+            let k: Vec<i64> = kinds[part]
+                .iter()
+                .filter(|(_, v)| milli_bb(v[0]) != 0 || share_bp(v[1]) > 0)
+                .flat_map(|(&k, v)| [k as i64, milli_bb(v[0]), share_bp(v[1])])
+                .collect();
+            if k.is_empty() {
+                return serde_json::json!([]);
+            }
+            let c: Vec<i64> = cells[part]
+                .iter()
+                .filter(|(_, &s)| share_bp(s) > 0)
+                .flat_map(|(&c, &s)| [c as i64, share_bp(s)])
+                .collect();
+            serde_json::json!([k, c, share_bp(raises[part])])
+        })
+        .collect();
+    serde_json::Value::Array(parts)
+}
+
+/// The rules a split kept with a hand was made by (`v` on it; none before 2).
+/// 3: a kind of the other player's hands is ahead or behind by the board as it
+/// lies, its gain or cost goes to one part whole, and a gain from a better
+/// hand that stays in is named by how it comes about (`part_of` in
+/// solver::reasons). 2: a river raise that the hand folds to was no bluff.
+/// The page offers hands kept under older rules their WHY again (`oldRules`
+/// in hand_why.js, `RULES` there is this number).
+const SPLIT_RULES: u32 = 3;
+
+/// What `target` earns the user's own cards more than `base` at their
+/// decision, split as Browse's WHY splits it (`solver::reasons`), read while
+/// the hand's solve is still here: `{v, base, target, river, closes, gain,
+/// parts, who, how, kinds, from}` (`v`: `SPLIT_RULES`; `how`: per part its
+/// amount by how the pot ends, `ReasonsHand::how`; `kinds`: what the other
+/// player's kinds of hands do, `ReasonsHand::kinds`; `from`: which hands each
+/// part comes from, `from_of`). One hand against the other player's whole
+/// range is a small part of what the flop's solve took. `Err` says why there is nothing:
+/// "plain" (the two cannot be compared, or the cards are not in the range),
+/// "range" (the range hardly ever takes `base`, so the line after it is not
+/// solved), "quiet" (the same for `target`).
+fn split_of(
+    at: &Decision,
+    base: Option<usize>,
+    target: Option<usize>,
+    seen: &mut Splits,
+) -> Result<serde_json::Value, &'static str> {
+    let Decision {
+        solver,
+        path,
+        view,
+        who,
+        want,
+    } = *at;
+    let plan = solver
+        .reasons_plan(path, base, target)
+        .map_err(|_| "plain")?;
+    let key = (plan.base, plan.target);
+    if let Some((_, known)) = seen.known.iter().find(|(k, _)| *k == key) {
+        return known.clone();
+    }
+    let mut opp = None;
+    let split = (|| {
+        if !plan.base_solved {
+            return Err("range");
+        }
+        if !plan.target_solved {
+            return Err("quiet");
+        }
+        let mine = solver.spot.hands[who]
+            .iter()
+            .position(|h| same_combo((h.c1, h.c2), want))
+            .ok_or("plain")?;
+        // the other player's hands by kind, on the board as it is at the decision
+        let board = solver::cards::parse_cards(&view.board.concat()).map_err(|_| "plain")?;
+        let groups: Vec<u16> = solver.spot.hands[1 - who]
+            .iter()
+            .map(|h| {
+                let (made, draw) = solver::report::classify(&board, h.c1, h.c2);
+                solver::reasons::story_group(made, draw)
+            })
+            .collect();
+        // one walk gives the hand's split and the holdings it comes from
+        let (hand, against) = solver
+            .reasons_one(&plan, mine, &groups)
+            .map_err(|_| "plain")?;
+        match (&hand.parts, hand.gain) {
+            (Some(parts), Some(gain)) => {
+                // to a ten-thousandth of a big blind: enough to pick words by
+                let r4 = |x: &f32| (*x as f64 * 1e4).round() / 1e4;
+                let how: Vec<Vec<f64>> = hand
+                    .how
+                    .iter()
+                    .map(|h| h.iter().map(r4).collect())
+                    .collect();
+                let kinds: Vec<(u16, i8, [f64; 3])> = hand
+                    .kinds
+                    .iter()
+                    .map(|(g, side, does)| (*g, *side, [0, 1, 2].map(|k| r4(&does[k]))))
+                    .collect();
+                opp = Some(opp_of(solver, who, &board, &against));
+                Ok(serde_json::json!({
+                    "v": SPLIT_RULES,
+                    "base": plan.base,
+                    "target": plan.target,
+                    "river": plan.river,
+                    "closes": plan.closes,
+                    "gain": gain,
+                    "parts": parts,
+                    "who": hand.who,
+                    "how": how,
+                    "kinds": kinds,
+                    "from": from_of(solver, who, &board, &against),
+                }))
+            }
+            _ => Err("plain"),
+        }
+    })();
+    // what the other player holds here is the same for every split
+    if seen.opp.is_none() {
+        seen.opp = opp;
+    }
+    seen.known.push((key, split.clone()));
+    split
+}
+
+/// WHY for the user's own cards at their decision: what the bet (or raise)
+/// gains over the check (or call). The bet explained is the user's own when
+/// they made one, else the one the range makes most.
+///
+/// `{base, target, river, closes, gain, parts, who}`, or `{none: why}` where
+/// there is nothing to say: "fold" (the user folded), "plain" (no bet or
+/// raise to compare with a check or call), "range" (the range hardly ever
+/// takes the check or call, so the line after it is not solved: a range bet
+/// the user went along with), "quiet" (the range hardly ever makes the bet or
+/// raise, and neither did the user). A hardly played action of the user's own
+/// was solved on before this (`play_sometimes`), so it has its line.
+fn why_of(at: &Decision, chosen: usize, seen: &mut Splits) -> serde_json::Value {
+    let kind = at.view.actions[chosen].kind.as_str();
+    if kind == "fold" {
+        return serde_json::json!({ "none": "fold" });
+    }
+    let target = matches!(kind, "bet" | "raise").then_some(chosen);
+    match split_of(at, None, target, seen) {
+        Ok(mut split) => {
+            // `whys` holds this split too, with the hands it comes from:
+            // once is enough in the results file
+            if let Some(split) = split.as_object_mut() {
+                split.remove("from");
+            }
+            split
+        }
+        Err(why) => serde_json::json!({ "none": why }),
+    }
+}
+
+/// The user's own action against EVERY other choice at the decision, one
+/// split each (the louder of the two is the one explained, see
+/// `reasons_plan`): why the solve's choice beats theirs when they erred, a
+/// call against a fold, one bet size against another. A choice the range
+/// hardly ever makes has no solved line to read and is left out; the user's
+/// own was solved on before this.
+fn whys_of(at: &Decision, chosen: usize, seen: &mut Splits) -> Vec<serde_json::Value> {
+    (0..at.view.actions.len())
+        .filter(|&other| other != chosen)
+        .filter_map(|other| {
+            let (base, target) = (chosen.min(other), chosen.max(other));
+            split_of(at, Some(base), Some(target), seen).ok()
+        })
+        .collect()
+}
+
+/// How often the other player folds to each bet or raise the user has at a
+/// decision, as the solve replies to someone holding the user's two cards
+/// (`Solver::action_shares` leaves out the hands those cards block): what a
+/// bluff there can count on. `None` for an action that is no bet or raise,
+/// and for one the range hardly makes that the user did not make either,
+/// since nobody was trained on the reply to it (the user's own was solved on
+/// before this).
+pub(crate) fn folds_of(
+    solver: &Solver,
+    path: &[PathStep],
+    view: &solver::query::NodeView,
+    freqs: &[f64],
+    chosen: usize,
+    want: (u8, u8),
+) -> Vec<Option<f64>> {
+    let mut line = path.to_vec();
+    view.actions
+        .iter()
+        .enumerate()
+        .map(|(a, action)| {
+            if !matches!(action.kind.as_str(), "bet" | "raise") {
+                return None;
+            }
+            if a != chosen && freqs[a] < PLAYED as f64 {
+                return None;
+            }
+            line.push(PathStep::Action { index: a });
+            let reply = solver.action_shares(&line, &[want.0, want.1]);
+            line.pop();
+            let (actions, shares) = reply.ok()?;
+            let fold = actions.iter().position(|r| r.kind == "fold")?;
+            Some(shares[fold])
+        })
+        .collect()
+}
+
+/// WHY for an answer given in practice: what a checked hand keeps with its
+/// decision (`why`, `whys`, `opp`), read off the open solve. A choice the
+/// range hardly makes has no solved line to read, the user's own included.
+pub(crate) fn answer_whys(
+    solver: &Solver,
+    path: &[PathStep],
+    view: &solver::query::NodeView,
+    who: usize,
+    want: (u8, u8),
+    chosen: usize,
+) -> serde_json::Value {
+    let at = Decision {
+        solver,
+        path,
+        view,
+        who,
+        want,
+    };
+    let mut seen = Splits::default();
+    let why = why_of(&at, chosen, &mut seen);
+    let whys = whys_of(&at, chosen, &mut seen);
+    serde_json::json!({ "why": why, "whys": whys, "opp": seen.opp })
+}
+
 struct Walked {
     decisions: Vec<serde_json::Value>,
     cut: serde_json::Value,
@@ -398,12 +797,15 @@ fn walk_hand(
     job: &HandJob,
     solved_to: f64,
     stop: &AtomicBool,
+    card: Option<&pipeline::Card>,
 ) -> Result<Option<Walked>, String> {
     let cards = solver::cards::parse_cards(&job.combo).map_err(|e| format!("your cards: {e}"))?;
     if cards.len() != 2 {
         return Err("your cards must be two cards".into());
     }
     let want = (cards[0], cards[1]);
+    // twice what the flop took (counted now: a solve on starts its own count)
+    let aside_rounds = (solver.iteration.saturating_mul(2)).clamp(ASIDE_ROUNDS.0, ASIDE_ROUNDS.1);
     let mut path: Vec<PathStep> = Vec::new();
     let mut out = Walked {
         decisions: Vec::new(),
@@ -443,9 +845,20 @@ fn walk_hand(
         };
         if who != job.hero {
             if freqs[chosen] < PLAYED as f64 {
+                // No solved range makes this play, so the user's answer to
+                // it has no check. Its pot odds still want an equity beside
+                // them, and one can be said honestly: the user's cards
+                // against everything the other player holds here, before
+                // the play (the page says that this is what it is).
+                let eq = view.players[job.hero]
+                    .hands
+                    .iter()
+                    .find(|h| same_combo((h.c1, h.c2), want))
+                    .and_then(|h| h.eq);
                 out.cut = serde_json::json!({
                     "street": view.street, "who": "other",
                     "action": view.actions[chosen].label, "freq": freqs[chosen],
+                    "eq": eq,
                 });
                 break;
             }
@@ -458,6 +871,9 @@ fn walk_hand(
             .iter()
             .find(|h| same_combo((h.c1, h.c2), want));
         let mine = held.and_then(|h| h.strategy.clone());
+        // how often these cards win at showdown against what the other
+        // player brings here, with no more betting
+        let eq = held.and_then(|h| h.eq);
         // how much of the user's cards the solve still brings here (1 = all)
         let held = held.map_or(0.0, |h| {
             if h.weight > 0.0 {
@@ -472,11 +888,12 @@ fn walk_hand(
             // and solve on, so its value is read off solved play
             solver.play_sometimes(&path, &[chosen])?;
             let target = (solved_to * 0.5).clamp(ASIDE_TARGET.0, ASIDE_TARGET.1);
-            let rounds = solver
-                .iteration
-                .saturating_mul(2)
-                .clamp(ASIDE_ROUNDS.0, ASIDE_ROUNDS.1);
-            let (its, pct, _) = report_solve(solver, rounds, target, stop);
+            // another hand's flop may be on the card: this one takes its turn
+            let mut solve_on = || report_solve(solver, aside_rounds, target, stop);
+            let (its, pct, _) = match card {
+                Some(card) => card.alone(solve_on),
+                None => solve_on(),
+            };
             if pct < 0.0 {
                 return Ok(None);
             }
@@ -492,6 +909,19 @@ fn walk_hand(
             .and_then(|h| h.evs.clone())
             .unwrap_or_default();
         let loss = loss_of(&evs, &freqs, chosen);
+        let at = Decision {
+            solver,
+            path: &path,
+            view: &view,
+            who,
+            want,
+        };
+        let mut seen = Splits::default();
+        let why = why_of(&at, chosen, &mut seen);
+        let whys = whys_of(&at, chosen, &mut seen);
+        // what the other player holds here, for the hands behind a line of WHY
+        let opp = seen.opp.take().unwrap_or(serde_json::Value::Null);
+        let folds = folds_of(solver, &path, &view, &freqs, chosen, want);
         out.decisions.push(serde_json::json!({
             "street": view.street,
             "board": view.board,
@@ -504,6 +934,16 @@ fn walk_hand(
             "evs": evs,
             "loss": loss,
             "aside": aside,
+            // why the bet earns more or less than the check with these cards
+            "why": why,
+            // the user's action against every other choice here
+            "whys": whys,
+            // the other player's range here by kind of hand and chart cell
+            "opp": opp,
+            // the user's equity with these cards, for the pot odds
+            "eq": eq,
+            // per action: how often the other player folds to that bet
+            "folds": folds,
             // where Browse opens: the steps before this decision
             "path": path,
         }));
@@ -618,6 +1058,139 @@ fn solve_order(n: usize, sizes: Option<&[f64]>) -> Vec<usize> {
     order
 }
 
+/// What the hands of a check have in common.
+struct Check<'a> {
+    stop: &'a AtomicBool,
+    max_iterations: u32,
+    target: f64,
+    cap_mb: f64,
+    gpu_only: bool,
+    share: &'a share::ShareState,
+    /// The other hands of an overlapped check (see pipeline.rs): their
+    /// memory and the card they share. `None`: one hand at a time.
+    batch: Option<(&'a pipeline::Room, &'a pipeline::Card)>,
+}
+
+/// A hand's flop, ready to be solved or (`solved`) to be walked.
+struct Flop<'a> {
+    // before `_room`: the memory is free before the claim on it is
+    solver: Solver,
+    /// The graphics card estimate of the solve, MB.
+    need_mb: f64,
+    card: CardStart,
+    seconds: f64,
+    solved: Option<(u32, f64, &'static str)>,
+    _room: Option<pipeline::Claim<'a>>,
+}
+
+/// First step of a hand: its flop's tree and arenas.
+fn set_up_job<'a>(check: &Check<'a>, job: &HandJob) -> Result<Flop<'a>, JobErr> {
+    if check.stop.load(Ordering::Relaxed) {
+        return Err(JobErr::Stopped);
+    }
+    let cap_mb = check.cap_mb;
+    let policy = batch_storage_policy();
+    let cfg = job.spot.to_spot_config().map_err(JobErr::Failed)?;
+    let node_cap = node_budget(cap_mb, &cfg, policy.budget_storage());
+    let built = Spot::new_with_limit(cfg, Some(node_cap)).map_err(JobErr::Failed)?;
+    let card_mb = check
+        .batch
+        .map_or_else(batch_card_mb, |(_, card)| card.budget_mb());
+    let (storage, arena_mb) =
+        policy
+            .choose(&built, cap_mb, 1.0, card_mb)
+            .map_err(|(_, arena_mb)| {
+                JobErr::Failed(format!(
+                    "the tree is too large ({arena_mb:.0} MB of solver data, cap {cap_mb:.0} MB)"
+                ))
+            })?;
+    let need_mb = built.vram_estimate_bytes() as f64 / 1e6;
+    let room = check
+        .batch
+        .map(|(room, _)| room.claim(arena_mb + batch_tree_mb(&built), cap_mb));
+    let solver = Solver::with_storage(Arc::new(built), storage);
+    let card = CardStart::of(&solver, card_mb.is_some());
+    Ok(Flop {
+        solver,
+        need_mb,
+        card,
+        seconds: 0.0,
+        solved: None,
+        _room: room,
+    })
+}
+
+/// Second step: the solve.
+fn solve_job<'a>(check: &Check<'a>, mut flop: Flop<'a>) -> Result<Flop<'a>, JobErr> {
+    let (stop, solver) = (check.stop, &mut flop.solver);
+    let card = std::mem::take(&mut flop.card);
+    let (max_iterations, target) = (check.max_iterations, check.target);
+    let t0 = std::time::Instant::now();
+    let (iterations, pct, engine) = if check.gpu_only {
+        match gpu_solve(solver, max_iterations, target, stop, &|_, _| {}, card) {
+            GpuRun::Done(iterations, pct) | GpuRun::TimedOut(iterations, pct) => (iterations, pct, "gpu"),
+            GpuRun::Stopped(_) => return Err(JobErr::Stopped),
+            GpuRun::Failed(why) => return Err(card_verdict(flop.need_mb, card_mb(), &why)),
+        }
+    } else {
+        report_solve_with_sync(solver, max_iterations, target, stop, true, card)
+    };
+    if pct < 0.0 {
+        return Err(JobErr::Stopped);
+    }
+    flop.solved = Some((iterations, pct, engine));
+    flop.seconds = t0.elapsed().as_secs_f64();
+    Ok(flop)
+}
+
+/// Last step: the hand walked through its solved flop.
+fn read_job(check: &Check, job: &HandJob, flop: Flop) -> Result<serde_json::Value, JobErr> {
+    let Flop {
+        mut solver,
+        seconds,
+        solved,
+        _room,
+        ..
+    } = flop;
+    let (iterations, pct, engine) = solved.expect("solved before it is read");
+    let t0 = std::time::Instant::now();
+    solver.ensure_symmetric();
+    // SHARE SOLVES may give this flop's solve, as it is, to the pool: before
+    // the walk, which may solve an unsolved line of the hand on
+    if let Some(lab) = &job.lab {
+        share::offer_solved(
+            check.share,
+            share::Finished {
+                solver: &solver,
+                view: None,
+                iterations,
+                exploit_pct: pct,
+                seconds: seconds + t0.elapsed().as_secs_f64(),
+                source: "my-hands",
+                lab: Some(lab),
+            },
+        );
+    }
+    let card = check.batch.map(|(_, card)| card);
+    let Some(walked) =
+        walk_hand(&mut solver, job, pct, check.stop, card).map_err(JobErr::Failed)?
+    else {
+        return Err(JobErr::Stopped);
+    };
+    Ok(serde_json::json!({
+        "ok": true,
+        "iterations": iterations,
+        "exploit_pct": pct,
+        "engine": engine,
+        "seconds": seconds + t0.elapsed().as_secs_f64(),
+        "aside_rounds": walked.aside_rounds,
+        "decisions": walked.decisions,
+        "cut": walked.cut,
+    }))
+}
+
+/// One hand on its own, step after step.
+#[cfg(test)]
 fn run_job(
     stop: &AtomicBool,
     job: &HandJob,
@@ -627,63 +1200,16 @@ fn run_job(
     gpu_only: bool,
     share: &share::ShareState,
 ) -> Result<serde_json::Value, JobErr> {
-    let storage = Storage::Compressed;
-    let cfg = job.spot.to_spot_config().map_err(JobErr::Failed)?;
-    let node_cap = node_budget(cap_mb, &cfg, storage);
-    let built = Spot::new_with_limit(cfg, Some(node_cap)).map_err(JobErr::Failed)?;
-    let arena_mb = built.arena_bytes_for(storage) as f64 / 1e6;
-    if arena_mb > cap_mb {
-        return Err(JobErr::Failed(format!(
-            "the tree is too large ({arena_mb:.0} MB of solver data, cap {cap_mb:.0} MB)"
-        )));
-    }
-    let need_mb = built.vram_estimate_bytes() as f64 / 1e6;
-    let mut solver = Solver::with_storage(Arc::new(built), storage);
-    let t0 = std::time::Instant::now();
-    let (iterations, pct, engine) = if gpu_only {
-        match gpu_solve(&mut solver, max_iterations, target, stop, &|_, _| {}) {
-            GpuRun::Done(iterations, pct) | GpuRun::TimedOut(iterations, pct) => {
-                (iterations, pct, "gpu")
-            }
-            GpuRun::Stopped(_) => return Err(JobErr::Stopped),
-            GpuRun::Failed(why) => return Err(card_verdict(need_mb, card_mb(), &why)),
-        }
-    } else {
-        report_solve(&mut solver, max_iterations, target, stop)
+    let check = Check {
+        stop,
+        max_iterations,
+        target,
+        cap_mb,
+        gpu_only,
+        share,
+        batch: None,
     };
-    if pct < 0.0 {
-        return Err(JobErr::Stopped);
-    }
-    solver.ensure_symmetric();
-    // SHARE SOLVES may give this flop's solve, as it is, to the pool: before
-    // the walk, which may solve an unsolved line of the hand on
-    if let Some(lab) = &job.lab {
-        share::offer_solved(
-            share,
-            share::Finished {
-                solver: &solver,
-                view: None,
-                iterations,
-                exploit_pct: pct,
-                seconds: t0.elapsed().as_secs_f64(),
-                source: "my-hands",
-                lab: Some(lab),
-            },
-        );
-    }
-    let Some(walked) = walk_hand(&mut solver, job, pct, stop).map_err(JobErr::Failed)? else {
-        return Err(JobErr::Stopped);
-    };
-    Ok(serde_json::json!({
-        "ok": true,
-        "iterations": iterations,
-        "exploit_pct": pct,
-        "engine": engine,
-        "seconds": t0.elapsed().as_secs_f64(),
-        "aside_rounds": walked.aside_rounds,
-        "decisions": walked.decisions,
-        "cut": walked.cut,
-    }))
+    read_job(&check, job, solve_job(&check, set_up_job(&check, job)?)?)
 }
 
 // ------------------------------------------------------------ endpoints --
@@ -827,59 +1353,84 @@ pub(crate) async fn run(
             let all: f64 = sizes.as_ref().map_or(0.0, |s| s.iter().sum());
             let (mut done, mut left, mut worked, mut fatal) = (0, 0, 0.0, None);
             let t1 = std::time::Instant::now();
-            for (i, &k) in solve_order(req.jobs.len(), sizes.as_deref())
-                .iter()
-                .enumerate()
-            {
-                let job = &req.jobs[k];
-                if app.hands.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                {
-                    let mut st = lock_unpoisoned(&app.hands.status);
-                    st.done = i;
-                    st.left = left;
-                    st.hand = job.id.clone();
-                    // the clock of the solving alone: the page works the pace out of it
-                    st.seconds = t1.elapsed().as_secs_f64();
-                    st.work = if all > 0.0 { worked / all } else { 0.0 };
-                }
-                let result = match run_job(
-                    &app.hands.stop,
-                    job,
-                    req.max_iterations,
-                    req.target,
-                    cap_mb,
-                    req.gpu_only,
-                    &app.share,
-                ) {
-                    Ok(r) => r,
-                    Err(JobErr::Stopped) => break,
-                    // one hand that cannot be solved does not end the run
-                    Err(JobErr::Failed(e)) => serde_json::json!({"ok": false, "error": e}),
-                    // kept, so the page can say why; CHECK THE REST tries it again
-                    Err(JobErr::Left(e)) => {
+            // While the card solves one flop, the next is set up and the last
+            // is read (pipeline.rs). Without a card the solve itself uses
+            // every core, so the hands go one after the other.
+            let (room, card) = (pipeline::Room::default(), pipeline::Card::new());
+            let overlap = card.budget_mb().is_some();
+            #[cfg(feature = "gpu")]
+            let _keep = overlap.then(solver::gpu::KeepStaging::new);
+            let check = Check {
+                stop: &app.hands.stop,
+                max_iterations: req.max_iterations,
+                target: req.target,
+                cap_mb,
+                gpu_only: req.gpu_only,
+                share: &app.share,
+                batch: overlap.then_some((&room, &card)),
+            };
+            let order = solve_order(req.jobs.len(), sizes.as_deref());
+            let job = |i: usize| &req.jobs[order[i]];
+            pipeline::run(
+                order.len(),
+                overlap,
+                |i| set_up_job(&check, job(i)),
+                |i, flop| {
+                    lock_unpoisoned(&app.hands.status).hand = job(i).id.clone();
+                    card.alone(|| solve_job(&check, flop))
+                },
+                |i, flop| read_job(&check, job(i), flop),
+                |i, checked| {
+                    let result = match checked {
+                        Ok(r) => r,
+                        Err(JobErr::Stopped) => return false,
+                        // one hand that cannot be solved does not end the run
+                        Err(JobErr::Failed(e)) => serde_json::json!({"ok": false, "error": e}),
+                        // kept, so the page can say why; CHECK THE REST tries it again
+                        Err(JobErr::Left(e)) => {
+                            serde_json::json!({"ok": false, "left": "gpu", "error": e})
+                        }
+                        Err(JobErr::NoCard(e)) => {
+                            // a hand solved again says so itself; one that was
+                            // never solved stays unsolved, for CHECK THE REST
+                            let id = &job(i).id;
+                            let checked = results.get(id).is_some_and(|r| r["ok"] == true);
+                            if checked {
+                                let failed = serde_json::json!({"ok": false, "error": e});
+                                keep_result(&mut results, id, failed);
+                            }
+                            fatal = Some((e, checked));
+                            // the hand after this one may be on the card
+                            app.hands.stop.store(true, Ordering::Relaxed);
+                            return false;
+                        }
+                    };
+                    // a hand whose flop was solved: with the option to also solve
+                    // on the pool's bet sizes, its Lab situation goes on the
+                    // worker's list, on a new random flop
+                    if let (Some(lab), true) = (&job(i).lab, result["ok"] == true) {
+                        share::offer_hand(&app.share, lab);
+                    }
+                    let too_big = result["left"] == "gpu";
+                    if !keep_result(&mut results, &job(i).id, result) && too_big {
                         left += 1;
-                        serde_json::json!({"ok": false, "left": "gpu", "error": e})
                     }
-                    Err(JobErr::NoCard(e)) => {
-                        fatal = Some(e);
-                        break;
+                    done = i + 1;
+                    worked += sizes.as_ref().map_or(0.0, |s| s[order[i]]);
+                    {
+                        let mut st = lock_unpoisoned(&app.hands.status);
+                        st.done = done;
+                        st.left = left;
+                        // the clock of the solving alone: the page works the pace out of it
+                        st.seconds = t1.elapsed().as_secs_f64();
+                        st.work = if all > 0.0 { worked / all } else { 0.0 };
                     }
-                };
-                // a hand whose flop was solved: with the option to also solve
-                // on the pool's bet sizes, its Lab situation goes on the
-                // worker's list, on a new random flop
-                if let (Some(lab), true) = (&job.lab, result["ok"] == true) {
-                    share::offer_hand(&app.share, lab);
-                }
-                results.insert(job.id.clone(), result);
-                done = i + 1;
-                worked += sizes.as_ref().map_or(0.0, |s| s[k]);
-                if done % 4 == 0 {
-                    let _ = save(&results);
-                }
-            }
+                    if done % 4 == 0 {
+                        let _ = save(&results);
+                    }
+                    true
+                },
+            );
             lock_unpoisoned(&app.hands.status).left = left;
             save(&results).map(|_| (done, fatal))
         }));
@@ -891,9 +1442,14 @@ pub(crate) async fn run(
         match outcome {
             Ok(Ok((done, fatal))) => {
                 st.done = done;
-                if let Some(why) = fatal {
+                if let Some((why, checked)) = fatal {
+                    let (kept, again) = if checked {
+                        (" The hand keeps its earlier check.", "try again")
+                    } else {
+                        ("", "press CHECK THE REST")
+                    };
                     st.error = format!(
-                        "{why} The check stopped there and solved nothing on the processor. Close other programs that use the card, or close GTOpen and start it again, then press CHECK THE REST."
+                        "{why} The check stopped there and solved nothing on the processor.{kept} Close other programs that use the card, or close GTOpen and start it again, then {again}."
                     );
                 }
             }
@@ -959,7 +1515,7 @@ pub(crate) async fn list() -> Json<serde_json::Value> {
             ));
         }
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     Json(serde_json::json!({
         "sessions": rows.into_iter().map(|r| r.1).collect::<Vec<_>>(),
     }))
@@ -1049,6 +1605,10 @@ pub(crate) async fn delete(
     std::fs::remove_file(&path).map_err(|e| bad_request(e.to_string()))?;
     Ok(Json(serde_json::json!({"ok": true})))
 }
+
+#[cfg(test)]
+#[path = "why_check_tests.rs"]
+mod why_check_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1281,6 +1841,37 @@ mod tests {
     /// chips, a line the solve plays must cost next to nothing, and a
     /// decision keeps what Browse needs to open it.
     #[test]
+    fn a_chart_cell_and_a_kind_are_one_number_each() {
+        let c = |s: &str| solver::cards::parse_cards(s).unwrap();
+        let cell = |s: &str| {
+            let h = c(s);
+            chart_cell(h[0], h[1])
+        };
+        // pairs on the diagonal, suited hands high card first, offsuit low first
+        assert_eq!(cell("2c2d"), 0);
+        assert_eq!(cell("AsAh"), 13 * 12 + 12);
+        assert_eq!(cell("AsKs"), 13 * 12 + 11);
+        assert_eq!(cell("KsAs"), 13 * 12 + 11);
+        assert_eq!(cell("AsKh"), 13 * 11 + 12);
+        assert_eq!(cell("7d2c"), 5);
+        let board = c("8s7dJh2h");
+        let kind = |s: &str| {
+            let h = c(s);
+            let k = kind_of(&board, h[0], h[1], false) as usize;
+            (solver::report::MADE[k / 8], solver::report::DRAW[k % 8])
+        };
+        // the same hand in other suits is a kind of its own
+        let h = c("JdTs");
+        assert_eq!(
+            kind_of(&board, h[0], h[1], true),
+            solver::reasons::SAME_HAND
+        );
+        assert_eq!(kind("JsTc"), ("top_pair", "gutshot"));
+        assert_eq!(kind("8h3h"), ("second_pair", "fd"));
+        assert_eq!(kind("7c6c"), ("third_pair", "no_draw"));
+    }
+
+    #[test]
     fn a_hand_is_solved_and_walked() {
         let stop = AtomicBool::new(false);
         // first to act with a set of kings: check, call the flop bet, check
@@ -1316,13 +1907,154 @@ mod tests {
         let decisions = out["decisions"].as_array().unwrap();
         // every decision of the user up to where the walk ended
         assert!(!decisions.is_empty());
+        let mut seen_why = 0;
         for d in decisions {
             let na = d["actions"].as_array().unwrap().len();
             assert_eq!(d["freqs"].as_array().unwrap().len(), na);
             assert_eq!(d["evs"].as_array().unwrap().len(), na);
             assert!(d["loss"].as_f64().unwrap() >= 0.0);
             assert!(d["path"].is_array());
+            // the pot odds' numbers: the cards' equity, and per action how
+            // often the other player folds to it (a bet or raise only)
+            let eq = d["eq"].as_f64().unwrap();
+            assert!((0.0..=1.0).contains(&eq), "{d}");
+            let folds = d["folds"].as_array().unwrap();
+            assert_eq!(folds.len(), na);
+            for (a, f) in folds.iter().enumerate() {
+                let loud = matches!(d["actions"][a]["kind"].as_str(), Some("bet" | "raise"));
+                let solved = a as u64 == d["chosen"].as_u64().unwrap()
+                    || d["freqs"][a].as_f64().unwrap() >= PLAYED as f64;
+                if loud && solved {
+                    assert!((0.0..=1.0).contains(&f.as_f64().unwrap()), "{d}");
+                } else {
+                    assert!(f.is_null(), "{d}");
+                }
+            }
+            // WHY: the parts add up to the bet's value less the check's, and
+            // each part's hands add up to the part
+            let why = &d["why"];
+            let chosen = d["chosen"].as_u64().unwrap() as usize;
+            if d["actions"][chosen]["kind"] == "fold" {
+                assert_eq!(why["none"], "fold");
+            }
+            if let Some(parts) = why["parts"].as_array() {
+                let (base, target) = (
+                    why["base"].as_u64().unwrap() as usize,
+                    why["target"].as_u64().unwrap() as usize,
+                );
+                assert!(matches!(
+                    d["actions"][base]["kind"].as_str(),
+                    Some("check" | "call")
+                ));
+                assert!(matches!(
+                    d["actions"][target]["kind"].as_str(),
+                    Some("bet" | "raise")
+                ));
+                let sum: f64 = parts.iter().map(|x| x.as_f64().unwrap()).sum();
+                let gap = d["evs"][target].as_f64().unwrap() - d["evs"][base].as_f64().unwrap();
+                assert!((sum - gap).abs() < 0.01, "{sum} vs {gap}: {d}");
+                assert!((why["gain"].as_f64().unwrap() - gap).abs() < 0.01);
+                assert_eq!(parts.len(), solver::reasons::PARTS.len());
+                for (k, part) in parts.iter().enumerate() {
+                    let from: f64 = why["who"][k]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|g| g[1].as_f64().unwrap())
+                        .sum();
+                    assert!((from - part.as_f64().unwrap()).abs() < 0.01, "{d}");
+                }
+                seen_why += 1;
+            } else {
+                assert!(why["none"].is_string(), "{d}");
+            }
+            // the user's action against every other choice: each split is
+            // about the action taken, explains the louder of the two and adds
+            // up to what the solve says the two are worth
+            for w in d["whys"].as_array().unwrap() {
+                let (base, target) = (
+                    w["base"].as_u64().unwrap() as usize,
+                    w["target"].as_u64().unwrap() as usize,
+                );
+                assert!(base < target && (base == chosen || target == chosen), "{d}");
+                let sum: f64 = w["parts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_f64().unwrap())
+                    .sum();
+                let gap = d["evs"][target].as_f64().unwrap() - d["evs"][base].as_f64().unwrap();
+                assert!((sum - gap).abs() < 0.01, "{sum} vs {gap}: {d}");
+                assert_eq!(
+                    w["closes"],
+                    d["actions"][target]["kind"] == "call",
+                    "only a call ends the betting: {d}"
+                );
+                // which hands each part comes from: per kind of hand an
+                // amount (thousandths of a bb) that adds up to the part, and
+                // a share of the other player's range no bigger than the
+                // kind is there; the chart cells hold the same shares
+                let opp = &d["opp"];
+                let flat = |v: &serde_json::Value| -> Vec<i64> {
+                    v.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_i64().unwrap())
+                        .collect()
+                };
+                let (held, cells) = (flat(&opp["kinds"]), flat(&opp["cells"]));
+                let all: i64 = held.chunks(3).map(|k| k[1] + k[2]).sum();
+                assert!(
+                    (all - 10_000).abs() <= 30,
+                    "the kinds are the whole range: {d}"
+                );
+                let all: i64 = cells.chunks(2).map(|c| c[1]).sum();
+                assert!(
+                    (all - 10_000).abs() <= 60,
+                    "the cells are the whole range: {d}"
+                );
+                let from = w["from"].as_array().unwrap();
+                assert_eq!(from.len(), solver::reasons::PARTS.len());
+                for (k, f) in from.iter().enumerate() {
+                    let part = w["parts"][k].as_f64().unwrap();
+                    if f.as_array().unwrap().is_empty() {
+                        assert!(
+                            part.abs() < 0.002,
+                            "{} has no hands: {d}",
+                            solver::reasons::PARTS[k]
+                        );
+                        continue;
+                    }
+                    let (kinds, chart) = (flat(&f[0]), flat(&f[1]));
+                    let sum: i64 = kinds.chunks(3).map(|x| x[1]).sum();
+                    assert!(
+                        (sum as f64 / 1e3 - part).abs() < 0.02,
+                        "{sum} vs {part}: {d}"
+                    );
+                    for x in kinds.chunks(3) {
+                        let of = held.chunks(3).find(|h| h[0] == x[0]).unwrap();
+                        assert!(x[2] <= of[1] + of[2] + 2, "more than the kind holds: {d}");
+                    }
+                    let (a, b): (i64, i64) = (
+                        kinds.chunks(3).map(|x| x[2]).sum(),
+                        chart.chunks(2).map(|x| x[1]).sum(),
+                    );
+                    assert!((a - b).abs() <= 60, "kinds {a} vs cells {b}: {d}");
+                    // the raises among them are some of them
+                    let raises = f[2].as_i64().unwrap();
+                    assert!((0..=a + 2).contains(&raises), "{raises} of {a}: {d}");
+                    for x in chart.chunks(2) {
+                        assert!((0..169).contains(&x[0]));
+                        let of = cells.chunks(2).find(|c| c[0] == x[0]).unwrap();
+                        assert!(x[1] <= of[1] + 2, "more than the cell holds: {d}");
+                    }
+                }
+            }
+            // the bet against the check is in `whys` with its hands: `why`
+            // does not carry them a second time
+            assert!(why.get("from").is_none(), "{d}");
         }
+        assert!(seen_why > 0, "no decision of this hand got a WHY: {out}");
         assert_eq!(decisions[0]["street"], 0);
         assert_eq!(decisions[0]["path"].as_array().unwrap().len(), 0);
         if out["cut"].is_null() {
@@ -1332,7 +2064,155 @@ mod tests {
             assert_eq!(last["actions"][fold]["kind"], "fold");
             // top set folding to a 75% bet gives up at least the pot it faced
             assert!(last["loss"].as_f64().unwrap() > 5.0, "{last}");
+            // and the fold is explained: what the call earns over it
+            let call = last["whys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|w| w["base"] == fold as u64 && w["closes"] == true)
+                .unwrap_or_else(|| panic!("no call against the fold: {last}"));
+            assert!(call["gain"].as_f64().unwrap() > 5.0, "{last}");
+            // a river call ends the hand, so the cards get all of their
+            // equity: what the call is worth is that share of the pot with
+            // the call in it, less the call (the page's EQR is then 100%)
+            let call_at = last["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|a| a["kind"] == "call")
+                .unwrap();
+            let (pot, to_call) = (last["pot"].as_f64().unwrap(), 9.0);
+            let worth =
+                last["evs"][call_at].as_f64().unwrap() - last["evs"][fold].as_f64().unwrap();
+            let share = (worth + to_call) / (pot + to_call);
+            let eq = last["eq"].as_f64().unwrap();
+            assert!((share - eq).abs() < 0.01, "{share} vs {eq}: {last}");
         }
+    }
+
+    /// A play of the other player that their range does not make ends the
+    /// walk, and the cut keeps the user's equity against everything they
+    /// held before it: here a fold by a range that is top set alone.
+    #[test]
+    fn a_cut_by_the_other_player_keeps_the_users_equity() {
+        let stop = AtomicBool::new(false);
+        let steps = serde_json::json!([
+            {"kind": "action", "who": 0, "action": "bet", "to": 3.0},
+            {"kind": "action", "who": 1, "action": "fold"},
+        ]);
+        let mut job = job(steps, 0, "7h7c");
+        job.spot.range_ip = "KK".into();
+        let Ok(out) = run_job(
+            &stop,
+            &job,
+            200,
+            0.5,
+            4000.0,
+            false,
+            &share::ShareState::default(),
+        ) else {
+            panic!("the hand was not solved");
+        };
+        // the user's own bet is checked, the fold of a set is not a solved play
+        assert_eq!(out["decisions"].as_array().unwrap().len(), 1, "{out}");
+        let cut = &out["cut"];
+        assert_eq!(cut["who"], "other", "{out}");
+        assert_eq!(cut["action"], "Fold", "{out}");
+        assert!(cut["freq"].as_f64().unwrap() < PLAYED as f64, "{out}");
+        // a set of sevens against a set of kings wins with the last seven
+        // alone: one card of 43 on the turn or the river
+        let eq = cut["eq"].as_f64().unwrap();
+        assert!((0.03..0.06).contains(&eq), "{eq}: {out}");
+    }
+
+    /// The user's own bet is explained whatever the solve thinks of it: a
+    /// bet the range hardly makes is solved on first (`aside`), and then
+    /// both the bet and the check have a solved line to compare.
+    #[test]
+    fn the_users_own_bet_gets_its_why() {
+        let stop = AtomicBool::new(false);
+        // first to act with bottom set: a bet on the flop, called
+        let steps = serde_json::json!([
+            {"kind": "action", "who": 0, "action": "bet", "to": 3.0},
+            {"kind": "action", "who": 1, "action": "call"},
+        ]);
+        let job = job(steps, 0, "2h2d");
+        let Ok(out) = run_job(
+            &stop,
+            &job,
+            200,
+            0.5,
+            4000.0,
+            false,
+            &share::ShareState::default(),
+        ) else {
+            panic!("the hand was not solved");
+        };
+        let d = &out["decisions"][0];
+        let why = &d["why"];
+        let bet = d["chosen"].as_u64().unwrap();
+        assert_eq!(d["actions"][bet as usize]["kind"], "bet");
+        if d["aside"] == true {
+            assert!(why["parts"].is_array(), "{d}");
+        }
+        match why["none"].as_str() {
+            // the range hardly ever checks: no solved check to compare with
+            Some(none) => assert_eq!(none, "range", "{d}"),
+            None => {
+                assert_eq!(why["target"].as_u64(), Some(bet));
+                assert_eq!(why["river"], false);
+            }
+        }
+    }
+
+    /// Solving a checked hand's flop again, on a file as an older check left
+    /// it: only a success may take the place of what was checked.
+    #[test]
+    fn a_checked_hand_keeps_its_check_until_another_succeeds() {
+        let dir = lock_dir("refresh");
+        let doc = dir.join("a.json");
+        // WHY of rules 2, with no sign of anything else wrong
+        let old = serde_json::json!({
+            "ok": true, "exploit_pct": 0.29, "cut": null,
+            "decisions": [{"street": 0, "chosen": 1, "loss": 0.4, "whys": [
+                {"v": 2, "base": 0, "target": 1, "parts": [{"part": "draw", "ev": 0.2}]},
+            ]}],
+        });
+        let too_big = serde_json::json!({"ok": false, "left": "gpu", "error": "no room"});
+        let failed = serde_json::json!({"ok": false, "error": "the tree is too large"});
+        let new = serde_json::json!({"ok": true, "exploit_pct": 0.28, "decisions": []});
+        // each step reads the file and writes it back, as a run does
+        let file = |id: &str, result: &serde_json::Value| {
+            let mut results = read_results(&doc);
+            let kept = keep_result(&mut results, id, result.clone());
+            write_atomic(
+                &flops_path(&doc),
+                &serde_json::json!({ "results": results }),
+            )
+            .unwrap();
+            (kept, read_results(&doc)[id].clone())
+        };
+        let with = |note: serde_json::Value| {
+            let mut v = old.clone();
+            v["refresh_failed"] = note;
+            v
+        };
+        assert_eq!(file("1", &old), (false, old.clone()));
+
+        // left out, then an error: the check stays, the last failure beside it
+        let note = serde_json::json!({"left": "gpu", "error": "no room"});
+        assert_eq!(file("1", &too_big), (true, with(note)));
+        let note = serde_json::json!({"error": "the tree is too large"});
+        assert_eq!(file("1", &failed), (true, with(note)));
+        // a success takes its place, and the failure goes with it
+        assert_eq!(file("1", &new), (false, new.clone()));
+
+        // a hand that was never solved says why, as before
+        assert_eq!(file("2", &too_big), (false, too_big.clone()));
+        assert_eq!(file("2", &failed), (false, failed.clone()));
+        assert_eq!(file("2", &new), (false, new.clone()));
+        assert_eq!(read_results(&doc)["1"], new, "the other hand is untouched");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1440,5 +2320,64 @@ mod tests {
         let mut turn = job(serde_json::json!([]), 0, "KhKd");
         turn.spot.board = "Ks7d2c5h".into();
         assert!(check_job(&turn).is_err());
+    }
+
+    /// Three hands one after the other and overlapped (pipeline.rs): the
+    /// same results, a hand that cannot be solved among them.
+    #[test]
+    fn overlapped_hands_get_the_same_results() {
+        let steps = serde_json::json!([
+            {"kind": "action", "who": 0, "action": "check"},
+            {"kind": "action", "who": 1, "action": "bet", "to": 4.5},
+            {"kind": "action", "who": 0, "action": "call"},
+        ]);
+        let mut jobs: Vec<HandJob> = ["KhKd", "AhKh", "QhJh"]
+            .iter()
+            .map(|combo| job(steps.clone(), 0, combo))
+            .collect();
+        for (job, board) in jobs.iter_mut().zip(["Ks7d2c", "Ts9s4d", "8h8c3h"]) {
+            job.spot.board = board.into();
+            job.spot.effective_stack = 9.0;
+            job.spot.max_raises = 1;
+        }
+        jobs[1].spot.range_oop = "not a range".into();
+        let stop = AtomicBool::new(false);
+        let share = share::ShareState::default();
+        let mut all = Vec::new();
+        for overlap in [false, true] {
+            let (room, card) = (pipeline::Room::default(), pipeline::Card::new());
+            let check = Check {
+                stop: &stop,
+                max_iterations: 60,
+                target: 0.5,
+                cap_mb: 4000.0,
+                gpu_only: false,
+                share: &share,
+                batch: overlap.then_some((&room, &card)),
+            };
+            let mut heard = Vec::new();
+            pipeline::run(
+                jobs.len(),
+                overlap,
+                |i| set_up_job(&check, &jobs[i]),
+                |_, flop| card.alone(|| solve_job(&check, flop)),
+                |i, flop| read_job(&check, &jobs[i], flop),
+                |i, out| {
+                    heard.push(match out {
+                        Ok(mut v) => {
+                            v.as_object_mut().unwrap().remove("seconds");
+                            format!("{i}: {v}")
+                        }
+                        Err(JobErr::Failed(e)) => format!("{i} failed: {e}"),
+                        Err(_) => panic!("hand {i}"),
+                    });
+                    true
+                },
+            );
+            all.push(heard);
+        }
+        assert_eq!(all[0].len(), 3);
+        assert!(all[0][1].starts_with("1 failed"), "{}", all[0][1]);
+        assert!(all[0] == all[1], "the results differ");
     }
 }

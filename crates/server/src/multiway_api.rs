@@ -22,6 +22,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use solver::{
     cfr::Algorithm,
+    check_plan::CheckPlan,
     multiway::{
         query::{exploit_view, node_view, MwNodeView},
         tree::MwTreeConfig,
@@ -207,7 +208,12 @@ fn spot_request_from_config(config: &MwSpotConfig) -> MwSpotRequest {
 }
 
 fn spot_config(req: &MwSpotRequest) -> Result<MwSpotConfig, String> {
-    if !(req.starting_pot > 0.0) || req.stacks.iter().any(|&s| !(s > 0.0)) {
+    if req.starting_pot.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+        || req
+            .stacks
+            .iter()
+            .any(|&s| s.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater))
+    {
         return Err("pot and stacks must be positive".into());
     }
     if !(0.0..=100.0).contains(&req.rake_pct) {
@@ -254,7 +260,7 @@ fn spot_config(req: &MwSpotRequest) -> Result<MwSpotConfig, String> {
 fn tree_info(spot: &MwSpot, build_secs: f64) -> MwTreeInfo {
     #[cfg(feature = "gpu")]
     let (gpu_mb, gpu_min_mb) = {
-        let (full, min) = solver::multiway::gpu::estimate_device_bytes(spot, Algorithm::Dcfr);
+        let (full, _, min) = solver::multiway::gpu::estimate_with_small(spot, Algorithm::Dcfr);
         (full as f64 / 1e6, min as f64 / 1e6)
     };
     #[cfg(not(feature = "gpu"))]
@@ -401,8 +407,10 @@ struct SolveRequest {
     max_seconds: Option<f64>,
     #[serde(default = "default_target")]
     target_exploit_pct: f64,
-    #[serde(default = "default_check")]
-    check_every: u32,
+    /// Measure the accuracy every so many rounds. Left out (the page does),
+    /// the solve works out by itself when to look (`CheckPlan`).
+    #[serde(default)]
+    check_every: Option<u32>,
     /// auto | gpu | cpu
     #[serde(default)]
     engine: Option<String>,
@@ -414,9 +422,6 @@ fn default_iters() -> u32 {
 }
 fn default_target() -> f64 {
     0.3
-}
-fn default_check() -> u32 {
-    10
 }
 
 /// True while a three-player solve runs.
@@ -504,6 +509,44 @@ fn record(status: &Mutex<MwStatus>, pr: &solver::multiway::MwProgress, base_iter
     });
 }
 
+/// Give a solve that starts from nothing its quick first pass
+/// (`solver::first_pass`) where that saves time. When it had one the solver
+/// holds a warm start, and what comes back is its start on the card. Whatever
+/// goes wrong here, the solve just starts from nothing, as it would have
+/// without.
+#[cfg(feature = "gpu")]
+fn first_pass(
+    solver: &Mutex<MwSolver>,
+    stop: &AtomicBool,
+    status: &Mutex<MwStatus>,
+    req: &SolveRequest,
+    started: Instant,
+) -> Option<solver::multiway::gpu::MwGpuReady> {
+    use solver::first_pass::{MwFirstPass, Plan};
+    let (plan, mut pass) = {
+        let s = lock_unpoisoned(solver);
+        let plan = Plan::of_three(&s, req.target_exploit_pct)?;
+        (plan, MwFirstPass::new(&s, plan).ok()?)
+    };
+    lock_unpoisoned(status).gpu = true;
+    let mut rounds = 0;
+    // STOP: go on with what it knows by now (`run` then plays one round of
+    // the real game and measures that)
+    while !stop.load(Ordering::Relaxed) {
+        match pass.round() {
+            Ok(true) => rounds += 1,
+            Ok(false) => break,
+            Err(_) => return None,
+        }
+        let mut st = lock_unpoisoned(status);
+        st.iteration = plan.counts_as(rounds);
+        st.elapsed_secs = started.elapsed().as_secs_f64();
+    }
+    let (warm, ready) = pass.hand_over().ok()?;
+    *lock_unpoisoned(solver) = warm;
+    Some(ready)
+}
+
 /// Solve worker: GPU when allowed and it fits, else CPU. Returns the final
 /// state name.
 fn run(
@@ -514,13 +557,27 @@ fn run(
     req: SolveRequest,
     engine: String,
 ) -> Result<&'static str, String> {
-    let check = req.check_every.max(1);
     #[cfg(feature = "gpu")]
     if engine != "cpu" {
+        use solver::multiway::gpu::{MwGpuOptions, MwGpuSolver, SmallNumbers};
+        let started = Instant::now();
+        let headstart = first_pass(&solver, &stop, &status, &req, started);
+        let started = headstart.as_ref().map(|_| started);
+        if discard.load(Ordering::Relaxed) {
+            return Ok("stopped"); // another spot takes its place
+        }
         let gpu = {
             let mut s = lock_unpoisoned(&solver);
-            s.ensure_symmetric();
-            solver::multiway::gpu::MwGpuSolver::from_solver(&s)
+            // (the card reads none of the branches this fills)
+            if headstart.is_none() {
+                s.ensure_symmetric();
+            }
+            // what does not fit otherwise is solved in smaller numbers
+            let options = MwGpuOptions {
+                small: SmallNumbers::ToFit,
+                ..Default::default()
+            };
+            MwGpuSolver::from_solver_ready(&s, &options, headstart)
         };
         match gpu {
             Ok(mut g) => {
@@ -530,18 +587,20 @@ fn run(
                     st.gpu_used_mb = g.device_bytes() as f64 / 1e6;
                 }
                 let base = g.iteration;
-                let start = Instant::now();
-                let mut last_sync = Instant::now();
-                // A download costs about a second per 20 GB of arenas; keep
-                // it under ~10% of the solve time.
-                let mut sync_every = 3.0f64;
+                // the time shown is the user's wait, so a first pass counts
+                let start = started.unwrap_or_else(Instant::now);
+                // Keeps the browsable copy fresh.
+                let mut copies = solver::check_plan::CopyPace::new();
                 let mut synced = true;
                 let mut done = false;
-                // An evaluation costs about two iterations; on big trees,
-                // space checks so they stay under ~20% of the solve time.
-                let mut eval_cost = 0.0f64;
-                let mut last_check = Instant::now();
-                while g.iteration < base + req.max_iterations && !stop.load(Ordering::Relaxed) {
+                let mut plan =
+                    CheckPlan::postflop(base, req.target_exploit_pct).every(base, req.check_every);
+                while g.iteration < base + req.max_iterations {
+                    // a warm start has no strategy to show before its first round
+                    let bare = started.is_some() && g.iteration == base;
+                    if stop.load(Ordering::Relaxed) && !bare {
+                        break;
+                    }
                     g.iterate()?;
                     g.synchronize()?;
                     synced = false;
@@ -549,28 +608,19 @@ fn run(
                     let timed_out = req.max_seconds.is_some_and(|lim| {
                         lim.is_finite() && lim > 0.0 && start.elapsed().as_secs_f64() >= lim
                     });
-                    let due =
-                        k % check == 0 && last_check.elapsed().as_secs_f64() >= 4.0 * eval_cost;
-                    if due || k >= req.max_iterations || timed_out {
-                        let te = Instant::now();
+                    if plan.due(g.iteration) || k >= req.max_iterations || timed_out {
                         let pr = g.progress(start.elapsed().as_secs_f64())?;
-                        eval_cost = te.elapsed().as_secs_f64();
-                        last_check = Instant::now();
+                        plan.measured(g.iteration, pr.exploit_pct_pot);
                         record(&status, &pr, base, true);
                         done = pr.exploit_pct_pot <= req.target_exploit_pct || timed_out;
-                        // Keep the browsable copy fresh without paying for a
-                        // download at every check.
-                        if done || last_sync.elapsed().as_secs_f64() > sync_every {
-                            let t = Instant::now();
-                            let s = g.to_cpu()?;
-                            *lock_unpoisoned(&solver) = s;
-                            sync_every = sync_every.max(10.0 * t.elapsed().as_secs_f64());
-                            last_sync = Instant::now();
-                            synced = true;
-                        }
-                        if done {
-                            break;
-                        }
+                    }
+                    if done || k >= req.max_iterations || copies.due() {
+                        let s = copies.copied(|| g.to_cpu())?;
+                        *lock_unpoisoned(&solver) = s;
+                        synced = true;
+                    }
+                    if done {
+                        break;
                     }
                 }
                 if !synced && !discard.load(Ordering::Relaxed) {
@@ -601,6 +651,7 @@ fn run(
     let start = Instant::now();
     let mut done = false;
     let mut checked = base;
+    let mut plan = CheckPlan::postflop(base, req.target_exploit_pct).every(base, req.check_every);
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -615,9 +666,10 @@ fn run(
         let timed_out = req.max_seconds.is_some_and(|lim| {
             lim.is_finite() && lim > 0.0 && start.elapsed().as_secs_f64() >= lim
         });
-        if k % check == 0 || k >= req.max_iterations || timed_out {
+        if plan.due(s.iteration) || k >= req.max_iterations || timed_out {
             let pr = s.progress(start.elapsed().as_secs_f64());
             checked = s.iteration;
+            plan.measured(checked, pr.exploit_pct_pot);
             drop(s);
             record(&status, &pr, base, false);
             if pr.exploit_pct_pot <= req.target_exploit_pct || timed_out {
@@ -831,4 +883,85 @@ async fn list_saves() -> Json<Vec<SaveEntry>> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Json(out)
+}
+
+#[cfg(all(test, feature = "gpu"))]
+mod first_pass_tests {
+    use super::*;
+    use solver::{first_pass::Plan, multiway::MwTreeConfig, tree::parse_sizes, warm::WARM_CLOCK};
+
+    /// While it lives, small flops get a first pass too.
+    struct EveryFlop(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    impl EveryFlop {
+        fn new() -> Self {
+            static ONE_TEST: Mutex<()> = Mutex::new(());
+            let turn = lock_unpoisoned(&ONE_TEST);
+            std::env::set_var("SOLVER_FIRST_PASS", "1");
+            EveryFlop(turn)
+        }
+    }
+    impl Drop for EveryFlop {
+        fn drop(&mut self) {
+            std::env::remove_var("SOLVER_FIRST_PASS");
+        }
+    }
+
+    /// A small flop, solved until the first pass has gone a few rounds and is
+    /// then stopped (`discard`: because another spot takes its place).
+    fn stopped_early(discard: bool) -> (MwSolver, MwStatus) {
+        let _every = EveryFlop::new();
+        let bets = parse_sizes("66").unwrap();
+        let spot = MwSpot::new(MwSpotConfig {
+            board: "Ks9d4c".into(),
+            ranges: ["AA,KQs,QJs,99,44", "KK-JJ,AKs,JTs,77", "QQ-88,AQs,T9s,KQo"].map(String::from),
+            tree: MwTreeConfig::uniform(30.0, 45.0, &bets, &[]),
+            seats: None,
+        })
+        .unwrap();
+        let solver = MwSolver::new(Arc::new(spot), Storage::Compressed);
+        assert!(Plan::of_three(&solver, 0.1).is_some());
+        let solver = Arc::new(Mutex::new(solver));
+        let status = Arc::new(Mutex::new(MwStatus::default()));
+        let [stop, thrown_away] = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+        let req = SolveRequest {
+            max_iterations: 1000,
+            target_exploit_pct: 0.1,
+            check_every: None,
+            engine: None,
+            algorithm: None,
+        };
+        let solve = {
+            let (solver, stop) = (solver.clone(), stop.clone());
+            let (status, thrown_away) = (status.clone(), thrown_away.clone());
+            std::thread::spawn(move || run(solver, stop, thrown_away, status, req, "gpu".into()))
+        };
+        while lock_unpoisoned(&status).iteration == 0 && !solve.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        thrown_away.store(discard, Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(solve.join().unwrap(), Ok("stopped"));
+        let status = lock_unpoisoned(&status).clone();
+        let solver = Arc::into_inner(solver).unwrap().into_inner().unwrap();
+        (solver, status)
+    }
+
+    #[test]
+    fn stop_in_the_first_pass_shows_the_real_accuracy() {
+        let (solver, st) = stopped_early(false);
+        assert!(st.gpu);
+        assert_eq!(
+            (st.iteration, solver.iteration),
+            (WARM_CLOCK + 1, WARM_CLOCK + 1)
+        );
+        let real = solver.progress(0.0).exploit_pct_pot;
+        let shown = st.exploit_pct;
+        assert!((shown - real).abs() < 0.05, "{shown} shown, really {real}");
+    }
+
+    #[test]
+    fn a_new_spot_ends_the_first_pass_at_once() {
+        let (solver, st) = stopped_early(true);
+        assert!(st.history.is_empty() && solver.iteration <= WARM_CLOCK);
+    }
 }

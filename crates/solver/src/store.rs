@@ -7,6 +7,7 @@
 //! memory, and because CFR on large trees is memory-bandwidth-bound it also
 //! speeds up iteration.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// A flat buffer that allows unsafe disjoint mutable access from multiple
@@ -28,6 +29,11 @@ impl<T: Copy + Default> ArenaBuf<T> {
         ArenaBuf { buf, ptr }
     }
 
+    /// Mutable view of `len` entries at `offset`.
+    ///
+    /// # Safety
+    /// The caller must not hold another reference to the same range, and no
+    /// other thread may write it concurrently (see the [`ArenaBuf`] contract).
     #[inline(always)]
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn slice(&self, offset: u64, len: usize) -> &mut [T] {
@@ -35,12 +41,16 @@ impl<T: Copy + Default> ArenaBuf<T> {
         std::slice::from_raw_parts_mut(self.ptr.add(offset as usize), len)
     }
 
+    /// # Safety
+    /// `idx` must be in bounds and no other reference to it may be live.
     #[inline(always)]
     pub unsafe fn read_at(&self, idx: usize) -> T {
         debug_assert!(idx < self.buf.len());
         *self.ptr.add(idx)
     }
 
+    /// # Safety
+    /// `idx` must be in bounds and no other reference to it may be live.
     #[inline(always)]
     pub unsafe fn write_at(&self, idx: usize, v: T) {
         debug_assert!(idx < self.buf.len());
@@ -110,6 +120,32 @@ impl Store {
         }
     }
 
+    /// Set every entry to 0. (Not `scale_by(0.0)`: the solver reads a
+    /// decision's play off the 16-bit steps alone, so those must go too.)
+    pub fn clear(&mut self) {
+        match self {
+            Store::F32(b) => b.as_mut_slice().fill(0.0),
+            Store::I16 { q, scale } => {
+                q.as_mut_slice().fill(0);
+                scale.as_mut_slice().fill(0.0);
+            }
+            Store::U16 { q, scale } => {
+                q.as_mut_slice().fill(0);
+                scale.as_mut_slice().fill(0.0);
+            }
+        }
+    }
+
+    /// Multiply every entry by `k` (> 0).
+    pub fn scale_by(&mut self, k: f32) {
+        match self {
+            Store::F32(b) => b.as_mut_slice().par_iter_mut().for_each(|x| *x *= k),
+            Store::I16 { scale, .. } | Store::U16 { scale, .. } => {
+                scale.as_mut_slice().iter_mut().for_each(|x| *x *= k)
+            }
+        }
+    }
+
     /// A copy of this arena (same mode and contents).
     pub fn duplicate(&self) -> Store {
         fn dup<T: Copy + Default>(b: &ArenaBuf<T>) -> ArenaBuf<T> {
@@ -130,6 +166,16 @@ impl Store {
         }
     }
 
+    /// Whether every entry is the +0.0 a new arena holds. Reads all of it.
+    pub fn is_blank(&self) -> bool {
+        let zeros = |b: &ArenaBuf<f32>| b.as_slice().iter().all(|v| v.to_bits() == 0);
+        match self {
+            Store::F32(b) => zeros(b),
+            Store::I16 { q, scale } => q.as_slice().iter().all(|v| *v == 0) && zeros(scale),
+            Store::U16 { q, scale } => q.as_slice().iter().all(|v| *v == 0) && zeros(scale),
+        }
+    }
+
     pub fn bytes(&self) -> u64 {
         match self {
             Store::F32(b) => b.len() as u64 * 4,
@@ -139,7 +185,9 @@ impl Store {
     }
 
     /// Decode `len` entries at `offset` into `out` (f32 stores copy directly).
-    /// Safety: same disjointness contract as `ArenaBuf::slice`.
+    ///
+    /// # Safety
+    /// Same disjointness contract as [`ArenaBuf::slice`].
     #[inline]
     pub unsafe fn read_f32(&self, node_idx: u32, offset: u64, len: usize, out: &mut [f32]) {
         match self {
@@ -154,7 +202,9 @@ impl Store {
     }
 
     /// Encode `src` into `len` entries at `offset`, refreshing the node scale.
-    /// Safety: same disjointness contract as `ArenaBuf::slice`.
+    ///
+    /// # Safety
+    /// Same disjointness contract as [`ArenaBuf::slice`].
     #[inline]
     pub unsafe fn write_f32(&self, node_idx: u32, offset: u64, len: usize, src: &[f32]) {
         match self {

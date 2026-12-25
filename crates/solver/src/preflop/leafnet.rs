@@ -22,6 +22,17 @@
 //! one that is played a little. A net's first layer says which layout it
 //! was trained with, and the loader builds the extra inputs itself, so every
 //! caller hands over the same 686.
+//!
+//! Dead weight. Training with weight decay shrinks the units a net does not
+//! use toward zero without ever reaching it: in the shipped ensembles nine
+//! weights in ten are around 1e-40, far below anything a sum of f32 values
+//! can feel, and only a fifth of the hidden units do any work. Numbers that
+//! small are subnormal, and a processor multiplies them on a slow path, up
+//! to a hundred times slower than ordinary ones. So the loader sets them to
+//! zero and takes out the hidden units that then cannot change an output
+//! ([`Member::tidy`]). The net computes the same numbers as before, on a
+//! tenth of the work, and the file is left as it is.
+use std::cmp::Ordering;
 use std::path::Path;
 
 use super::{equity::NUM_CLASSES, leaf_total::TotalRule};
@@ -31,9 +42,9 @@ const MAGIC: &[u8; 8] = b"GTOLEAF1";
 pub const POT_TYPES: [&str; 4] = ["limped", "srp", "3bet", "4bet"];
 const META: usize = 10;
 /// Inputs of the first layout, which is also what [`LeafNet::features`] returns.
-const INPUTS: usize = 4 * NUM_CLASSES + META;
+pub(crate) const INPUTS: usize = 4 * NUM_CLASSES + META;
 /// Inputs of the "near zero" layout: the first layout, then one more per class and player.
-const INPUTS_NEAR_ZERO: usize = INPUTS + 2 * NUM_CLASSES;
+pub(crate) const INPUTS_NEAR_ZERO: usize = INPUTS + 2 * NUM_CLASSES;
 /// Scale of the "near zero" inputs, `exp(-weight / NEAR_ZERO_TAU)`, on range
 /// weights whose largest is 1. The same constant as `leafnet_io.NEAR_ZERO_TAU`.
 pub const NEAR_ZERO_TAU: f32 = 0.02;
@@ -44,6 +55,23 @@ struct Layer {
     /// Row-major, input-major: `w[i * cols + j]` links input i to output j.
     w: Vec<f32>,
     b: Vec<f32>,
+}
+
+/// Read-only view of one tidied MLP layer (for GPU upload).
+#[cfg(feature = "gpu")]
+pub(crate) struct LayerRef<'a> {
+    pub rows: usize,
+    pub cols: usize,
+    pub w: &'a [f32],
+    pub b: &'a [f32],
+}
+
+/// Read-only view of one ensemble member (for GPU upload).
+#[cfg(feature = "gpu")]
+pub(crate) struct MemberRef<'a> {
+    pub mu: &'a [f32],
+    pub sd: &'a [f32],
+    pub layers: Vec<LayerRef<'a>>,
 }
 
 /// One net: input normalization and a Linear/ReLU stack.
@@ -84,6 +112,13 @@ pub fn pot_type_for_raises(raises: u8) -> usize {
 
 impl LeafNet {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut net = Self::parse(bytes)?;
+        net.members.iter_mut().for_each(Member::tidy);
+        Ok(net)
+    }
+
+    /// The file as it is written, dead weight included.
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 12 || &bytes[..8] != MAGIC {
             return Err("not a GTOpen leaf net file".into());
         }
@@ -123,12 +158,14 @@ impl LeafNet {
             }
         };
         let data = &bytes[body..];
-        if data.len() % 4 != 0 {
+        if !data.len().is_multiple_of(4) {
             return Err("leaf net data is not whole f32 values".into());
         }
         let vals: Vec<f32> = data
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         let mut pos = 0usize;
         let mut take = |n: usize| -> Result<Vec<f32>, String> {
@@ -153,7 +190,10 @@ impl LeafNet {
                     b: take(cols)?,
                 });
             }
-            if sd.iter().any(|&s| !(s > 0.0)) {
+            if sd
+                .iter()
+                .any(|&s| s.partial_cmp(&0.0) != Some(Ordering::Greater))
+            {
                 return Err("leaf net has invalid numbers".into());
             }
             members.push(Member { mu, sd, layers });
@@ -179,6 +219,35 @@ impl LeafNet {
     /// How many nets the file holds (1 unless it is an ensemble).
     pub fn members(&self) -> usize {
         self.members.len()
+    }
+
+    /// Read-only views of the tidied members and their layers (for GPU inference).
+    #[cfg(feature = "gpu")]
+    pub(crate) fn member_refs(&self) -> Vec<MemberRef<'_>> {
+        self.members
+            .iter()
+            .map(|m| MemberRef {
+                mu: &m.mu,
+                sd: &m.sd,
+                layers: m
+                    .layers
+                    .iter()
+                    .map(|l| LayerRef {
+                        rows: l.rows,
+                        cols: l.cols,
+                        w: &l.w,
+                        b: &l.b,
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Each member's layer sizes as it runs, inputs first: the file's sizes
+    /// (the header's "sizes" / "ensemble") less the hidden units that do no
+    /// work.
+    pub fn working_sizes(&self) -> Vec<Vec<usize>> {
+        self.members.iter().map(Member::sizes).collect()
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
@@ -218,7 +287,8 @@ impl LeafNet {
         }
     }
 
-    /// The file bytes (tests).
+    /// The file bytes (tests). The header is written as it was read, so this is for nets that
+    /// lost no unit when they were loaded.
     #[cfg(test)]
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let blob = serde_json::to_vec(&self.header).unwrap();
@@ -330,6 +400,82 @@ fn mean_of(mut outs: impl Iterator<Item = Vec<f32>>) -> Vec<f32> {
 }
 
 impl Member {
+    fn sizes(&self) -> Vec<usize> {
+        std::iter::once(self.layers[0].rows)
+            .chain(self.layers.iter().map(|l| l.cols))
+            .collect()
+    }
+
+    /// Take out the weight that does no work (see the module's notes).
+    ///
+    /// First every weight and bias below the smallest normal f32 (1.2e-38)
+    /// becomes 0. Then a hidden unit goes when nothing reads it (its weights
+    /// into the next layer are all 0) or when it is always 0 (no weight
+    /// comes into it and its bias is not above 0), again and again until
+    /// none is left, since a unit that goes can leave another without a
+    /// reader. A unit with no weight coming in and a bias above 0 is a
+    /// constant the next layer reads, and stays.
+    ///
+    /// Taking a unit out drops terms that were exactly 0 from the sums and
+    /// keeps the order of the others, so the second step changes no bit of
+    /// the output. The first step can move a sum only where the sum itself
+    /// is of that size, which is 30 orders of magnitude under the values a
+    /// net puts out; on the shipped nets the outputs are the same to the bit
+    /// (`the_shipped_nets_compute_the_same_without_their_dead_weight`).
+    fn tidy(&mut self) {
+        for layer in &mut self.layers {
+            for v in layer.w.iter_mut().chain(&mut layer.b) {
+                if v.abs() < f32::MIN_POSITIVE {
+                    *v = 0.0;
+                }
+            }
+        }
+        loop {
+            let mut removed = false;
+            // hidden layer k: the outputs of layers[k], the inputs of layers[k + 1]
+            for k in (0..self.layers.len() - 1).rev() {
+                let (into, out_of) = (&self.layers[k], &self.layers[k + 1]);
+                let keep: Vec<bool> = (0..into.cols)
+                    .map(|j| {
+                        let read = out_of.w[j * out_of.cols..(j + 1) * out_of.cols]
+                            .iter()
+                            .any(|&w| w != 0.0);
+                        let fed = (0..into.rows).any(|i| into.w[i * into.cols + j] != 0.0);
+                        read && (fed || into.b[j] > 0.0)
+                    })
+                    .collect();
+                if keep.iter().all(|&k| k) {
+                    continue;
+                }
+                removed = true;
+                let cols = keep.iter().filter(|&&k| k).count();
+                let into = &mut self.layers[k];
+                into.w = into
+                    .w
+                    .chunks_exact(into.cols)
+                    .flat_map(|row| row.iter().zip(&keep).filter(|(_, &k)| k).map(|(&w, _)| w))
+                    .collect();
+                into.b = (into.b.iter().zip(&keep))
+                    .filter(|(_, &k)| k)
+                    .map(|(&b, _)| b)
+                    .collect();
+                into.cols = cols;
+                let out_of = &mut self.layers[k + 1];
+                out_of.w = out_of
+                    .w
+                    .chunks_exact(out_of.cols)
+                    .zip(&keep)
+                    .filter(|(_, &k)| k)
+                    .flat_map(|(row, _)| row.iter().cloned())
+                    .collect();
+                out_of.rows = cols;
+            }
+            if !removed {
+                break;
+            }
+        }
+    }
+
     /// One input vector of [`LeafNet::features`], normalized, with the
     /// "near zero" inputs after it when this net was trained with them.
     fn normalized<'a>(&'a self, x: &'a [f32]) -> impl Iterator<Item = f32> + 'a {
@@ -377,7 +523,9 @@ impl Member {
     fn residual_batch(&self, xs: &[f32]) -> Vec<f32> {
         let n = xs.len() / INPUTS;
         let mut h: Vec<f32> = xs
-            .chunks_exact(INPUTS)
+            .as_chunks::<INPUTS>()
+            .0
+            .iter()
             .flat_map(|x| self.normalized(x))
             .collect();
         for (k, layer) in self.layers.iter().enumerate() {
@@ -656,6 +804,181 @@ mod tests {
         }
         // any other first layer is refused
         assert!(LeafNet::from_bytes(&tiny_net_of(7, INPUTS + 1)).is_err());
+    }
+
+    /// A net file from its layer sizes and numbers (mean 0, scale 1).
+    fn net_file(sizes: &[usize], layers: &[(Vec<f32>, Vec<f32>)]) -> Vec<u8> {
+        let header = serde_json::json!({"format": "gtopen-leaf-net", "version": 1, "sizes": sizes});
+        let blob = serde_json::to_vec(&header).unwrap();
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend((blob.len() as u32).to_le_bytes());
+        bytes.extend(&blob);
+        let mut vals = vec![0f32; sizes[0]];
+        vals.extend(vec![1f32; sizes[0]]);
+        for (w, b) in layers {
+            vals.extend(w);
+            vals.extend(b);
+        }
+        for v in vals {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// Deterministic inputs that look like a solve's: ranges with hands left
+    /// out and hands played a little, values as shares of the pot.
+    fn test_inputs(count: u32) -> Vec<Vec<f32>> {
+        let mut k = 12345u32;
+        let mut next = move || {
+            k = k.wrapping_mul(1664525).wrapping_add(1013904223);
+            (k >> 8) as f32 / (1u32 << 24) as f32
+        };
+        (0..count)
+            .map(|n| {
+                let hole = 0.2 * (n % 5) as f32; // the share of hands a range leaves out
+                let range = |next: &mut dyn FnMut() -> f32| -> Vec<f32> {
+                    (0..NUM_CLASSES)
+                        .map(|_| match next() {
+                            u if u < hole => 0.0,
+                            u if u < hole + 0.1 => 0.01 * next(),
+                            _ => next(),
+                        })
+                        .collect()
+                };
+                let (oop, ip) = (range(&mut next), range(&mut next));
+                let b0: Vec<f32> = (0..NUM_CLASSES).map(|_| next()).collect();
+                let b1: Vec<f32> = b0.iter().map(|v| 0.95 - v).collect();
+                LeafNet::features(&LeafSpot {
+                    range: [&oop, &ip],
+                    balanced: [&b0, &b1],
+                    pot_bb: 2.0 + 60.0 * next() as f64,
+                    stack_bb: 5.0 + 190.0 * next() as f64,
+                    rake_frac: if n % 3 == 0 { 0.0 } else { 0.05 },
+                    rake_cap_bb: 3.0,
+                    pot_type: n as usize % POT_TYPES.len(),
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dead_weight_goes_and_the_output_stays() {
+        // 686 inputs, four hidden units, 338 outputs. Unit 0 works. Unit 1 is read by nothing.
+        // Unit 2 has no weight coming in and a bias below 0: always 0. Unit 3 has no weight
+        // coming in and a bias above 0: a constant the outputs read, which stays.
+        let (h, out) = (4usize, 2 * NUM_CLASSES);
+        let tiny = f32::MIN_POSITIVE / 4.0; // subnormal
+        let mut w0 = vec![0f32; INPUTS * h];
+        for i in 0..INPUTS {
+            w0[i * h] = 0.001 * (i % 7) as f32 - 0.002;
+            w0[i * h + 1] = 0.003;
+            w0[i * h + 2] = if i % 2 == 0 { tiny } else { -tiny };
+            w0[i * h + 3] = tiny;
+        }
+        let b0 = vec![0.3, 0.1, -0.5, 0.25];
+        let mut w1 = vec![0f32; h * out];
+        for j in 0..out {
+            w1[j] = 0.01 * (j % 11) as f32 - 0.04;
+            w1[out + j] = -tiny;
+            w1[2 * out + j] = 0.7;
+            w1[3 * out + j] = 0.02 * (j % 3) as f32;
+        }
+        let b1: Vec<f32> = (0..out).map(|j| 0.001 * j as f32 - 0.1).collect();
+        let bytes = net_file(&[INPUTS, h, out], &[(w0, b0), (w1, b1)]);
+        let (raw, net) = (
+            LeafNet::parse(&bytes).unwrap(),
+            LeafNet::from_bytes(&bytes).unwrap(),
+        );
+        assert_eq!(
+            raw.working_sizes(),
+            [[INPUTS, 4, out]],
+            "parse leaves the file as it is"
+        );
+        assert_eq!(net.working_sizes(), [[INPUTS, 2, out]], "units 1 and 2 go");
+        let xs = test_inputs(6);
+        for x in &xs {
+            let (a, b) = (raw.residual(x), net.residual(x));
+            assert!(a.iter().any(|v| v.abs() > 0.01), "the net says something");
+            assert_eq!(a, b);
+        }
+        let flat: Vec<f32> = xs.iter().flatten().cloned().collect();
+        let singles: Vec<f32> = xs.iter().flat_map(|x| raw.residual(x)).collect();
+        assert_eq!(net.residual_batch(&flat), singles);
+    }
+
+    #[test]
+    fn a_unit_left_without_a_reader_goes_too() {
+        // 686 -> 2 -> 2 -> 338. The second layer's unit 1 is read by nothing; once it is out,
+        // the first layer's unit 1, which only it read, has no reader either.
+        let out = 2 * NUM_CLASSES;
+        let w0: Vec<f32> = (0..INPUTS * 2).map(|i| 0.001 * (i % 5) as f32).collect();
+        let w1 = vec![0.5, 0.0, 0.0, 0.4]; // unit 0 -> unit 0, unit 1 -> unit 1
+        let mut w2 = vec![0f32; 2 * out];
+        w2[..out]
+            .iter_mut()
+            .enumerate()
+            .for_each(|(j, w)| *w = 0.01 * (j % 4) as f32);
+        let layers = [
+            (w0, vec![0.1, 0.2]),
+            (w1, vec![0.05, 0.3]),
+            (w2, vec![0.01; out]),
+        ];
+        let bytes = net_file(&[INPUTS, 2, 2, out], &layers);
+        let net = LeafNet::from_bytes(&bytes).unwrap();
+        assert_eq!(net.working_sizes(), [[INPUTS, 1, 1, out]]);
+        let x = &test_inputs(1)[0];
+        assert_eq!(net.residual(x), LeafNet::parse(&bytes).unwrap().residual(x));
+    }
+
+    /// The promise of [`Member::tidy`] on the nets GTOpen ships: every output is the
+    /// same number with the dead weight as without, and most of the work is gone.
+    #[test]
+    fn the_shipped_nets_compute_the_same_without_their_dead_weight() {
+        use crate::preflop::leafnet_catalog::SHIPPED_NETS;
+        let xs = test_inputs(8);
+        let flat: Vec<f32> = xs.iter().flatten().cloned().collect();
+        let work = |sizes: &[Vec<usize>]| -> usize {
+            sizes
+                .iter()
+                .flat_map(|s| s.windows(2))
+                .map(|w| w[0] * w[1])
+                .sum()
+        };
+        for shipped in SHIPPED_NETS {
+            let path = format!("../../cache/{}", shipped.file);
+            let Ok(bytes) = std::fs::read(&path) else {
+                eprintln!("{path} is not here (a checkout without the net files): skipped");
+                continue;
+            };
+            let (raw, net) = (
+                LeafNet::parse(&bytes).unwrap(),
+                LeafNet::from_bytes(&bytes).unwrap(),
+            );
+            let (before, after) = (work(&raw.working_sizes()), work(&net.working_sizes()));
+            println!(
+                "{}: {:?}, work {after} of {before}",
+                shipped.file,
+                net.working_sizes()
+            );
+            let want = raw.residual_batch(&flat);
+            let got = net.residual_batch(&flat);
+            assert!(want.iter().all(|v| v.is_finite()));
+            assert!(want.iter().any(|v| v.abs() > 0.01), "{}", shipped.file);
+            assert_eq!(want, got, "{}", shipped.file);
+            assert_eq!(
+                net.residual(&xs[0]),
+                got[..2 * NUM_CLASSES],
+                "{}",
+                shipped.file
+            );
+            if raw.members() > 1 {
+                assert!(
+                    after * 4 < before,
+                    "{}: the ensembles are mostly dead weight",
+                    shipped.file
+                );
+            }
+        }
     }
 
     #[test]

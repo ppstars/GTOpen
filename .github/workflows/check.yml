@@ -21,6 +21,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # .cargo/config.toml builds for the processor of the machine that builds
+  # (target-cpu=native). Runners differ in processor and share one cache, so a
+  # proc macro built on a newer one stops rustc on an older one (SIGILL).
+  # RUSTFLAGS replaces the config's list: these jobs build for every 64-bit
+  # processor, as they did before 1.51.0. The code checked is the same (the
+  # AVX2 paths are chosen at run time, not at compile time).
+  RUSTFLAGS: -C target-cpu=x86-64
 
 jobs:
   check:
@@ -35,7 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: ${{ matrix.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -57,15 +64,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
-          toolchain: stable
+          # One fixed Rust version, not `stable`: with warnings failing the job,
+          # a new release's new lints would turn every pull request red at once.
+          # Raise it on purpose, in a pull request that also clears what is new.
+          toolchain: '1.100.1'
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: linux-clippy
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      # Warnings do not fail this job: ~158 remain in the tree. Clear them, then
-      # add `-D warnings` for the libraries.
+      # Warnings fail this job: the workspace is warning-clean, keep it that way.
+      # Locally: `cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings`.
+      # The gpu feature is not linted here.
       - name: Lint the workspace
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings

@@ -574,6 +574,7 @@ fn collect_plan_metrics(spot: &Spot, use_iso: bool) -> StreamedMetrics {
         card_width,
         num_roots,
         nh,
+        small: false,
     };
 
     StreamedMetrics {
@@ -1422,6 +1423,7 @@ mod tests {
             input.use_isomorphism,
             &PlanOptions {
                 terminal_scratch: false,
+                ..Default::default()
             },
         );
         let tables_res = plan_res.table_bytes() + input.extra_payload_bytes;
@@ -1457,6 +1459,7 @@ mod tests {
                 input.use_isomorphism,
                 &PlanOptions {
                     terminal_scratch: true,
+                    ..Default::default()
                 },
             );
             let ts_tables = plan_ts.table_bytes() + input.extra_payload_bytes;

@@ -17,11 +17,16 @@
 //! one is conditioned on the hero's cards only; blocking between opponents
 //! is still ignored, as in the plain model.
 //!
+//! Games with tournament payouts use the same chances and the same share of
+//! each pot: icm.rs turns that share into prize money and scales every
+//! terminal by the class's own chance (`reach_chances`).
+//!
 //! `conditioned_mass` computes `sum_j reach[j] * W[h][j]` for every `h` in
 //! O(169) via inclusion-exclusion over the hero's two cards: by suit
 //! symmetry an opponent's mass on combos holding one specific card depends
 //! only on that card's rank.
 
+use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use super::{
@@ -83,6 +88,28 @@ pub fn conditioned_mass(reach: &[f32], out: &mut [f64; NUM_CLASSES]) {
     }
 }
 
+/// For every class of seat `p`, the chance that all the other seats hold
+/// their reaching hands once the class has its two cards: the product of
+/// each seat's [`conditioned_mass`]. Returns the plain product of the reach
+/// masses, the one number that takes its place without blockers.
+pub(super) fn reach_chances(
+    p: usize,
+    reaches: &[Vec<f32>],
+    chance: &mut [f64; NUM_CLASSES],
+) -> f64 {
+    chance.fill(1.0);
+    let mut mass = [0f64; NUM_CLASSES];
+    let mut plain = 1f64;
+    for (_, reach) in reaches.iter().enumerate().filter(|&(q, _)| q != p) {
+        conditioned_mass(reach, &mut mass);
+        for (c, m) in chance.iter_mut().zip(&mass) {
+            *c *= m;
+        }
+        plain *= reach.iter().sum::<f32>() as f64;
+    }
+    plain
+}
+
 /// Number of class `j` combos sharing no card with one fixed combo of class
 /// `h` (counted on real cards).
 fn compatible_combos(h: usize, j: usize) -> f64 {
@@ -112,6 +139,11 @@ fn compatible_combos(h: usize, j: usize) -> f64 {
     n as f64
 }
 
+/// Pairs of hands of class `h` and class `j` that share no card.
+pub(crate) fn compatible_pairs(h: usize, j: usize) -> u64 {
+    (class_combos(h) as f64 * compatible_combos(h, j)).round() as u64
+}
+
 /// The symmetric weight table `W[h * 169 + j]` (see the module docs).
 pub fn weights() -> &'static [f32] {
     static W: OnceLock<Vec<f32>> = OnceLock::new();
@@ -125,6 +157,13 @@ pub fn weights() -> &'static [f32] {
         }
         w
     })
+}
+
+/// [`weights`] by opponent class, `[j * 169 + h]`, as the heads-up pricing
+/// reads it (pairwise.rs).
+pub(crate) fn weights_by_opponent() -> &'static [f32] {
+    static W: OnceLock<Vec<f32>> = OnceLock::new();
+    W.get_or_init(|| super::pairwise::transposed(weights()))
 }
 
 impl PreflopSolver {
@@ -143,16 +182,8 @@ impl PreflopSolver {
     ) {
         let nd = &self.nodes[node];
         let mut prob = [1f64; NUM_CLASSES];
-        let mut mass = [0f64; NUM_CLASSES];
-        let mut plain = 1f64;
-        for q in (0..self.n).filter(|&q| q != p) {
-            conditioned_mass(&reaches[q], &mut mass);
-            for h in 0..NUM_CLASSES {
-                prob[h] *= mass[h];
-            }
-            plain *= reaches[q].iter().sum::<f32>() as f64;
-        }
-        if !(plain > 0.0) {
+        let plain = reach_chances(p, reaches, &mut prob);
+        if plain.partial_cmp(&0.0) != Some(Ordering::Greater) {
             out.iter_mut().for_each(|v| *v = 0.0);
             return;
         }
@@ -185,7 +216,6 @@ impl PreflopSolver {
         out: &mut [f32],
     ) {
         let nd = &self.nodes[node];
-        let w = weights();
         let inv_p = nd.invested[p];
         let pot_eff = nd.pot - self.rake_of(nd.pot);
         if balanced_family(&self.cfg.realization) {
@@ -193,21 +223,17 @@ impl PreflopSolver {
             let r = nd.r[p];
             let blend = ((r - 1.0).abs() / 0.08).min(1.0) as f64;
             let tables = self.balanced_tables();
-            let rel = &tables.rel[if r < 1.0 { 0 } else { 1 }];
+            let rel_t = &tables.rel_t[if r < 1.0 { 0 } else { 1 }];
+            // every class's three sums over the opponent's classes at once (pairwise.rs)
+            let (norms, raws, relatives) = super::pairwise::conditioned_shares(
+                opp,
+                weights_by_opponent(),
+                &tables.raw_t,
+                rel_t,
+            );
             for h in 0..NUM_CLASSES {
-                let row = &w[h * NUM_CLASSES..][..NUM_CLASSES];
-                let (raw_row, rel_row) = (
-                    &tables.raw[h * NUM_CLASSES..][..NUM_CLASSES],
-                    &rel[h * NUM_CLASSES..][..NUM_CLASSES],
-                );
-                let (mut norm, mut raw, mut relative) = (0f64, 0f64, 0f64);
-                for j in 0..NUM_CLASSES {
-                    let d = opp[j] as f64 * row[j] as f64;
-                    norm += d;
-                    raw += d * raw_row[j] as f64;
-                    relative += d * rel_row[j] as f64;
-                }
-                if !(norm > 0.0) {
+                let (norm, raw, relative) = (norms[h], raws[h], relatives[h]);
+                if norm.partial_cmp(&0.0) != Some(Ordering::Greater) {
                     out[h] = 0.0;
                     continue;
                 }
@@ -223,6 +249,7 @@ impl PreflopSolver {
         }
         let spr = (min_left / nd.pot).max(0.0);
         let rp = nd.r[p] as f64;
+        let w = weights();
         for h in 0..NUM_CLASSES {
             let row = &w[h * NUM_CLASSES..][..NUM_CLASSES];
             let (mut norm, mut eq) = (0f64, 0f64);
@@ -231,7 +258,7 @@ impl PreflopSolver {
                 norm += d;
                 eq += d * self.eq.eq(h, j) as f64;
             }
-            if !(norm > 0.0) {
+            if norm.partial_cmp(&0.0) != Some(Ordering::Greater) {
                 out[h] = 0.0;
                 continue;
             }

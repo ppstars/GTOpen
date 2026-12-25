@@ -10,11 +10,16 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 pub mod best_response;
 pub mod cards;
 pub mod cfr;
+pub mod check_plan;
+pub mod clusters;
 mod contextual_postflop;
 pub mod datagen;
 pub mod datagen3;
 pub mod datagen_mix;
+pub mod deal;
 pub mod evaluator;
+#[cfg(feature = "gpu")]
+pub mod first_pass;
 pub mod fit;
 pub mod game;
 #[cfg(feature = "gpu")]
@@ -40,6 +45,7 @@ pub mod size_sweep;
 pub mod store;
 pub mod sysmem;
 pub mod tree;
+pub mod warm;
 
 pub use cards::*;
 pub use cfr::{Algorithm, Progress, RunOptions, Solver};

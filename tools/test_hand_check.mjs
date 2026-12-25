@@ -6,6 +6,7 @@ import { readHistory } from '../web/js/hand_history.js';
 import {
   classIndex, className, gameFit, gameNotes, walkPreflop, atTheFlop, flopJob, lossOf,
   handScore, sessionSummary, mistakeKind, bestAction, bbText, counted, inTheMix, mixOf, ADDED_WEIGHT, NOISE_BB,
+  browseMenus, browsePath, roomFor, BROWSE_MENUS, CPU_ROOM,
 } from '../web/js/hand_check.js';
 
 const near = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} vs ${b}`);
@@ -172,6 +173,72 @@ const [river, turn, fold, limped, tourney] = hands;
   // the all-in on the river: 60 into 32 goes on the menu as its share of the pot
   assert.equal(job.spot.ip[2].bet, '188');
   assert.deepEqual(job.steps.at(-1), { kind: 'action', who: 0, action: 'fold' });
+
+  // OPEN IN BROWSE: the same real sizes, with the common ones kept beside them
+  const menus = browseMenus(turn);
+  assert.equal(menus.length, BROWSE_MENUS.length);
+  const wide = menus[0];
+  assert.equal(wide.allin_threshold, job.spot.allin_threshold);
+  // 67 is the same bet as 75 (it takes its place); 188 is no menu size (it is added)
+  assert.equal(wide.oop[1].bet, '33 67 125');
+  assert.equal(wide.ip[2].bet, '33 75 125 188');
+  // the real raise beside the menu's own, and leads into the player who bet last
+  assert.equal(wide.ip[1].raise, '60 3.25x');
+  assert.equal(wide.ip[0].raise, '60');
+  assert.deepEqual(wide.oop.map(s => s.donk), ['', '33', '33']);
+  assert.deepEqual(wide.ip.map(s => s.donk), ['', '', '']);
+  // each menu down the ladder is smaller and still holds the real sizes
+  const narrow = menus.at(-1);
+  assert.equal(narrow.oop[0].bet, '33 75');
+  assert.equal(narrow.oop[1].bet, '67');
+  assert.equal(narrow.ip[2].bet, '75 188');
+  assert.equal(narrow.ip[1].raise, '60 3.25x');
+  assert.deepEqual(narrow.oop.map(s => s.donk), ['', '', '']);
+  for (const m of menus) {
+    assert.ok(m.oop[1].bet.split(' ').includes('67'));
+    assert.ok(m.ip[2].bet.split(' ').includes('188'));
+  }
+  // a hand without a two-player flop has none
+  assert.deepEqual(browseMenus(fold), []);
+}
+
+// ----- OPEN IN BROWSE: is there room, and where the hand is in the new tree -----
+{
+  assert.equal(roomFor(null), false);
+  assert.equal(roomFor({ gpu_available: true, vram_mb: 23000, gpu_cap_mb: 30000, action_nodes: 5e6 }), true);
+  assert.equal(roomFor({ gpu_available: true, vram_mb: 41000, gpu_cap_mb: 30000, action_nodes: 10 }), false);
+  // no card in use: by the number of decision points
+  assert.equal(roomFor({ gpu_available: false, vram_mb: 41000, gpu_cap_mb: 20000, action_nodes: CPU_ROOM }), true);
+  assert.equal(roomFor({ gpu_available: false, vram_mb: 100, gpu_cap_mb: 20000, action_nodes: CPU_ROOM + 1 }), false);
+  assert.equal(roomFor({ action_nodes: 1000 }), true); // an older server says nothing of a card
+
+  // a tiny tree: check or bet 2 / 5 / 8, a bet can be folded, called or raised to 15
+  const key = p => p.map(s => (s.type === 'card' ? s.card : s.index)).join('.');
+  const bets = [{ kind: 'check', amount: 0 }, { kind: 'bet', amount: 2 }, { kind: 'bet', amount: 5 }, { kind: 'bet', amount: 8 }];
+  const facing = [{ kind: 'fold', amount: 0 }, { kind: 'call', amount: 5 }, { kind: 'raise', amount: 15 }];
+  const tree = {
+    '': { player: 0, actions: bets },
+    0: { player: 1, actions: bets },
+    '0.2': { player: 0, actions: facing },
+    '0.2.1': { player: null, available_cards: ['2c', '3d'] },
+    '0.2.1.2c': { player: 0, actions: bets },
+  };
+  const asked = [];
+  const node = async p => { asked.push(key(p)); const v = tree[key(p)]; if (!v) throw new Error('no node'); return v; };
+  const steps = [
+    { kind: 'action', who: 0, action: 'check' }, { kind: 'action', who: 1, action: 'bet', to: 4.6 },
+    { kind: 'action', who: 0, action: 'call' }, { kind: 'card', card: '2c' },
+  ];
+  // a bet takes the nearest size of the tree that is built now
+  assert.deepEqual(await browsePath(steps, node), [
+    { type: 'action', index: 0 }, { type: 'action', index: 2 }, { type: 'action', index: 1 }, { type: 'card', card: '2c' },
+  ]);
+  // the walk stops where the tree does not go on: a card it cannot deal, a seat out of turn, a missing node
+  assert.equal((await browsePath([...steps.slice(0, 3), { kind: 'card', card: '9h' }], node)).length, 3);
+  assert.equal((await browsePath([{ kind: 'action', who: 1, action: 'check' }], node)).length, 0);
+  assert.equal((await browsePath([{ kind: 'action', who: 0, action: 'call' }], node)).length, 0);
+  assert.equal((await browsePath([...steps, { kind: 'action', who: 0, action: 'bet', to: 9 }, { kind: 'action', who: 1, action: 'fold' }], node)).length, 5);
+  assert.deepEqual(await browsePath([], node), []);
 }
 
 // ----- hand 3: five players in a six-seat game, the first seat is folded for them -----
@@ -199,6 +266,15 @@ const [river, turn, fold, limped, tourney] = hands;
   assert.equal(gameFit(river, { ...six, ante: 1 }).why, 'played with no ante, the game has 1 bb');
   assert.equal(gameFit({ ...river, posts: [0, 0, 0, 0, 0.4, 1] }, six).ok, true);
   assert.equal(gameFit({ ...river, posts: [0, 0, 0, 0, 1, 1] }, six).why, 'the small blind was 1 bb, the game’s is 0.5 bb');
+  // a big blind ante is everybody's money in the pot: each player's share of it
+  // is what the hand's ante is held against, however many sat at the table
+  const bba = { ...six, bb_ante: 1 };
+  assert.equal(gameFit({ ...river, ante: 0.1667 }, bba).ok, true);
+  assert.deepEqual(gameNotes({ ...river, ante: 0.1667 }, { ...bba, stack: 100 }), []);
+  assert.equal(gameFit({ ...river, n: 2, posts: [0.5, 1], ante: 0.5 }, bba).ok, true);
+  assert.equal(gameFit({ ...river, n: 2, posts: [0.5, 1] }, bba).why, 'played with no ante, the game has a big blind ante of 1 bb');
+  assert.equal(gameFit({ ...river, ante: 1 }, bba).why, 'played with an ante of 1 bb from each player, the game has a big blind ante of 1 bb');
+  assert.deepEqual(gameNotes(river, { ...bba, stack: 100 }), ['played without an ante, the game has a big blind ante of 1 bb']);
   // heads-up, the small blind is the first seat
   assert.equal(gameFit({ ...river, n: 2, posts: [0.5, 1] }, six).ok, true);
 }
@@ -237,14 +313,154 @@ const [river, turn, fold, limped, tourney] = hands;
   assert.equal(row.lost, 1);
 }
 
-// ----- a tournament hand is listed, not checked -----
+// ----- a tournament hand is checked when its stacks are near the game's -----
 {
   const game = fakeGame();
+  // 30 bb in a 100 bb game: listed, with the reason
   const pre = await walkPreflop(tourney, game.config, game.io);
-  assert.deepEqual(pre.cut, { street: 'pre', who: 'game', why: 'a tournament hand' });
+  assert.deepEqual(pre.cut, { street: 'pre', who: 'game', why: 'you had 30 bb, the game has 100 bb' });
   const row = handScore(tourney, pre, null, null);
   assert.equal(row.tag, 'not checked');
   assert.equal(row.lost, 0);
+  // the same hand at a cash table is checked with a note, as ever
+  const { tour, ...cash } = tourney;
+  assert.equal(gameFit(cash, game.config).ok, true);
+
+  const file = readFileSync(new URL('./fixtures/hands_tournament.txt', import.meta.url), 'utf8');
+  const [full, gg, ko] = readHistory(file).hands;
+  const six = { positions: ['UTG', 'HJ', 'CO', 'BTN', 'SB', 'BB'], posts: [0, 0, 0, 0, 0.5, 1], ante: 0.12, stack: 20, rake_pct: 0 };
+  assert.deepEqual(gameFit(full, six), { ok: true, offset: 0 });
+  // a quarter off is the limit, either way (21 bb after the ante)
+  assert.equal(gameFit(full, { ...six, stack: 17 }).ok, true);
+  assert.equal(gameFit(full, { ...six, stack: 28 }).ok, true);
+  assert.equal(gameFit(full, { ...six, stack: 16 }).why, 'you had 21 bb, the game has 16 bb');
+  assert.equal(gameFit(full, { ...six, stack: 40 }).why, 'you had 21 bb, the game has 40 bb');
+  // the small blind's 8 bb do not count: they folded. In the pot they do
+  const jam = { ...full, pre: full.pre.map(s => (s.p === 4 ? { p: 4, a: 'raise', to: 8, allin: true } : s)) };
+  assert.equal(gameFit(jam, six).why, 'SB had 8 bb, the game has 20 bb');
+  assert.equal(gameFit(jam, { ...six, stacks: [20, 20, 20, 20, 8, 20] }).ok, true);
+  // a big stack plays for no more than the biggest other one has
+  const big = { ...full, seats: full.seats.map((s, i) => (i === full.hero ? { ...s, stack: 90 } : s)) };
+  assert.equal(gameFit(big, six).ok, true);
+  assert.equal(gameFit(big, { ...six, stack: 60 }).why, 'the others had at most 25 bb, the game has 60 bb');
+  // four players in the six-seat game; a cash game with rake
+  assert.deepEqual(gameFit(gg, { ...six, stack: 12 }), { ok: true, offset: 2 });
+  assert.equal(gameFit(full, { ...six, rake_pct: 0.05 }).why, 'a tournament hand, the game takes rake');
+  // the note on another depth is a cash hand's: here every seat was compared
+  assert.deepEqual(gameNotes(full, { stack: 60, ante: 0.12, payouts: true }), []);
+  // checked for chips when the game has no payouts
+  assert.deepEqual(gameNotes(full, { stack: 20, ante: 0.12, payouts: true }), []);
+  assert.match(gameNotes(full, { stack: 20, ante: 0.12, payouts: false })[0], /checked for chips/);
+  assert.deepEqual(gameNotes(full, { stack: 20, ante: 0.12 }), []);   // checked before the page kept it
+
+  // with payouts every stack at the table counts: 10 / 100 / 12 bb hold the
+  // same chips as 10 / 56 / 56 and play for the same 10 bb, but for other prizes
+  const three = { positions: ['BTN', 'SB', 'BB'], posts: [0, 0.5, 1], ante: 0, stack: 56, stacks: [10, 56, 56], rake_pct: 0 };
+  const top2 = { ...three, icm: { payouts: [100, 60, 0] } };
+  const short = (stacks, pre = []) => ({
+    tour: '1', n: 3, hero: 0, ante: 0, posts: [0, 0.5, 1], seats: stacks.map((stack, i) => ({ pos: three.positions[i], stack })),
+    pre: [{ p: 0, a: 'raise', to: 10, allin: true }, ...pre],
+  });
+  const why = 'with these stacks an all-in against SB has to win 69% of the time, in the game 54%';
+  assert.deepEqual(gameFit(short([10, 100, 12]), top2), { ok: false, why });
+  assert.equal(gameFit(short([10, 100, 12], [{ p: 1, a: 'call', to: 10 }]), top2).why, why);
+  assert.equal(gameFit(short([10, 100, 12]), three).ok, true);            // for chips it is the same hand
+  assert.equal(gameFit(short([10, 56, 56]), top2).ok, true);
+  assert.equal(gameFit(short([11, 60, 51]), top2).ok, true);
+  // far from the money the same stacks ask for the same
+  const early = { ...three, icm: { payouts: [...Array(60).keys()].map(k => 100 / (k + 1)), field_groups: [{ stack: 40, count: 400 }] } };
+  assert.equal(gameFit(short([10, 100, 12]), early).ok, true);
+  // one odd stack behind among five does not decide; in the pot it does
+  const seats5 = { ...six, ante: 0, icm: { payouts: [20, 20, 20, 20, 20] } };   // six left, five seats to win
+  const table = (stacks, pre) => ({ tour: '1', n: 6, hero: 0, ante: 0, posts: six.posts, seats: stacks.map((stack, i) => ({ pos: six.positions[i], stack })), pre });
+  const open = { p: 0, a: 'raise', to: 2.2 };
+  assert.equal(gameFit(table([20, 20, 20, 16, 20, 20], [open]), seats5).ok, true);
+  assert.equal(gameFit(table([20, 20, 20, 16, 20, 20], [open, { p: 3, a: 'raise', to: 16, allin: true }]), seats5).why,
+    'with these stacks an all-in against BTN has to win 77% of the time, in the game 83%');
+  // seats the hand did not have keep the game's stack
+  assert.equal(gameFit({ ...short([20, 20, 20]), pre: [open] }, seats5).ok, true);
+
+  // the flop's prizes are worked out from the hand's own stacks
+  const icm = { payouts: [50, 30, 20], behind: [17.8, 17.8], others: [20, 20, 20, 19.5, 33], field_groups: [{ stack: 25, count: 40 }] };
+  const exp = { range_oop: 'AA', range_ip: 'KK', rake_pct: 0, rake_cap: 0, icm };
+  const config = { ...six, icm: { payouts: icm.payouts, field: [33], field_groups: icm.field_groups } };
+  const spot = flopJob(full, exp, { game: config }).spot;
+  assert.equal(spot.effective_stack, 18.8);
+  assert.deepEqual(spot.icm.behind, [20.3, 18.8]);
+  assert.deepEqual(spot.icm.others, [20, 25, 19, 7.5, 33]);
+  assert.deepEqual(spot.icm.payouts, icm.payouts);
+  assert.deepEqual(spot.icm.field_groups, icm.field_groups);
+  assert.deepEqual(icm.behind, [17.8, 17.8]);                         // the export is left as it was
+  // neither stack may be under the one the flop is played with
+  assert.ok(Math.min(...spot.icm.behind) >= spot.effective_stack);
+  // also when they do not come out even: the shorter one has exactly that
+  const odd = flopJob({ ...full, seats: full.seats.map(s => ({ ...s, stack: s.stack + 0.0123 })) }, exp, { game: config }).spot;
+  assert.equal(odd.effective_stack, 18.8123);
+  assert.deepEqual(odd.icm.behind, [20.3123, 18.8123]);
+  assert.deepEqual(odd.icm.others, [20.012, 25.012, 19.012, 7.512, 33]);
+  assert.equal(Math.min(...odd.icm.behind), odd.effective_stack);
+  // seats the hand did not have keep the game's stack
+  const five = { ...full, n: 5, hero: full.hero - 1, seats: full.seats.slice(1), posts: full.posts.slice(1) };
+  for (const st of ['pre', 'flop', 'turn', 'river']) five[st] = full[st].filter(s => s.p > 0).map(s => ({ ...s, p: s.p - 1 }));
+  assert.deepEqual(flopJob(five, exp, { offset: 1, game: config }).spot.icm.others, [20, 25, 19, 7.5, 33]);
+
+  // ----- a knockout hand is checked in a game that counts bounties -----
+  assert.deepEqual(ko.heads, [1, 1, 1.5]);
+  const deep = { ...three, stack: 75, stacks: undefined };
+  const kos = (paid, seats = [0.2, 0.2, 0.2]) => ({ ...deep, icm: { payouts: [...Array(60).keys()].map(k => 100 / (k + 1)), field_groups: [{ stack: 75, count: 97 }], bounties: { start: 0.1, seats, elsewhere: 19.4, paid } } });
+  assert.equal(gameFit(ko, deep).why, 'a knockout tournament, the game has no bounties');
+  assert.equal(gameFit(ko, { ...deep, icm: kos(0.5).icm }).ok, true);
+  // no bounties in the hand: refused however it came in, from a tournament's
+  // file, a cash table's or typed in (ENTER A LIVE HAND marks no tournament)
+  const bare = 'the game has bounties, the hand has none', { tour: _, ...plain } = short([75, 75, 75]);
+  for (const h of [short([75, 75, 75]), plain, { ...plain, typed: true }]) {
+    for (const paid of [0, 0.5, 1]) assert.deepEqual(gameFit(h, kos(paid)), { ok: false, why: bare });
+    // payouts alone, or chips, check it as before
+    const { bounties, ...payouts } = kos(0.5).icm;
+    assert.equal(gameFit(h, { ...deep, icm: payouts }).ok, true);
+    assert.equal(gameFit(h, deep).ok, true);
+  }
+  // typed hands of other depths keep their note in a payouts game
+  assert.equal(gameFit({ ...plain, typed: true, seats: plain.seats.map(s => ({ ...s, stack: 10 })) }, top2).ok, true);
+  // bounties that differ grew, so half of each stays in play; the first hands
+  // of any knockout look the same
+  assert.equal(gameFit(ko, kos(1)).why, 'a progressive knockout, the game’s bounties are not');
+  assert.equal(gameFit({ ...ko, heads: [1, 1, 1] }, kos(1)).ok, true);
+  assert.equal(gameFit({ ...ko, heads: undefined, ko: 'mystery' }, kos(0.5)).why, 'a mystery bounty tournament, the game’s bounties are progressive');
+  assert.equal(gameFit({ ...ko, heads: undefined, ko: 'mystery' }, kos(1)).ok, true);
+  // the hand's own bounties count: a big one behind the all-in is another game
+  const jammed = heads => ({ ...short([75, 75, 75], [{ p: 2, a: 'call', to: 75 }]), ko: 'ko', heads });
+  assert.equal(gameFit(jammed([2, 2, 2]), kos(0.5)).ok, true);
+  assert.equal(gameFit(jammed([4, 2, 2]), kos(0.5)).ok, true);
+  // a big one on the user's own head costs them nothing, but gets them called
+  assert.match(gameFit(jammed([40, 2, 2]), kos(0.5)).why, /^with these stacks and bounties BB’s all-in against you has to win \d+% of the time, in the game \d+%$/);
+  assert.match(gameFit(jammed([2, 2, 40]), kos(0.5)).why, /^with these stacks and bounties an all-in against BB has to win \d+% of the time, in the game \d+%$/);
+  // a file without them is checked with the game's, and says so
+  assert.equal(gameFit(jammed(undefined), kos(0.5, [0.2, 0.2, 4])).ok, true);
+  assert.match(gameNotes(jammed(undefined), { stack: 75, ante: 0, payouts: true })[0], /^the file does not say what each player’s bounty was/);
+  assert.deepEqual(gameNotes(jammed([2, 2, 2]), { stack: 75, ante: 0, payouts: true }), []);
+  // the flop is priced with them too, everyone else's in one sum
+  {
+    const b = { start: 0.1, seats: [0.3, 0.3, 0.3, 0.3, 0.3, 0.3], elsewhere: 12, paid: 0.5 };
+    const game = { ...config, icm: { ...config.icm, bounties: b } };
+    const sent = { ...exp, icm: { ...icm, bounties: { ...b, seats: [0.3, 0.3], elsewhere: 13.2 } } };
+    const heads = [1, 2, 3, 4, 5, 6];                                    // BTN (3) and BB (5) see the flop
+    const own = flopJob({ ...full, ko: 'ko', heads }, sent, { game }).spot.icm.bounties;
+    own.seats.forEach((x, i) => near(x, [0.6, 0.4][i]));
+    near(own.elsewhere, 12 + 0.1 * (1 + 2 + 3 + 5));
+    assert.equal(own.paid, 0.5);
+    // not in the file: the game's
+    const theirs = flopJob({ ...full, ko: 'ko' }, sent, { game }).spot.icm.bounties;
+    assert.deepEqual(theirs.seats, [0.3, 0.3]);
+    near(theirs.elsewhere, 13.2);
+    // a seat the hand did not have keeps the game's
+    const four = flopJob({ ...five, ko: 'ko', heads: heads.slice(1) }, sent, { offset: 1, game }).spot.icm.bounties;
+    near(four.elsewhere, 12 + 0.3 + 0.1 * (2 + 3 + 5));
+    assert.equal(b.elsewhere, 12);
+  }
+  // a game without payouts sends none
+  const { icm: none, ...chips } = exp;
+  assert.equal('icm' in flopJob(full, chips, { game: six }).spot, false);
 }
 
 // ----- an older server prices nothing: the frequencies still show -----
@@ -292,7 +508,7 @@ const dec = (street, kinds, chosen, evs, freqs) => ({
     handScore(turn, { decisions: [fine], cut: null }, { ok: true, decisions: [dec(2, ['fold', 'call'], 0, [0, 3.4])], cut: null }, null),
     handScore(fold, { decisions: [dec('pre', ['fold', 'raise'], 0, [0, 0.3])], cut: null }, null, null),
     handScore(limped, { decisions: [fine], cut: null }, null, '5 players saw the flop'),
-    handScore(tourney, { decisions: [], cut: { street: 'pre', who: 'game', why: 'a tournament hand' } }, null, null),
+    handScore(tourney, { decisions: [], cut: { street: 'pre', who: 'game', why: 'you had 30 bb, the game has 100 bb' } }, null, null),
   ];
   const sum = sessionSummary(rows);
   assert.equal(sum.hands, 5);

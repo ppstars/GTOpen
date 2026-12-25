@@ -128,8 +128,21 @@ function show(t) {
   position(t);
 }
 
-function position(t) {
+/** Where a tip's target is on screen. A target that has no box of its own
+ *  (display: contents, a row whose cells sit in someone else's grid) is
+ *  where its children are. */
+function targetRect(t) {
   const r = t.getBoundingClientRect();
+  if (r.width || r.height || !t.children.length) return r;
+  const rs = [...t.children].map(c => c.getBoundingClientRect()).filter(c => c.width || c.height);
+  if (!rs.length) return r;
+  const left = Math.min(...rs.map(c => c.left)), top = Math.min(...rs.map(c => c.top));
+  const right = Math.max(...rs.map(c => c.right)), bottom = Math.max(...rs.map(c => c.bottom));
+  return { left, top, right, bottom, width: right - left, height: bottom - top };
+}
+
+function position(t) {
+  const r = targetRect(t);
   const tw = tipEl.offsetWidth;
   const th = tipEl.offsetHeight;
   const follow = pointer && t.hasAttribute('data-tip-follow-pointer');
@@ -138,10 +151,13 @@ function position(t) {
   if (!follow && t.classList.contains('cell') &&
     placeGridTip(t, tipEl, { sides: ['below', 'above', 'right', 'left'], first: 'center', gap: 9, inset: 0 })) return;
   const proposedX = follow ? pointer.x + 14 : r.left + r.width / 2 - tw / 2;
-  const x = Math.max(8, Math.min(proposedX, window.innerWidth - tw - 8));
+  // the room is the window less its scroll bars: `innerWidth` counts a bar
+  // that takes 15 px on Windows, and a tip put against it stood under the bar
+  const room = { w: document.documentElement.clientWidth || window.innerWidth, h: document.documentElement.clientHeight || window.innerHeight };
+  const x = Math.max(8, Math.min(proposedX, room.w - tw - 8));
   let y = follow ? pointer.y + 16 : r.bottom + 9;
-  if (y + th > window.innerHeight - 8) y = (follow ? pointer.y : r.top) - th - 12;
-  y = Math.max(8, Math.min(y, window.innerHeight - th - 8));
+  if (y + th > room.h - 8) y = (follow ? pointer.y : r.top) - th - 12;
+  y = Math.max(8, Math.min(y, room.h - th - 8));
   tipEl.style.left = `${x}px`;
   tipEl.style.top = `${y}px`;
 }

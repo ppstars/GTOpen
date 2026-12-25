@@ -46,15 +46,44 @@ impl Maps {
             out.offsets
                 .push(out.offsets.last().unwrap() + boundaries.len() as u32);
         }
-        out.stride = (0..1024)
-            .map(|s| out.offsets[(s + batch).min(1024)] - out.offsets[s])
-            .max()
-            .unwrap();
+        out.stride = row_stride(&out.offsets, batch);
         out
     }
 }
 
+/// Floats a slot's packed row needs for any `batch` consecutive samples.
+fn row_stride(offsets: &[u32], batch: usize) -> u32 {
+    (0..1024)
+        .map(|s| offsets[(s + batch).min(1024)] - offsets[s])
+        .max()
+        .unwrap()
+}
+
+/// `row_stride` for batches of 1 to 32 samples (index 0 is unused), to size
+/// a plan before any table is built.
+pub(super) fn row_strides(d: &CoupledDeck) -> [u32; 33] {
+    let offsets = Maps::with_batch(d, 32).offsets;
+    std::array::from_fn(|batch| {
+        if batch == 0 {
+            0
+        } else {
+            row_stride(&offsets, batch)
+        }
+    })
+}
+
+/// Words of the packed layout's sample tables: prefixes, hands and offsets.
+pub(super) const TABLE_WORDS: usize = 1024 * 170 + 1024 * 169 + 1025;
+
+/// The packed layout's host tables for a sample order: prefix rows, hand
+/// rows, cumulative offsets, and the widest batch (the row stride it needs).
+pub(super) fn host_tables(d: &CoupledDeck, batch: usize) -> (Vec<u32>, Vec<u32>, Vec<u32>, u32) {
+    let maps = Maps::with_batch(d, batch);
+    (maps.prefix, maps.hand, maps.offsets, maps.stride)
+}
+
 fn source(base: &str) -> String {
+    let base = base.replace("\r\n", "\n");
     let start = base
         .find("extern \"C\" __global__ void pf_exact_reuse_cdf(")
         .unwrap();
@@ -67,6 +96,11 @@ fn source(base: &str) -> String {
         ("u32 batch_capacity, const u32* aliases)","u32 batch_capacity, const u32* aliases, u32 row_stride, const u32* prefix_map, const u32* sample_offsets)"),
         ("size_t base = ((size_t)(compact ? blockIdx.x : slot) * batch_capacity + local) * (NC + 1);","size_t base = (size_t)(compact ? blockIdx.x : slot) * row_stride + sample_offsets[particle] - sample_offsets[sample_start];"),
         ("if (index < NC) cdf[base + index + 1] = carry + value;","if (index < NC) { u32 packed = prefix_map[(size_t)particle * (NC + 1) + index + 1]; if (packed != 0xffffffffu) cdf[base + packed] = carry + value; }"),
+        // A block takes every gridDim.y-th group of four samples from its own on. Launched with
+        // one block per slot it does them all, so a slot that needs no table costs one block
+        // instead of one per group; each sample's scan is the same warp doing the same additions.
+        ("    u32 local = blockIdx.y * 4 + threadIdx.x / 32;\n    if (local >= sample_count || mass[block] <= 0.f) return;","    if (mass[block] <= 0.f) return;\n    for (u32 local = blockIdx.y * 4 + threadIdx.x / 32; local < sample_count; local += gridDim.y * 4) {"),
+        ("        carry += __shfl_sync(0xffffffff, value, 31);\n    }\n}","        carry += __shfl_sync(0xffffffff, value, 31);\n    }\n    }\n}"),
     ]{assert_eq!(writer.matches(old).count(),1,"{old}");writer=writer.replace(old,new);}
     let begin = base.find("template<int Q, int O>").unwrap();
     let end = base[begin..]
@@ -236,6 +270,8 @@ fn static_cdf_matches_required_prefixes_and_hands() {
                                 stream.clone_htod(&vec![sentinel; old_len + 32]).unwrap();
                             let mut out_new =
                                 stream.clone_htod(&vec![sentinel; new_len + 32]).unwrap();
+                            let mut out_one =
+                                stream.clone_htod(&vec![sentinel; new_len + 32]).unwrap();
                             unsafe {
                                 stream
                                     .launch_builder(&normal)
@@ -284,9 +320,44 @@ fn static_cdf_matches_required_prefixes_and_hands() {
                                         shared_mem_bytes: 0,
                                     })
                                     .unwrap();
+                                // The solver launches one block per slot, which then takes
+                                // every group of four samples itself: the same table to the bit.
+                                stream
+                                    .launch_builder(&packed)
+                                    .arg(&work)
+                                    .arg(&start)
+                                    .arg(&blocks)
+                                    .arg(&d_order)
+                                    .arg(&normalized)
+                                    .arg(&mass)
+                                    .arg(&active)
+                                    .arg(&gate)
+                                    .arg(&compact)
+                                    .arg(&mut out_one)
+                                    .arg(&sample_start)
+                                    .arg(&count)
+                                    .arg(&batch)
+                                    .arg(&aliases)
+                                    .arg(&maps.stride)
+                                    .arg(&d_prefix)
+                                    .arg(&d_offsets)
+                                    .launch(LaunchConfig {
+                                        grid_dim: (4, 1, 1),
+                                        block_dim: (128, 1, 1),
+                                        shared_mem_bytes: 0,
+                                    })
+                                    .unwrap();
                             }
                             let old = stream.clone_dtoh(&out_old).unwrap();
                             let new = stream.clone_dtoh(&out_new).unwrap();
+                            let one = stream.clone_dtoh(&out_one).unwrap();
+                            assert!(
+                                new.iter()
+                                    .zip(&one)
+                                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                                "one block per slot, case={}",
+                                cases.len()
+                            );
                             let mut written = vec![false; new.len()];
                             let mut live_rows = Vec::new();
                             for block in 0..4 {
@@ -819,7 +890,7 @@ fn fault(g: &PreflopGpu, stage: u32) -> Result<(), String> {
     ))
 }
 fn integrated_source() -> Result<String, String> {
-    let control = narrow_offsets::source(&exact_reuse::kernel_source(true)?, true)?;
+    let control = narrow_offsets::source(&exact_reuse::kernel_source(true)?, true)?.replace("\r\n", "\n");
     let mut candidate = source(&control);
     let start = control
         .find("extern \"C\" __global__ void pf_exact_reuse_terminal(")

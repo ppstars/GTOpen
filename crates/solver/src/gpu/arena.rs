@@ -4,7 +4,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaSlice, CudaStream};
 use rayon::prelude::*;
 
-use super::{e, plan::GpuPlan, write_arena};
+use super::{e, plan::GpuPlan, small::SmallLayout, write_arena};
 use crate::{cfr::Solver, store::Store, tree::KIND_ACTION};
 
 struct ActiveBlock {
@@ -29,6 +29,29 @@ struct InactiveBlock {
     initial: [usize; 2],
 }
 
+/// A host image that many threads fill at once, each its own blocks.
+struct Blocks(*mut f32, usize);
+
+// SAFETY: only `block` reads the pointer, and its callers hand every thread
+// blocks no other thread touches.
+unsafe impl Sync for Blocks {}
+
+impl Blocks {
+    fn of(data: &mut [f32]) -> Self {
+        Self(data.as_mut_ptr(), data.len())
+    }
+
+    /// # Safety
+    /// No other reference to the range may be live: blocks handed to
+    /// different threads must not overlap.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn block(&self, off: usize, len: usize) -> &mut [f32] {
+        assert!(off.checked_add(len).is_some_and(|end| end <= self.1));
+        std::slice::from_raw_parts_mut(self.0.add(off), len)
+    }
+}
+
+#[derive(Default)]
 pub(super) struct ArenaLayout {
     compact: bool,
     len: usize,
@@ -37,6 +60,8 @@ pub(super) struct ArenaLayout {
     inactive: Vec<InactiveBlock>,
     initial: [Vec<f32>; 2],
     zeros: Vec<f32>,
+    /// Set for a solve in small numbers, which uses nothing above.
+    small: Option<SmallLayout>,
 }
 
 // A constructor-local proof, tied to an immutable borrow of this exact Store.
@@ -65,6 +90,18 @@ impl<'a> ZeroCheck<'a> {
         }
     }
 
+    /// `blank`: the caller knows the store is as it was made, all +0.0.
+    pub(super) fn known(store: &'a Store, blank: bool) -> Self {
+        if blank {
+            Self {
+                store,
+                positive: true,
+            }
+        } else {
+            Self::new(store)
+        }
+    }
+
     fn positive_for(&self, store: &Store) -> Option<bool> {
         std::ptr::eq(self.store, store).then_some(self.positive)
     }
@@ -72,6 +109,12 @@ impl<'a> ZeroCheck<'a> {
 
 impl ArenaLayout {
     pub(super) fn new(solver: &Solver, plan: &GpuPlan, p: usize) -> Self {
+        if let Some(small) = &plan.small {
+            return Self {
+                small: Some(SmallLayout::new(solver, plan, small, p)),
+                ..Self::default()
+            };
+        }
         let len = plan.arena_elements[p];
         let compact = len != solver.spot.tree.data_size[p] as usize
             || solver.spot.tree.nodes.iter().enumerate().any(|(i, n)| {
@@ -87,6 +130,7 @@ impl ArenaLayout {
             inactive: Vec::new(),
             initial: [Vec::new(), Vec::new()],
             zeros: Vec::new(),
+            small: None,
         };
         if compact {
             let nh = solver.spot.hands[p].len();
@@ -134,6 +178,12 @@ impl ArenaLayout {
         layout
     }
 
+    /// Copies to the host write what the device holds and nothing else: for a
+    /// host whose other blocks are blank and to be filled another way.
+    pub(super) fn leave_the_rest(&mut self) {
+        self.inactive.clear();
+    }
+
     fn can_upload_zeros(&self, store: &Store, which: usize) -> bool {
         // Both inputs must prove positive-zero decoded bits: a negative q
         // with +0 scale, or a zero q with -0 scale, can decode to -0.0.
@@ -150,6 +200,11 @@ impl ArenaLayout {
                 .inactive
                 .iter()
                 .all(|block| block.initial[which] == usize::MAX)
+    }
+
+    /// The small-number layout; None for a normal solve.
+    pub(super) fn small(&self) -> Option<&SmallLayout> {
+        self.small.as_ref()
     }
 
     pub(super) fn upload(
@@ -184,9 +239,13 @@ impl ArenaLayout {
         if zero {
             // Fresh compressed arenas need neither f32 host decoding nor a
             // host-to-device copy. Inactive positive-zero sentinels stay intact.
-            let device = stream.alloc_zeros::<f32>(self.len).map_err(e)?;
+            let len = self.small.as_ref().map_or(self.len, |s| s.words(which));
+            let device = stream.alloc_zeros::<f32>(len).map_err(e)?;
             stream.synchronize().map_err(e)?;
             return Ok(device);
+        }
+        if let Some(small) = &self.small {
+            return Self::upload_small(small, stream, store, which, staging);
         }
         if !self.compact {
             if let Store::F32(b) = store {
@@ -196,40 +255,83 @@ impl ArenaLayout {
             // temporary f32 image would duplicate this buffer for each upload.
             let data = &mut staging[..self.len];
             let nh = solver.spot.hands[p].len();
-            for (i, node) in solver.spot.tree.nodes.iter().enumerate() {
-                if node.kind == KIND_ACTION && node.player as usize == p {
-                    let len = node.num_children as usize * nh;
-                    let off = node.data_offset as usize;
-                    unsafe {
-                        store.read_f32(i as u32, node.data_offset, len, &mut data[off..off + len]);
+            // Every node owns its own range of the image (as in write_arena),
+            // so the decoding runs on every core: an arena that already holds
+            // a solve (a warm start, a RE-SOLVE) is decoded whole here.
+            let image = Blocks::of(data);
+            solver
+                .spot
+                .tree
+                .nodes
+                .par_iter()
+                .enumerate()
+                .for_each(|(i, node)| {
+                    if node.kind == KIND_ACTION && node.player as usize == p {
+                        let len = node.num_children as usize * nh;
+                        unsafe {
+                            store.read_f32(
+                                i as u32,
+                                node.data_offset,
+                                len,
+                                image.block(node.data_offset as usize, len),
+                            );
+                        }
                     }
-                }
-            }
+                });
             let device = stream.clone_htod(&data[..]).map_err(e)?;
             stream.synchronize().map_err(e)?;
             return Ok(device);
         }
         let packed = &mut staging[..self.len];
+        // Active blocks have their own device ranges, and copy spans are runs
+        // of them: both fill the image on every core.
+        let image = Blocks::of(packed);
         if let Store::F32(buf) = store {
-            for span in &self.copies {
+            self.copies.par_iter().for_each(|span| {
                 let host = span.host as usize;
-                packed[span.device..span.device + span.len]
+                unsafe { image.block(span.device, span.len) }
                     .copy_from_slice(&buf.as_slice()[host..host + span.len]);
-            }
+            });
         } else {
-            for block in &self.active {
-                unsafe {
-                    store.read_f32(
-                        block.node,
-                        block.host,
-                        block.len,
-                        &mut packed[block.device..block.device + block.len],
-                    );
-                }
-            }
+            self.active.par_iter().for_each(|block| unsafe {
+                store.read_f32(
+                    block.node,
+                    block.host,
+                    block.len,
+                    image.block(block.device, block.len),
+                );
+            });
         }
+        // Which inactive blocks hold anything is found on every core; the
+        // few that do are then snapshotted in order, as before.
+        let held: Vec<usize> = self
+            .inactive
+            .par_iter()
+            .enumerate()
+            .map_init(
+                || vec![0.0f32; self.zeros.len()],
+                |scratch, (i, block)| {
+                    let values = if let Store::F32(buf) = store {
+                        let host = block.host as usize;
+                        &buf.as_slice()[host..host + block.len]
+                    } else {
+                        let values = &mut scratch[..block.len];
+                        unsafe {
+                            store.read_f32(block.node, block.host, block.len, values);
+                        }
+                        &values[..]
+                    };
+                    // A bitwise OR reduction can vectorize the cold zero-block
+                    // scan; comparison by bits still preserves -0.0 and
+                    // non-finite payloads.
+                    (values.iter().fold(0u32, |bits, v| bits | v.to_bits()) != 0).then_some(i)
+                },
+            )
+            .flatten_iter()
+            .collect();
         let mut scratch = vec![0.0; self.zeros.len()];
-        for block in &mut self.inactive {
+        for i in held {
+            let block = &mut self.inactive[i];
             let values = if let Store::F32(buf) = store {
                 let host = block.host as usize;
                 &buf.as_slice()[host..host + block.len]
@@ -240,12 +342,8 @@ impl ArenaLayout {
                 }
                 &values[..]
             };
-            // A bitwise OR reduction can vectorize the cold zero-block scan;
-            // comparison by bits still preserves -0.0 and non-finite payloads.
-            if values.iter().fold(0u32, |bits, v| bits | v.to_bits()) != 0 {
-                block.initial[which] = self.initial[which].len();
-                self.initial[which].extend_from_slice(values);
-            }
+            block.initial[which] = self.initial[which].len();
+            self.initial[which].extend_from_slice(values);
         }
         // These snapshots are immutable for the engine's lifetime. CPU
         // queries can materialize suit siblings between downloads; a later
@@ -253,6 +351,21 @@ impl ArenaLayout {
         self.initial[which].shrink_to_fit();
         let device = stream.clone_htod(&packed[..]).map_err(e)?;
         // The same pinned allocation stages the next upload and all downloads.
+        stream.synchronize().map_err(e)?;
+        Ok(device)
+    }
+
+    fn upload_small(
+        small: &SmallLayout,
+        stream: &Arc<CudaStream>,
+        store: &Store,
+        which: usize,
+        staging: &mut [f32],
+    ) -> Result<CudaSlice<f32>, String> {
+        small.pack(store, which, staging)?;
+        let device = stream
+            .clone_htod(&staging[..small.words(which)])
+            .map_err(e)?;
         stream.synchronize().map_err(e)?;
         Ok(device)
     }
@@ -265,9 +378,13 @@ impl ArenaLayout {
         stream: &Arc<CudaStream>,
         solver: &Solver,
         p: usize,
+        which: usize,
         store: &Store,
         staging: &mut [f32],
     ) -> Result<CudaSlice<f32>, String> {
+        if let Some(small) = &self.small {
+            return Self::upload_small(small, stream, store, which, staging);
+        }
         let data = &mut staging[..self.len];
         if !self.compact {
             if let Store::F32(b) = store {
@@ -326,6 +443,10 @@ impl ArenaLayout {
         store: &Store,
         data: &[f32],
     ) {
+        if let Some(small) = &self.small {
+            small.unpack(store, which, data);
+            return;
+        }
         if !self.compact {
             write_arena(solver, store, p, data);
             return;
@@ -391,6 +512,7 @@ mod tests {
             },
             initial: [Vec::new(), Vec::new()],
             zeros: vec![0.0; 2],
+            small: None,
         }
     }
 

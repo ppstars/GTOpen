@@ -15,11 +15,12 @@ fn icm(mut c: PreflopConfig, payouts: &[f64], field: &[f64]) -> PreflopConfig {
         field: field.to_vec(),
         field_groups: vec![],
         stack_off: 1.0,
+        bounties: None,
     });
     c
 }
 
-fn configs() -> Vec<PreflopConfig> {
+pub(super) fn configs() -> Vec<PreflopConfig> {
     let short: PreflopConfig = serde_json::from_value(serde_json::json!({
         "positions": ["BTN", "SB", "BB"], "posts": [0.0, 0.5, 1.0],
         "stack": 25.0, "stacks": [25.0, 4.0, 18.0], "open_raises": [2.5], "ante": 0.125,
@@ -38,7 +39,30 @@ fn configs() -> Vec<PreflopConfig> {
         "max_raises": 2, "add_allin": true, "limp": true, "realization": "balanced"
     }))
     .unwrap();
-    vec![
+    // Bounties with split pots: side pots, and equal stacks at a full table
+    // whose folded seats watch two others all in.
+    let bounties = |mut c: PreflopConfig, seats: &[f64], elsewhere: f64| {
+        c.icm.as_mut().unwrap().bounties = Some(crate::preflop::Bounties {
+            start: 0.0,
+            seats: seats.to_vec(),
+            elsewhere,
+            paid: 0.5,
+        });
+        c
+    };
+    let knockouts = [
+        bounties(
+            icm(four.clone(), &[40.0, 25.0, 15.0, 10.0, 10.0], &[12.0]),
+            &[30.0, 12.0, 8.0, 20.0],
+            10.0,
+        ),
+        bounties(
+            icm(equal.clone(), &[30.0, 20.0, 14.0, 10.0, 8.0], &[]),
+            &[9.0, 7.0, 25.0, 3.0, 16.0],
+            0.0,
+        ),
+    ];
+    let mut games = vec![
         icm(short, &[50.0, 30.0, 20.0], &[]),
         icm(four, &[40.0, 25.0, 15.0, 10.0, 10.0], &[12.0]),
         icm(
@@ -46,13 +70,22 @@ fn configs() -> Vec<PreflopConfig> {
             &[30.0, 20.0, 14.0, 10.0, 8.0, 6.0, 6.0, 6.0],
             &[20.0, 20.0, 20.0],
         ),
-    ]
+    ];
+    games.extend(knockouts);
+    games
 }
 
 #[test]
 fn icm_terminals_match_cpu() {
-    for cfg in configs() {
+    let blockers = configs().into_iter().map(|mut c| {
+        c.card_removal = true;
+        c
+    });
+    for cfg in configs().into_iter().chain(blockers) {
         for model in ["coupled_deck_v1", "legacy_product", "three_way_table_v1"] {
+            if cfg.card_removal && model == "legacy_product" {
+                continue; // only old saves use it, and it does not know blockers
+            }
             let mut s = PreflopSolver::new(cfg.clone(), table()).unwrap();
             if model == "three_way_table_v1" {
                 s.set_three_way_table(small()).unwrap();
@@ -92,6 +125,7 @@ fn icm_terminals_match_cpu() {
                     })
                     .unwrap();
             }
+            gpu.removal_rank_mass().unwrap();
             // Heads-up pots read cached equities of the replaced reach.
             gpu.refresh_eq_cache(s.n).unwrap();
             let mut worst = 0f32;
@@ -114,12 +148,15 @@ fn icm_terminals_match_cpu() {
                         let err = (actual[base + h] - expected[h]).abs();
                         worst = worst.max(err);
                         assert!(err <= tolerance,
-                            "{model}, {} seats, terminal {t} (live {:b}, {} pots), p {p}, h {h}: gpu {} vs cpu {}",
-                            s.n, s.nodes[t].live, s.nodes[t].side_pots.len(), actual[base + h], expected[h]);
+                            "{model}, blockers {}, {} seats, terminal {t} (live {:b}, {} pots), p {p}, h {h}: gpu {} vs cpu {}",
+                            s.cfg.card_removal, s.n, s.nodes[t].live, s.nodes[t].side_pots.len(), actual[base + h], expected[h]);
                     }
                 }
             }
-            eprintln!("{model}, {} seats: worst ICM terminal error {worst:e}", s.n);
+            eprintln!(
+                "{model}, blockers {}, {} seats: worst ICM terminal error {worst:e}",
+                s.cfg.card_removal, s.n
+            );
         }
     }
 }
@@ -132,25 +169,38 @@ fn icm_games_take_the_normal_plan_and_solve() {
         "raise_mults": [], "max_raises": 2, "add_allin": true, "realization": "raw"
     }))
     .unwrap();
-    let cfg = icm(cfg, &[50.0, 30.0, 20.0], &[]);
-    let mut on_gpu = PreflopSolver::new(cfg.clone(), table()).unwrap();
-    assert!(
-        PreflopGpu::new_with_cohort_mode(&on_gpu, 2000, true, false, true, false)
-            .err()
-            .unwrap()
-            .contains("ICM")
-    );
-    let (mut gpu, selection) = PreflopGpu::new_throughput(&on_gpu, 2000).unwrap();
-    assert_eq!(selection.mode, "normal_gpu");
-    assert!(!selection.static_cdf);
-    let mut on_cpu = PreflopSolver::new(cfg, table()).unwrap();
-    for _ in 0..200 {
-        gpu.iterate(&mut on_gpu).unwrap();
-        on_cpu.iterate();
+    let mut cfg = icm(cfg, &[50.0, 30.0, 20.0], &[]);
+    for (blockers, bounties) in [(false, false), (true, false), (true, true)] {
+        cfg.card_removal = blockers;
+        if bounties {
+            cfg.icm.as_mut().unwrap().bounties = Some(crate::preflop::Bounties {
+                start: 0.0,
+                seats: vec![20.0, 10.0, 15.0],
+                elsewhere: 0.0,
+                paid: 0.5,
+            });
+        }
+        let mut on_gpu = PreflopSolver::new(cfg.clone(), table()).unwrap();
+        assert!(
+            PreflopGpu::new_with_cohort_mode(&on_gpu, 2000, true, false, true, false)
+                .err()
+                .unwrap()
+                .contains("ICM")
+        );
+        let (mut gpu, selection) = PreflopGpu::new_throughput(&on_gpu, 2000).unwrap();
+        assert_eq!(selection.mode, "normal_gpu");
+        assert!(!selection.static_cdf);
+        let mut on_cpu = PreflopSolver::new(cfg.clone(), table()).unwrap();
+        for _ in 0..200 {
+            gpu.iterate(&mut on_gpu).unwrap();
+            on_cpu.iterate();
+        }
+        gpu.sync_to_cpu(&mut on_gpu).unwrap();
+        // The CPU's own ICM best responses grade both strategies.
+        let (g, c): (f64, f64) = (on_gpu.br_gaps().iter().sum(), on_cpu.br_gaps().iter().sum());
+        eprintln!(
+            "blockers {blockers}, bounties {bounties}: ICM gap sums after 200 iterations: gpu {g:.5} bb, cpu {c:.5} bb"
+        );
+        assert!(g.is_finite() && g <= 1.5 * c + 0.02, "gpu {g} vs cpu {c}");
     }
-    gpu.sync_to_cpu(&mut on_gpu).unwrap();
-    // The CPU's own ICM best responses grade both strategies.
-    let (g, c): (f64, f64) = (on_gpu.br_gaps().iter().sum(), on_cpu.br_gaps().iter().sum());
-    eprintln!("ICM gap sums after 200 iterations: gpu {g:.5} bb, cpu {c:.5} bb");
-    assert!(g.is_finite() && g <= 1.5 * c + 0.02, "gpu {g} vs cpu {c}");
 }

@@ -32,7 +32,10 @@ mod cv_research;
 mod exact_reuse;
 mod icm;
 mod large_game;
+mod leaf3;
+mod leaf_icm;
 mod narrow_offsets;
+mod net;
 mod removal;
 mod rnr;
 mod terminal_unroll;
@@ -62,7 +65,10 @@ mod history_units;
 #[cfg(test)]
 mod icm_tests;
 #[cfg(test)]
+mod leaf3_tests;
+#[cfg(test)]
 mod leaf_tests;
+mod leafnet;
 #[cfg(feature = "preflop-research")]
 mod learned;
 #[cfg(feature = "preflop-research")]
@@ -169,6 +175,10 @@ pub struct PreflopGpu {
     research_cohorts: Option<cohort_reuse::CohortReuse>,
     throughput_narrow: bool,
     static_cdf: Option<static_cdf::Packed>,
+    /// Samples the current pass prices multi-player pots on: all of them,
+    /// except in a learning pass under `learn_on_samples`.
+    mw_samples: u32,
+    rotation: Option<sample_rotation::Rotation>,
     #[cfg(feature = "preflop-research")]
     research_average_opponents: Option<CudaFunction>,
     #[cfg(feature = "preflop-research")]
@@ -215,12 +225,14 @@ pub struct PreflopGpu {
     sp_nterms: u32,
     sp_ncoupled: u32,
     // Learned flop terminals (realization "leafnet"): node, (oop, ip) seats
-    // and the per-class corrections the host refreshes (see leaf_model.rs).
+    // and the per-class corrections (see leaf_model.rs), which the net on
+    // the card refreshes (leaf_gpu), or the host where there is none.
     d_leaf_terms: CudaSlice<u32>,
     d_leaf_seats: CudaSlice<i32>,
     d_leaf_corr: CudaSlice<f32>,
     leaf_nterms: u32,
     leaf_version: u32,
+    leaf_gpu: Option<leafnet::LeafNetGpu>,
     // 3-way table (three_way_table_v1): single-pot 3-live terminals and the
     // 169^3 share x compatibility / compatibility arrays.
     d_tw_terms: CudaSlice<u32>,
@@ -267,11 +279,15 @@ pub struct PreflopGpu {
     icm: Option<icm::IcmGpu>,
     /// Blockers (card removal): the kernels around the terminal pass.
     removal: Option<removal::RemovalGpu>,
+    /// The three-player leaf net and its corrections (leaf3.rs).
+    leaf3: Option<leaf3::Leaf3Gpu>,
     /// The trust dial's free types and mixtures (hero mode with a dial).
     rnr: Option<Box<rnr::GpuRnr>>,
     /// Large-game mode: the tree is worked through in parts (large_game.rs).
     /// None on the normal plan, whose launches never look at it.
     large: Option<Box<large_game::Device>>,
+    /// Its CDFs shared between equal reaches, on the packed tables.
+    large_sharing: Option<large_game::Sharing>,
 }
 
 // Terminal values remain live across BR/average passes. Action values are
@@ -1086,6 +1102,7 @@ fn base_need_mb(s: &PreflopSolver, value_blocks: usize, reach_blocks: usize) -> 
         + ((eq_channels - 1) * NUM_CLASSES * NUM_CLASSES * 4) as f64 / 1e6
         + icm::IcmGpu::bytes(s) as f64 / 1e6
         + leaf_bytes as f64 / 1e6
+        + leaf3::Leaf3Gpu::bytes(s) as f64 / 1e6
         + removal::RemovalGpu::bytes(s, reach_blocks, eq_channels * NUM_CLASSES * NUM_CLASSES)
             as f64
             / 1e6
@@ -1163,7 +1180,8 @@ pub fn tree_need_mb(s: &PreflopSolver) -> f64 {
 /// `minimum_need_mb` for a game that is not built yet, from the counts of
 /// the size walk (`estimate_tree`): a fresh game, with no locked strategies
 /// or trust dial. It leaves out the ICM tables and the opt-in 3-way table,
-/// which the walk does not count.
+/// which the walk does not count, and the three-player net's corrections
+/// when only the research switch LEAF_NET_3P turns them on.
 pub fn minimum_need_of(cfg: &super::PreflopConfig, est: &super::TreeEstimate) -> f64 {
     let (nc, np) = (NUM_CLASSES as f64, cfg.positions.len() as f64);
     let (n, arena, g) = (est.nodes as f64, est.arena_len as f64, &est.gpu);
@@ -1185,6 +1203,10 @@ pub fn minimum_need_of(cfg: &super::PreflopConfig, est: &super::TreeEstimate) ->
     bytes += (eq_channels - 1.0) * nc * nc * 4.0;
     if cfg.realization == "leafnet" {
         bytes += g.leaf_terminals as f64 * (2.0 * nc * 4.0 + 12.0);
+        if cfg.leaf_net_3p.is_some() {
+            // Leaf3Gpu::bytes: the node, its three seats and their corrections
+            bytes += g.leaf3_terminals as f64 * leaf3::Leaf3Gpu::BYTES_PER_TERMINAL as f64;
+        }
     }
     if cfg.card_removal {
         bytes += reach_blocks * 13.0 * 4.0
@@ -1422,6 +1444,26 @@ fn multiway_terminal_key_stats(s: &PreflopSolver, sources: &[u32], terms: &[u32]
     );
 }
 
+/// Why large-game mode should take a game of `nodes` nodes over a normal plan
+/// with these choices, or None when the normal plan is the faster one. The
+/// parts cost extra launches, which small games feel most; a normal plan that
+/// memory has cut to smaller batches, or that has no room for the heads-up
+/// cache, loses more the bigger the game. From timings on an RTX 5090 of ten
+/// games of 205,000 to 5.8M nodes, with the whole card and with limits of
+/// 1,500 to 8,200 MB (examples/preflop_layouts.rs).
+fn slower_than_parts(nodes: usize, mw_batch: usize, hu_cache_left_out: bool) -> Option<String> {
+    let parts_from = match mw_batch {
+        32.. if !hu_cache_left_out => 2_000_000,
+        16.. => 800_000,
+        8.. => 400_000,
+        _ => 200_000,
+    };
+    (nodes >= parts_from).then(|| {
+        let cache = if hu_cache_left_out { "no" } else { "a" };
+        format!("in parts it is faster than in one piece with {mw_batch}-sample multiway batches and {cache} heads-up cache")
+    })
+}
+
 impl PreflopGpu {
     pub fn new(s: &PreflopSolver, budget_mb: u64) -> Result<Self, String> {
         Self::new_with_layout(s, budget_mb, true)
@@ -1525,13 +1567,24 @@ impl PreflopGpu {
             unrolled,
             _cohort_limit_mb,
             _narrow,
+            false,
             None,
+        )
+    }
+
+    /// `new` for a game that large-game mode covers: multiway batches of 32,
+    /// 16, 8, 4, 2 or 1 samples, and declined where the parts are faster
+    /// (`slower_than_parts`).
+    fn new_or_parts(s: &PreflopSolver, budget_mb: u64) -> Result<Self, String> {
+        Self::construct(
+            s, budget_mb, true, false, false, false, None, false, true, None,
         )
     }
 
     /// `large` = None builds the normal plan exactly as before. Some swaps
     /// in large-game mode's block tables and scratch sizes (large_game.rs);
-    /// the kernels and every other table are the same.
+    /// the kernels and every other table are the same. `or_parts`
+    /// is for `new_or_parts`; it declines before anything is on the card.
     fn construct(
         s: &PreflopSolver,
         budget_mb: u64,
@@ -1541,10 +1594,15 @@ impl PreflopGpu {
         unrolled: bool,
         _cohort_limit_mb: Option<u64>,
         _narrow: bool,
+        or_parts: bool,
         mut large: Option<large_game::Selected>,
     ) -> Result<Self, String> {
         if large.is_some() && (cohorts || unrolled || _narrow) {
             return Err("large-game mode uses the normal plan's kernels".into());
+        }
+        if s.leaf3.is_some() && s.icm.is_some() {
+            // leaf3.rs refuses this pair on install; a kernel must not find out
+            return Err("the three-player leaf net does not price tournament payouts".into());
         }
         // Blockers reprice terminals around the other kernels on every plan
         // (the shared-evaluation variants only change how multiway CDFs are
@@ -1859,13 +1917,21 @@ impl PreflopGpu {
         let mut mw_reference = None;
         let mut mw_reference_source = "not_applicable";
         let mut mw_literal_reference = None;
+        // The three-player net on the card, which a refresh runs there. (The
+        // trust dial's refreshes run on the host; large-game mode's plan has
+        // room for the nets counted in.)
+        let mut net3_mb = if large.is_none() && s.rnr_active().is_none() {
+            leaf3::Leaf3Gpu::net_bytes(s) as f64 / 1e6
+        } else {
+            0.0
+        };
         // Scratch the multiway kernels write per CDF slot and per terminal.
         let mut mw_active_len = 0usize;
         let mut mw_prob_len = mw_ordinary.len().max(1);
         if let Some(l) = large.as_ref() {
             mw_reference_source = "large_game";
             mw_batch = l.fit.batch;
-            mw_cache_len = (l.plan.mw_capacity_max * l.fit.batch * (NUM_CLASSES + 1)).max(1);
+            mw_cache_len = l.fit.cdf_len.max(1);
             use_mw_normalized = true;
             mw_normalized_len = (l.plan.mw_capacity_max * NUM_CLASSES).max(1);
             mw_active_len = l.plan.mw_union_max.max(1);
@@ -1879,18 +1945,26 @@ impl PreflopGpu {
             let reference_fixed = mw_plan.metadata_bytes()
                 + mw_terms.len() * 4
                 + 3 * super::multiway::SAMPLES * NUM_CLASSES * 4;
-            let selected = deployed_compatible_multiway_plan(
-                budget_mb,
-                need,
-                literal_reference_base_mb,
-                reference_fixed,
-                fixed,
-                mw_plan.blocks.len(),
-                compact.capacity,
-                eq_plan.bytes() * eq_channels,
-                !eq_plan.blocks.is_empty(),
-                force_minimal,
-            )?;
+            let plan_in = |budget_mb: u64| {
+                deployed_compatible_multiway_plan(
+                    budget_mb,
+                    need,
+                    literal_reference_base_mb,
+                    reference_fixed,
+                    fixed,
+                    mw_plan.blocks.len(),
+                    compact.capacity,
+                    eq_plan.bytes() * eq_channels,
+                    !eq_plan.blocks.is_empty(),
+                    force_minimal,
+                )
+            };
+            // Leave room for the three-player net where the game still fits.
+            let mut selected = plan_in(budget_mb.saturating_sub(net3_mb.ceil() as u64))?;
+            if selected.is_none() && net3_mb > 0.0 {
+                net3_mb = 0.0;
+                selected = plan_in(budget_mb)?;
+            }
             let Some(selected) = selected else {
                 let one_particle = compact.capacity * (NUM_CLASSES + 1) * 4;
                 return Err(format!("coupled multiway model needs at least ~{:.0} MB VRAM (budget {budget_mb} MB); solving the same model on CPU",
@@ -1910,6 +1984,15 @@ impl PreflopGpu {
             mw_cache_len = plan.cache_len;
             use_mw_normalized = plan.normalized_bytes != 0;
             mw_normalized_len = (plan.normalized_bytes / 4).max(1);
+            // Packed rows that can rotate the samples need batches that divide
+            // the rotation's steps, and both are worth more than a few samples
+            // a batch (16 packed beat 22 and 26 plain, 8 beat 11 to 14).
+            let whole = 1 << mw_batch.ilog2();
+            if or_parts && use_mw_normalized && use_mw_prepared && whole < mw_batch {
+                mw_cache_len = mw_cache_len / mw_batch * whole;
+                mw_batch = whole;
+                mw_reference = None; // the heads-up cache may fit now
+            }
             need += (fixed + plan.normalized_bytes + mw_cache_len * 4) as f64 / 1e6;
         } else {
             mw_plan = EquityCachePlan::disabled(np);
@@ -1918,13 +2001,19 @@ impl PreflopGpu {
             mw_active_len = mw_plan.blocks.len();
         }
         let eq_cache_fits = !eq_plan.blocks.is_empty()
-            && need + (eq_plan.bytes() * eq_channels) as f64 / 1e6 <= budget_mb as f64;
+            && need + net3_mb + (eq_plan.bytes() * eq_channels) as f64 / 1e6 <= budget_mb as f64;
         let use_eq_cache = match large.as_ref() {
             Some(l) => l.fit.eq_cache,
             None => mw_reference
                 .as_ref()
                 .map_or(eq_cache_fits, |r| r.use_eq_cache),
         };
+        if or_parts && large.is_none() && use_multiway {
+            let cache_left_out = !eq_plan.blocks.is_empty() && !use_eq_cache;
+            if let Some(why) = slower_than_parts(n, mw_batch, cache_left_out) {
+                return Err(format!("{why} (~{need:.0} MB VRAM, budget {budget_mb} MB)"));
+            }
+        }
         if large.is_none() {
             if use_eq_cache && !eq_cache_fits {
                 return Err(
@@ -1979,6 +2068,7 @@ impl PreflopGpu {
             }
         }
         let removal_gpu = removal::RemovalGpu::new(&ctx, &stream, s, arch, reach_blocks, &eq)?;
+        let mut leaf3_gpu = leaf3::Leaf3Gpu::new(&ctx, &stream, s, arch)?;
         let cprob: Vec<f32> = (0..NUM_CLASSES).map(class_prob).collect();
 
         let arena_len = s.arena_len;
@@ -2113,6 +2203,38 @@ impl PreflopGpu {
                 println!("preflop gpu: optimized capacity extension; no safely fitting reference grouping");
             }
         }
+        // The learned nets themselves, where there is room: a refresh then
+        // runs on the card instead of on the host after a download.
+        // Large-game mode's figure decided this and holds them already.
+        let nets_planned = large.as_ref().map(|l| l.fit.nets);
+        let mut room_for = |mb: f64| match nets_planned {
+            Some(planned) => planned,
+            None => {
+                let fits = rnr_gpu.is_none() && need + mb <= budget_mb as f64;
+                if fits {
+                    need += mb;
+                }
+                fits
+            }
+        };
+        if let Some(l) = leaf3_gpu.as_mut() {
+            if room_for(leaf3::Leaf3Gpu::net_bytes(s) as f64 / 1e6) {
+                if let Err(err) = l.add_net(&ctx, &stream, s, arch) {
+                    println!(
+                        "preflop gpu: on-device three-player net unavailable ({err}); refreshing on CPU"
+                    );
+                }
+            }
+        }
+        let leaf_gpu_mb = leafnet::LeafNetGpu::bytes(s) as f64 / 1e6;
+        let leaf_gpu = if leaf_gpu_mb > 0.0 && room_for(leaf_gpu_mb) {
+            leafnet::LeafNetGpu::new(&ctx, &stream, s, arch).unwrap_or_else(|err| {
+                println!("preflop gpu: on-device leafnet unavailable ({err}); refreshing on CPU");
+                None
+            })
+        } else {
+            None
+        };
         println!(
             "preflop gpu: {n} nodes, {} levels, {} terminals ({ncalib} calibrated), \
              {n_forced} forced + {n_frozen} frozen nodes, ~{need:.0} MB VRAM",
@@ -2246,6 +2368,8 @@ impl PreflopGpu {
             research_cohorts: None,
             throughput_narrow: narrow,
             static_cdf: None,
+            mw_samples: super::multiway::SAMPLES as u32,
+            rotation: None,
             #[cfg(feature = "preflop-research")]
             research_average_opponents: None,
             #[cfg(feature = "preflop-research")]
@@ -2333,6 +2457,7 @@ impl PreflopGpu {
             d_leaf_corr: stream.clone_htod(&leaf_corr).map_err(e)?,
             leaf_nterms: leaf_terms.len() as u32,
             leaf_version: s.leaf_version(),
+            leaf_gpu,
             d_tw_terms: stream
                 .clone_htod(if tw_terms.is_empty() {
                     &[0u32][..]
@@ -2387,8 +2512,10 @@ impl PreflopGpu {
             phase_trace: None,
             icm: icm_gpu,
             removal: removal_gpu,
+            leaf3: leaf3_gpu,
             rnr: rnr_gpu,
             large: None,
+            large_sharing: None,
             _ctx: ctx,
             stream,
         };
@@ -2396,6 +2523,7 @@ impl PreflopGpu {
             Some(selected) => {
                 let mut gpu = gpu;
                 gpu.large = Some(Box::new(large_game::Device::new(&gpu, selected)?));
+                gpu.pack_large(s)?;
                 gpu
             }
             None => gpu,
@@ -2688,6 +2816,7 @@ impl PreflopGpu {
                 })
                 .map_err(e)?;
         }
+        self.removal_rank_mass()?;
         #[cfg(feature = "preflop-research")]
         self.interface_prepare()?;
         let which = if mode == 0 {
@@ -2740,11 +2869,13 @@ impl PreflopGpu {
     fn terminals_masked(&mut self, p: i32, gate: i32) -> Result<(), String> {
         self.icm_prepare(p)?;
         self.ordinary_terminals(p)?;
+        self.icm_split(p)?;
         #[cfg(feature = "preflop-research")]
         self.learned_terminals(p)?;
         #[cfg(feature = "preflop-research")]
         self.interface_terminals(p)?;
         self.multiway_terminals(p, gate)?;
+        self.leaf3_terminals(p)?;
         self.removal_scale(p)
     }
 
@@ -2752,6 +2883,7 @@ impl PreflopGpu {
         #[cfg(test)]
         self.phase_mark("ordinary_terminals", p)?;
         let tcount = self.nterms as i32;
+        let term_flags = self.use_multiway | if self.removal.is_some() { 2 } else { 0 };
         unsafe {
             self.stream
                 .launch_builder(&self.f_terminal)
@@ -2779,7 +2911,7 @@ impl PreflopGpu {
                 .arg(&self.d_eq_cache)
                 .arg(&self.use_eq_cache)
                 .arg(&self.eq_cache_stride)
-                .arg(&self.use_multiway)
+                .arg(&term_flags)
                 .arg(&self.d_val_slot)
                 .arg(&mut self.d_val)
                 .launch(Self::cfg(self.nterms))
@@ -2976,9 +3108,9 @@ impl PreflopGpu {
                     }
                 }
                 #[cfg(not(feature = "preflop-research"))]
-                let samples = super::multiway::SAMPLES as u32;
+                let samples = self.mw_samples;
                 #[cfg(feature = "preflop-research")]
-                let samples = self.research_samples;
+                let samples = self.research_samples.min(self.mw_samples);
                 #[cfg(feature = "preflop-research")]
                 self.research_pair_project(p, gate)?;
                 for sample_start in (0..samples).step_by(self.mw_batch as usize) {
@@ -3200,9 +3332,11 @@ impl PreflopGpu {
                 continue; // frozen / fully ruled: its own pass writes nothing
             }
             if stopped() {
+                self.rotate_samples(None)?;
                 self.stream.synchronize().map_err(e)?;
                 return Ok(false);
             }
+            self.rotate_samples(Some((*iteration, p)))?;
             #[cfg(feature = "preflop-research")]
             self.research_tables(true)?;
             #[cfg(feature = "preflop-research")]
@@ -3311,6 +3445,8 @@ impl PreflopGpu {
         if self.rnr.is_some() {
             return self.rnr_gaps_and_evs();
         }
+        // Checks always evaluate all 1,024 samples in window 0 order.
+        self.rotate_samples(None)?;
         #[cfg(feature = "preflop-research")]
         self.research_tables(false)?;
         // The first check warms lazy-loaded kernels. Subsequent checks replay
@@ -3441,7 +3577,7 @@ impl PreflopGpu {
             .map_err(e)?;
         self.stream.synchronize().map_err(e)?;
         self.rnr_sync_to_cpu(s)?;
-        // SAFETY: &mut PreflopSolver â†’ no concurrent traversal
+        // SAFETY: &mut PreflopSolver → no concurrent traversal
         unsafe {
             s.regrets.slice_mut().copy_from_slice(regs);
             s.strat_sum.slice_mut().copy_from_slice(strat);
@@ -3468,6 +3604,9 @@ impl PreflopGpu {
             .map_err(e)?;
         self.stream.synchronize().map_err(e)?;
         self.leaf_version = s.leaf_version();
+        if let Some(lg) = self.leaf_gpu.as_mut() {
+            lg.reset_on_host_upload();
+        }
         Ok(())
     }
 
@@ -5972,4 +6111,6 @@ mod cdf_zero_predicate;
 #[cfg(all(test, feature = "preflop-research"))]
 mod rank_pipeline;
 
+mod sample_rotation;
+pub use sample_rotation::{LEARN_SAMPLES, LEARN_SEED, ROTATE_ABOVE_GAP};
 mod static_cdf;

@@ -2,47 +2,543 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
-## 1.49.0 - 2026-12-26
+## 1.72.0 - 2026-12-26
+
+- Merged upstream GTOpen master through 1.71.1 (EV fixes, suit isomorphism improvements, large-tree small-number GPU mode and first pass, warm-start, convergence improvements, three-player updates, exact preflop equity, ICM/bounty models, Practice, My Hands, WHY, Reports, and Preflop Lab) with all local fork features.
+- Preserved local features: Pio setup import, weighted 108-flop subsets, `.cfr` and `.gto` v4 Compact Full / Small Compact saves with on-demand river re-solve, Batch Solve tasks/resume/timeouts/auto-budget, Edit Lines, GPU Memory Analysis, native CPU builds, and single-sided bet sizing simplification (Off / OOP / IP).
+- This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
+
+## 1.71.1 - 2026-12-24
+
+- My Hands: raises before the flop now say how much of the pot they are too, in brackets after the amount: "SB raises to 24.2 (79%)", "Raise to 9 (83%)". After the flop this was added in 1.70.2. It is in the hand's story, the step's headline and the solve's list of actions.
+- It is counted the same way as after the flop: what the raise adds on top of the call, as a share of the pot with the call in it. Blinds, antes and any other money in the pot count. Sizes stay in bb, the percent only follows them.
+- This works on hands you checked before, after a refresh.
+
+## 1.71.0 - 2026-12-24
+
+- My Hands: a decision that is "not checked" still shows ODDS when you face a bet. It used to show nothing, for example when the other player went all-in where the solve hardly ever does. The pot odds, the same price as betting odds, and MDF need no solve, so they are there for every such decision after the flop, on hands you checked before too.
+- Where the check stopped at that very bet, ODDS also shows your equity. The solve cannot say which hands make a bet it hardly makes, so this is your two cards against every hand the other player has at that point, not only the ones that bet. The line says so. Against a player who only bets like this with strong hands you have less.
+- There is no EQR and no "call − fold" there: those need a solve of what comes after the bet.
+- The equity arrives the next time GTOpen is restarted (it rebuilds itself). A hand checked before that gets an ODDS button under it, which solves its flop again.
+
+## 1.70.2 - 2026-12-24
+
+- My Hands: in an opened hand every bet and raise after the flop now says how much of the pot it is, in brackets after the amount: "Raise 28.72 (60%)", "HJ bets 9 into 15 (60%)", "CO raises to 21.5 (50%)". Bets the solve offers had this already. Now raises and all-ins have it too, and so do the other players' bets and your own raises, in the hand's story, in ODDS and in the WHY headings.
+- A raise is counted the usual way: what it adds on top of the call, as a share of the pot with the call in it. The tip on the solve's list of actions says so.
+- Before the flop sizes stay in bb alone. This works on hands you checked before, after a refresh.
+
+## 1.70.1 - 2026-12-24
+
+- My Hands: a hand you checked before keeps its result when solving it again does not work. The WHY button under an older hand solves its flop again, and if that failed, or the flop did not fit on the graphics card, the error took the place of the finished check. Now only a solve that succeeds replaces it.
+- When it does not work, a line under the hand says so and why, and the button stays there to try again.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.70.0 - 2026-12-24
+
+- Preflop Lab: new tournament games, with and without bounties, value flops better. Leafnet learned from flops played for chips, and a fixed rule turned its answer into prize money. A second small net now corrects that rule. It learned from 8,160 flops of 136 tournament games, each solved once for chips and once for prize money, with knockout, progressive and mystery bounties and without.
+- Measured on eight bounty games the net never saw, 768 flops: the step from chips to prize money is now off by 0.4% of the pot for a whole range (1.4% before) and by 0.7% for one hand (2.2% before). All eight got better. The start of a progressive tournament gained least: 1.0% for a range, 1.9% before.
+- How play changes, in two progressive games with 20 bb: the big blind folds more to an open (28% to 34% with 100 players left, 37% to 39% at the final table), and openers fold more to a 3-bet (1 to 2 points with 100 left, 4 to 6 at the final table). At the start of a progressive tournament with 30 bb both go the other way: the big blind folds 17% instead of 19%, and most openers fold 2 to 5 points less to a 3-bet. Opening ranges hardly move; the small blind opens 2 to 3 points less. Solves take as long as before.
+- Saved games keep the values they were solved with. To use the new ones, build the game again. Games for chips are the same as before.
+
+## 1.69.0 - 2026-12-23
+
+- After the flop: solves that start on the flop finish sooner on your graphics card. GTOpen first plays a much smaller version of the spot, in which similar turn cards and similar river cards count as one. The real solve then starts from what that taught it instead of from nothing. There is nothing to set: GTOpen does this by itself where it saves time.
+- Measured on an RTX 5090, to 0.3% of the pot: 22 flops against one opponent took 11% less time together (the best went from 4.9 to 3.7 seconds, a few gained nothing), four with very many bet sizes 5% less. Three players gain most on big flops: one went from 236 to 183 seconds, another from 129 to 92.
+- The answers are as good as before. The real solve still plays every turn and river card, and the accuracy you see is always its own. The last digits can differ from an older version's.
+- For the first moments of such a solve no accuracy is shown yet. With two players that is a second or two longer than before, with big three-player spots about 20 seconds.
+- Small spots, solves that start on the turn or the river, spots with a locked decision, a fitted player or Trust the read, and solves on the processor go as before. So do Reports and My Hands.
+- Every new solve on the card also starts a little sooner, because GTOpen no longer copies empty memory to it. With three players that saves a second or more.
+- Thanks to Thomas-MMJ: the idea and the method come from pull request 291.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.68.0 - 2026-12-23
+
+- WHY (Browse and My Hands) no longer names hands a line cannot be true of. A bet with A4 on T55 read "Improves: called by top pair, quads and better ace high, with a bigger pot for when it improves", and ace high never catches up with quads. "Improves" now names only hands it can catch up with. Hands that call and then fold to a later bet are "Bluffs later", and hands it merely loses less to are "Loses less".
+- WHY says how much of a kind of hand does what: "folds out half the top pair", "called by better: some top pair". Where a worse hand raises instead of calling it says so, and "Gets raised" says whether your hand has to fold.
+- The last line of WHY now tells you something: "Betting is better. They fold 47%, call 50% and raise 3%. You are ahead of 22% of the hands that stay in."
+- WHY is shorter where it was long. It shows the five or six biggest reasons and puts what is left in "The rest", so the lines add up to the total. A raise compared with a fold has all the folds in one line, "Wins the pot".
+- "Equity denial" is no longer used where there is no equity to deny: on the river it is "Stops bluffs". A fold by the same hand as yours is "Takes the chop", no longer a bluff.
+- These rules were tried on 2,200 WHY explanations from 100 solved flops. 43 in 100 of the old ones named at least one hand that did not belong there; now it is fewer than 2 in 100.
+- Hands you checked earlier keep their old WHY, with more careful words. Press WHY under the hand to work it out again.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.67.4 - 2026-12-23
+
+- My Hands: the box that shows which hands a WHY line means is now packed the same way for every line, wherever it opens. Near the right edge of the window the table could still drop under the chart, which left half the box empty and pushed its end off the bottom of the screen.
+- On a phone that box now fits the screen: the chart on top, the table under it with every number in view.
+- No tooltip in the app slides under the window's scroll bar any more.
+
+## 1.67.3 - 2026-12-23
+
+- My Hands: the Pot odds line of an opened hand now ends with the same price as betting odds, the pot to your call. A bet of 5.5 into 16.6 reads 20% and 4:1.
+
+## 1.67.2 - 2026-12-23
+
+- My Hands: the box that shows which hands a WHY line means no longer has an empty half. On lines like Value, where the last column reads CALLS OR RAISES, the table dropped under the small chart; now it sits beside it, as it does for the other lines.
+- In that box, the hands of a cost line (Gets raised, Loses action, Pays off) are now blue on the chart. They were light grey on the range's own grey and could hardly be told apart.
+
+## 1.67.1 - 2026-12-23
+
+- After the flop: spots too big for your graphics card now solve faster, and more of them stay on the card. When a spot does not fit, GTOpen keeps its numbers in a smaller form. There is nothing to set.
+- Two players: a flop that had to be solved a part at a time now takes about a quarter less time per round (RTX 5090).
+- Spots with a locked decision, a fitted player or Trust the read cannot be solved a part at a time, so the big ones went to the processor. Now they stay on the card if the smaller form fits, where a round takes a small fraction of the time.
+- Three players: more flops stay on the card. One that needed at least 3.5 GB of graphics memory now gets by with 2 GB.
+- Spots that fit your card are solved as before, with the same answers at the same speed. This matters most on cards with little memory, or while other programs fill the card.
+- In the smaller form the last digits of an answer can differ. The accuracy target is the same. To 0.3% of the pot a solve takes as many rounds as before; to 0.1% some boards take up to half as many again.
+- Thanks to Thomas-MMJ, whose pull request 289 this is built on.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.67.0 - 2026-12-23
+
+- Preflop Lab: bounty tournaments. With tournament payouts on, choose **Bounties**: knockout (the bounty is paid in full), progressive (half is paid, half goes on your own head) or mystery (counted at its average prize, once everyone left is in the money). Before this, GTOpen could only solve such a tournament as if knocking a player out paid nothing.
+- What to expect: calls of an all-in get wider when you have the shover's stack covered, and most of all early in the tournament. At 12 bb with 100 of 1,000 players left, the big blind calls a button shove with 28% of hands in a progressive tournament and 19% without bounties; at the final table 21% against 15%.
+- Each stage fills in the usual bounties. If you know a player's bounty, type it under **Stacks and bounties by seat**, counted in starting bounties: 3 is three times what everyone started with. After BUILD GAME, the advanced settings say what each knockout pays in big blinds.
+- There is a new stage, **Start of the tournament**, where bounties weigh the most.
+- After the flop bounties count too, for two and three players. A flop you send from a bounty game takes them along, and Setup/Solve Postflop has the same **Bounties** choice under its payouts. Whoever wins the pot with a player's last chips is paid their bounty.
+- My Hands checks knockout hands against such a game. Where the file has each player's bounty (PokerStars writes them), the hand is checked with those, before and after the flop, and the replay shows them at the seats: "KO 3x" is three starting bounties. A file without them, such as GGPoker's, is checked with the game's bounties, and a note under the hand says so.
+- A knockout hand is left out when its stacks or bounties make an all-in's price too different from the game's, and the grey tag says by how much. A hand without bounties, typed in or from a file, is not checked in a bounty game, and a knockout hand is not checked in a game without them. Knockout files you dropped before were listed only: drop them again to check them.
+- How good are opens and calls that see a flop? The Preflop Lab estimates what a flop is worth instead of playing it out. We checked that against 384 really solved flops from eight bounty tournaments: the estimate is off by about 1.3% of the pot, against 0.7% in the same games without bounties. It is weakest for mystery bounties (2.4%), so read close calls there with care. Shoves and calls of a shove do not depend on it.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.66.1 - 2026-12-23
+
+- Postflop solves that start on the flop or the turn reach the same accuracy in about 10% fewer rounds, so they finish about 10% sooner. The strategy you see is an average over all rounds of a solve, and the later, better rounds now count for more in it.
+- Measured on an RTX 5090, to 0.3% of the pot: flops against one opponent need about 10% fewer rounds, turns 7%, flops with three players 11%. Trust the read gains too, most at full trust. A flop that took 4.5 seconds now takes 4.0. Some solves gain nothing or take longer, most often small ones with only a few kinds of hands in each range. Solves that start on the river are as before.
+- The accuracy targets have not changed, and the answers are as good as before. The last digits can differ from an older version's. Saved solves open as they are and can be solved further.
+- The Preflop Lab's own solves are not affected.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.66.0 - 2026-12-23
+
+- Preflop Lab: games with tournament payouts now count blockers, as every other game has since November. The cards in your hand make some of the other players' hands less likely, so an offsuit ace gets a shove through more often than 54s does.
+- What changes: in 10 bb shove-or-fold games at a final table and on the bubble, each seat shoves about as often as before, but with other hands. Offsuit aces and kings go in, small suited connectors and small pairs come out. That is 3 to 11% of a seat's hands.
+- There is nothing to set. The tag under 4 · MODEL says "blockers". A tournament game you saved earlier keeps the solve it has; BUILD GAME starts one with blockers.
+- Solve times on an RTX 5090: a final table takes as long as before. An 8-player bubble game took 94 to 101 seconds instead of 83, because working out the blockers costs a little time in every round.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.65.2 - 2026-12-23
+
+- My Hands: in a game with tournament payouts, a tournament hand is now checked only when the prizes weigh about the same at both tables. 1.65.0 compared the stacks you could win or lose and nothing else, so 10 bb beside stacks of 100 and 12 was checked in a game with 10, 56 and 56. The same 10 bb is at stake, but your all-in has to win 69% of the time at one table and 54% at the other, and right folds were called mistakes.
+- The hand's grey tag says so: "with these stacks an all-in against SB has to win 69% of the time, in the game 54%". Give the seats in the Preflop Lab stacks closer to the hand's and check again to see it.
+- This matters near the money and at a final table. Far from it, and in a game without payouts, the same hands are checked as before.
+- If you checked tournament hands in a game with payouts on 1.65.0 or 1.65.1, check them again.
+
+## 1.65.1 - 2026-12-23
+
+- Preflop Lab: all-in equities are now exact. GTOpen looked up how often one hand beats another in a table made from 20,000 random deals per matchup, which was a quarter of a point off on average and 1.2 points at worst: 33 against A2o read 67.6% and is 68.8%. The new table counts every possible board.
+- Expect small changes. At 100 bb the ranges barely move. With short stacks a few borderline hands can switch, such as 76s on the button between a small raise and a shove at 15 bb. In the games we compared, playing the old answers cost less than 0.1 bb per 100 hands.
+- Games you saved keep their strategies. Their EVs can differ in the last digits, because they are worked out with the new table.
+- Pots with three or more players all-in are priced another way and do not change.
+- Thanks to adihebbalae for the report (issue 123).
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.65.0 - 2026-12-23
+
+- My Hands checks tournament hands. Drop a tournament file and open a game in the Preflop Lab with about the same stacks, with tournament payouts on if they matter: hands within a quarter of that depth are checked, with your payouts counted before and after the flop. The others stay in the list, and their grey tag says why ("you had 12 bb, the game has 20 bb"). Open a game for the other depth and check again to see those.
+- What counts is the stack you could win or lose: yours against the biggest other one, and against each player who put money in. A game that takes rake does not check tournament hands.
+- After the flop, prizes are worked out from the stacks the hand was really played with. In a game with payouts this used the game's stacks, and a hand played deeper than the game could not be checked past the flop at all.
+- OPEN IN BROWSE in My Hands works again. Since 1.60.0 the button did nothing.
+- A hand or a report flop from a game with tournament payouts now keeps them when it opens in Browse. It was solved for chips there.
+- Knockout tournaments are listed but not checked, because GTOpen does not count bounties. Tournaments where the big blind pays the ante for everyone are not checked yet either.
+- To check a tournament file you added before, drop it again.
+
+## 1.64.2 - 2026-12-23
+
+- My Hands: a hand you typed in can now be checked against a Preflop Lab game with a big blind ante, the usual ante in live tournaments. CHECK THIS HAND stayed grey and said the antes did not match. Type each player's share in the Ante box: $1,000 at 8 seats is $125.
+- The same button also refused a hand with a straddle when the game had that very straddle. It works now. A small blind far from the game's is told before you check, not after.
+- If a hand's ante is not the game's, the note under the opened hand now says when the game's is paid by the big blind alone.
+
+## 1.64.1 - 2026-12-22
+
+- Solves on a graphics card finish 5 to 29% sooner, with the same answers. A solve stops now and then to check how accurate it is, and to copy the unfinished strategies over so you can browse them. It did both more often than was useful. It now works out from its last checks when the target can be reached and leaves out the checks before that, and it copies less often when a copy is slow.
+- Measured on an RTX 5090, before and after. Flops against one opponent: 6.5 to 5.5 seconds, 4.7 to 3.9, and a 3-bet pot 2.0 to 1.4; to a target of 0.1%, 11.4 to 8.5. A three-player flop: 485 to 441. Preflop Lab games: six players 208 to 195, two short stacks 11.1 to 10.5, a final table 58 to 51, eight players 153 to 144. A turn spot takes a tenth of a second, as it did.
+- The accuracy targets have not changed. All ten solves stopped at the same round as before, nine of them with exactly the same strategies. The tenth is the three-player flop, which on a graphics card never came out the same twice to the last digit, before this change either.
+- The convergence chart has fewer points, because there are fewer checks. The Solve panel's "check every" box is gone: GTOpen decides this by itself.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.64.0 - 2026-12-22
+
+- Preflop Lab: big games that only just fit your graphics card solve much faster. GTOpen solved such a game in one piece with barely enough room, and then it could not use the faster way of learning that other games have had since 1.45.0. It now solves the game a part at a time instead. An 8-player game with 2.9 million decisions did its first 300 rounds in 96 seconds on an RTX 5090, where it took 759. A 9-player game with 875,000 decisions, with the card held to the memory of an 8 GB one, did 400 rounds in 57 seconds instead of 476. The last stretch to a very exact answer gains less, 1.5 to 2 times.
+- Games too big for the card in one piece are faster as well, because working a part at a time got quicker: the biggest game we tried (11.5 million decisions) does a round in 1.2 seconds instead of 1.75, with exactly the same answer.
+- Smaller games gain too when the card is nearly full.
+- GTOpen picks the fastest way by itself, from the size of the game and the free memory on your card. There is nothing to set. Games with plenty of room solve exactly as before.
+- The answers are as good as before. Where a game is now solved another way, the last digits can differ from an older version's.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.63.0 - 2026-12-22
+
+- Preflop Lab: games too big for the graphics card in one piece solve faster. Every 50 rounds a solve works out its flop values again with the learned nets, and in these games that was still done on the processor while the graphics card waited. It now runs on the graphics card, one part of the game at a time. In the biggest game we tried, 8 players at 150 bb with limps and two open sizes (11.5 million decisions, RTX 5090), that step went from 42 seconds to under 1, and the first 150 rounds of the solve from 466 seconds to 355.
+- Games that fit the card in one piece get some of this too, because the values of flops three players see are now worked out there as well: an 8-player 150 bb game went from 161 to 142 seconds to the usual target.
+- The answers are as good as before. The last digits can differ from an older version's because the graphics card rounds a little differently; no seat's EV moved by more than 0.0003 bb in a finished solve.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.62.0 - 2026-12-22
+
+- Solving again after you lock a decision takes about half the time. The solve now goes on from the answer you had without letting that old answer slow it down. Measured on an RTX 5090, 15 locks on three flops: 71 seconds before, 34 now, and none of them slower.
+- Putting a player model on a solved spot and solving again takes under 3 seconds on a flop where it took about 29. The answer is also closer to the best one: the EVs are 4 to 11 times nearer to a very long solve.
+- Reports against a player model are more than twice as fast (8 flops: 106 seconds before, 44 now), and they are now right. Until now such a report stopped before your best answer to that player was found. On our 8 test flops it showed your EV 4 to 8% of the pot too low, and some bets too rarely (Ks7h2d: 66% where the full answer is 77%). Run saved reports against a player model again if you use them. Plain reports and reports with "Trust the read" below 100% were not affected.
+- Change a spot you have solved and BUILD it again: the new solve starts from the one before when the two are close, that is the same board, similar ranges and stacks, any bet sizes. That saved about a third of the time over 33 edits on three flops, and the answers were as close to a very long solve as those of a solve from nothing.
+- WHY for range bets works its check out in fewer rounds, for the same reason.
+- After solving again, the iteration count starts over instead of adding to the old one.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.61.0 - 2026-12-22
+
+- Preflop Lab: games with tournament payouts, games with unequal stacks and games too big for the graphics card in one piece now solve about twice as fast on a graphics card. They get the method other games have had since 1.45.0: while a solve is still rough, a learning round uses 64 of the 1,024 sample deals that price pots with three or more players, a different set every time. Once the accuracy check shows the solve is close, it goes back to all 1,024.
+- Measured on an RTX 5090, to the usual target: an 8-player final table went from 101 to 58 seconds, the bubble of a big tournament from 173 to 105, a six-player table with two short stacks from 26 to 12, and an 8-player 150 bb game solved in parts from about 740 to 377. To a gap of 0.01 bb they are 2.5 to 5.6 times faster.
+- The biggest game we tried, 8 players at 150 bb with limps and two open sizes (11.5 million decisions), did its first 100 rounds in 5 minutes instead of about 27.
+- The answers are as good as before: against much longer solves of the same games the new strategies are as close as the old ones, and no seat's EV moved by more than 0.0004 bb. Every accuracy check still uses all 1,024 deals. The numbers are no longer the same to the last digit as an older version's.
+- Solves with the trust dial work as before.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.60.2 - 2026-12-22
+
+- Three-player postflop solves on the graphics card are faster on every flop where suits can be swapped: two-tone, one-suit, paired and three of a kind. On K♠9♠4♣ nothing changes when hearts and diamonds swap, so a heart turn and a diamond turn are the same game, and GTOpen now solves only one of them. Two-player solves and three-player solves on the processor already did this.
+- Measured on an RTX 5090: 1.5 to 1.7 times faster on most two-tone and paired flops, 3.3 times on three of a kind and 3.6 times on one-suit flops. A round of a big K♠9♠4♣ solve went from 1.27 to 0.75 seconds, and one of K♠9♠4♠ from 1.26 to 0.35. They also need less of the card's memory (27 GB became 17 and 8), so spots that were a tight fit have more room.
+- Flops with three different suits and no pair, about 3 in 10, take as long as before: no two suits are alike there.
+- The strategies are the same. Browse and saved solves still hold every turn and river card.
+- The pool's three-player solves gain too, once a contributor updates.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.60.1 - 2026-12-22
+
+- Reports and My Hands finish sooner when the graphics card solves them, with exactly the same answers. The card used to wait while the last flop was written down and the next one was made ready. Now those happen beside it: the next flop is set up and the last one is read while the card solves the one between. Making the card ready for a flop is also quicker.
+- Measured on an RTX 5090: a report over 8 flops went from 55 to 33 seconds, one with WHY over 4 flops from 48 to 32, and a check of 24 hands from 52 to 36. A report against a player model gains little (60 to 56 seconds), because nearly all of its time is the solve itself. Every number in them is the same to the last digit.
+- Without a graphics card nothing changes: the solve already uses the whole processor.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.60.0 - 2026-12-22
+
+- New tab, 5 · PRACTICE: you see the table and act, and the solve's answer comes after you do. It is the same answer an opened hand in My Hands shows: what the solve does with your cards, what each action gives up, ODDS and WHY.
+- Your leaks: hands you played are dealt again at one decision, up to 20 in a round. A round is one of your leaks or a mix of them all, and the hands that cost you are mixed with ones you got right. After each answer it says what you did when you played the hand. Your hands are already checked, so nothing has to be solved.
+- The solve you have open: whole hands from the flop, turn or river on. You play one seat and the solve plays the other, up to a fold or the showdown.
+- Before the flop: one decision a hand from the game open in the Preflop Lab. Pick your seat and the spot: first in, facing an open or facing a 3-bet.
+- CLOSE ONES leaves out the easy hands: you get cards whose two best plays are worth nearly the same.
+- At the end of a round: how many you played as the solve, what the misses cost next to what they cost when you played them for real, and each miss with its WHY. PRACTICE THESE AGAIN deals only those. Your last rounds are listed under LATELY.
+- On a phone each hand is a full screen with the buttons in reach of your thumb. At the desk the keys work too: F, C, R, A, the numbers for the bet sizes, and space for the next hand.
+- The six tab names at the top now stay on one line in a window down to about 1,500 pixels wide, also while a solve runs, and on a phone the top bar no longer makes the page slide sideways.
+- My Hands: the note that the solve mixes several actions, "so none of them is a mistake", no longer shows under an action that was a mistake.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.59.0 - 2026-12-22
+
+- My Hands: type in a hand you played at a real table. ENTER A LIVE HAND, beside the place for a hand history file, opens a table you click. Pick your seat and your two cards, then say what each player did: fold, check, call, one of the usual sizes, or any amount. Click a seat further round and everyone before it folds. The flop, turn and river come from a deck you click or from the keyboard. Amounts are in dollars or in big blinds.
+- Change anything later: click a step in THE HAND SO FAR to change it (what came after stays if it still fits), a stack to correct it, or UNDO to take back the last click. Blinds, seats, an ante and a straddle from UTG or the button are set once per session, and the button moves on by itself for the next hand.
+- CHECK THIS HAND checks it against the game open in the Preflop Lab, like the hands of a file, and opens it with the replay, ODDS and WHY. SAVE, NEXT HAND keeps it for later: CHECK THE NEW HANDS then checks only the ones you added. A hand you typed in can be changed or deleted from its replay.
+- My Hands on a phone: the live hand is a full screen with an upright table and big buttons at the bottom, so a hand can go in between two deals. The list of hands and the replay now fit a phone's width too, and the tabs at the top stay on one line.
+- A hand with a straddle is checked only against a Preflop Lab game with the same straddle. Before, the straddle was not looked at.
+
+## 1.58.0 - 2026-12-21
+
+- Preflop Lab: built-in scenarios for the tables of five more poker sites, the biggest by cash players besides CoinPoker: GGPoker, PokerStars, WPT Global, iPoker and Winamax. There is one per stake, NL2 to NL1000 where the site runs it, each with the site's own rake and cap as its rake page lists them this month. The raise sizes and limps are the ones the CoinPoker scenarios use.
+- GGPoker has CoinPoker's rake and caps and rakes a 3-bet pot that ends before the flop, but its six-seat tables have no ante. PokerStars, iPoker and Winamax take no rake before the flop. PokerStars is the ordinary tables; Zoom charges a little less at NL2 to NL10.
+- WPT Global is its usual table, not a six-seat one: eight seats, a 2 bb straddle from the first seat and an ante of one small blind from everyone, 4% rake. Its scenarios are 100 bb deep like the others, which is a choice: the site lets you sit with 100 to 1,000 bb, and limps are off, because eight seats with limps make a game of about 5 GB. Tick "allow limps" if your computer has the room.
+- The Scenario list now shows each site's tables under the site's name.
+
+## 1.57.0 - 2026-12-21
+
+- My Hands: point at a line of WHY in an opened hand, or tap it, to see which of the other player's hands the line means. A small chart shows their range with the hands of that line lit. Beside it is each kind of hand with what it brings, how much of their range it is, and how many of that kind call, fold or raise. Hands with a draw are listed apart from those without, so "called by third pair" now says whether that is every third pair or only the ones with a flush draw or a gutshot.
+- Hands checked before this version get a WHICH HANDS button under the opened hand. It solves that one flop again and adds the hands to its WHY lines.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.56.3 - 2026-12-21
+
+- My Hands: when a player shoves for more than you have left, the opened hand now shows one pot and one price everywhere. With 69.3 bb behind against a raise to 94.1, the line over the solve said "pot 160 bb · 80.9 bb to call" while ODDS worked with 149 and 69.3. ODDS was right: you can only call 69.3, and the 11.6 bb above your stack go back to the raiser whatever you do. The line now reads "pot 149 bb · 69.3 bb to call · 11.6 bb of CO's raise goes back", the table's pot says the same, and ODDS names the raise as it was made: "CO raises to 94.1 (82.5 effective)".
+- Nothing needs checking again: open the hand and the amounts are right.
+
+## 1.56.2 - 2026-12-21
+
+- WHY: on the river, the Bluff line no longer counts a better hand's raise as a fold. A hand that bets, is raised by a better hand and folds can still do better than after a check, because the bet it loses is smaller than the bet it would have called after checking. That gain was listed under Bluff as "folds out" those hands, so a top pair that bet half pot could read "folds out straights, sets and better top pair" when the straights and sets had raised it. It now sits in the Block line, which on the river reads "loses less to ... than after a check", and Bluff keeps only hands that really fold, to the bet or to a raise back. The total of a hand does not change. This is the same in Browse, in reports and in My Hands.
+- My Hands: a hand checked before this version that shows a Bluff line on the river gets a WHY button under it. It solves that hand's flop again and works WHY out again.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.56.1 - 2026-12-21
+
+- WHY no longer calls the same hand a better one. With A K on a jack-high flop, a call's WHY said "Catches up: behind better ace high now, wins often enough later", and a raise's said it "folds out better ace high". There is no better ace high than A K: those were the other player's A K, which splits the pot. WHY now names them "the same hand", in Browse, in reports and in My Hands, and a call compared with a fold has its own line for them: "Chops: splits the pot with the same hand".
+- My Hands: a hand checked before this keeps its old words. Where they may be wrong, a WHY button under the opened hand solves its flop again and puts them right.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.56.0 - 2026-12-21
+
+- Preflop Lab: flops three players see are now valued by a second learned net, trained on solved three-player flops, instead of as if everyone checked to showdown. Checking down gave every hand its full share of the pot, so calls into three-way pots looked too good: in a button, small blind and big blind game the big blind called an open and a call 67% of the time, and now 22%. Against exact solves of real three-way flops the old values were off by 10 to 16% of the pot for a hand, the net by about 5%.
+- New games use it by themselves, except games with tournament payouts. Saved games keep the values they were solved with, so RE-SOLVE continues them as before. Flops four or more players see are still valued as a check-down.
+- This arrives the next time GTOpen is restarted (it rebuilds itself). A game saved with the new values cannot be opened by an older GTOpen.
+
+## 1.55.4 - 2026-12-20
+
+- Preflop Lab: games with the Leafnet model solve faster on a graphics card. Every 50 rounds the learned flop values are now worked out on the card itself, in about a hundredth of a second, instead of copying the whole solve to the processor and running the model there for about 2 seconds. On our test desktop (RTX 5090) a six-player 100 bb game took 117 seconds to reach its accuracy target instead of 202, at the same round, and every seat's EV came out the same to within 0.0001 bb. It uses about 40 MB more of the card's memory. Games the card has no room for this, and the trust dial, work as before.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.55.3 - 2026-12-20
+
+- Postflop solves on a graphics card work out showdowns faster. On our test desktop (RTX 5090) the showdown step took 0.62 thousandths of a second a round instead of 1.00, a report over eight flops took 50 seconds instead of 61, and a trust sweep 54 seconds instead of 63. The answers are the same, apart from rounding in the last digits, and it uses no extra card memory.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.55.2 - 2026-12-20
+
+- Reports, size comparisons and My Hands keep each flop's solve in full precision when it runs on a graphics card and the computer has the memory for it. Reports against a player model, with or without the trust dial, are then faster and their numbers no longer drift (by up to 0.2 bb in a 5.5 bb pot in our tests). When memory is short, or the flop is solved on the processor, they keep the smaller form as before, so nothing gets slower.
+- This arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.55.1 - 2026-12-19
+
+- Reports are a little faster on a graphics card. Between flops GTOpen now keeps its link to the card and its working memory instead of setting both up again, reads back only what the report shows, and keeps the solve on the card while the hero adapts to a player model. On our test desktop (RTX 5090) a report over eight flops took 51 seconds instead of 55, the same report against a player model 154 seconds instead of 162, and with the trust dial at 50% 150 seconds instead of 181.
+- A plain report gives the same numbers as before. A report against a player model can differ in the third decimal of a big blind (at most 0.002 bb on those eight flops): the solve used to be rounded on its way off the card and back before the hero adapted, and now it stays on the card as it is.
+- Preflop Lab: solves with three or more players in a pot are a little faster on a graphics card, with the same results to the last digit. On that desktop a learning round of a six-player 100 bb game took 40 thousandths of a second instead of 45 and an accuracy check 0.32 seconds instead of 0.39. With the Leafnet model, whose refreshes take as long as before, 300 rounds took 22.7 seconds instead of 23.9.
+- After its first postflop solve on a graphics card GTOpen now keeps a few hundred MB of the card's memory and up to 256 MB of the computer's memory until it is closed. That is what saves the set-up time.
+- The speed-up arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.55.0 - 2026-12-19
+
+- My Hands: the list of hands has a new column, RESULT, BB: what you won or lost in each hand, in big blinds (what you took from the pot less what you put in). Click the heading to sort by it, biggest loss first; click again for the biggest win first.
+- A session read in before version 1.48 shows a dash there. Drop the same hand history file again and the results are added; nothing is checked again.
+
+## 1.54.3 - 2026-12-19
+
+- My Hands: the table of streets under an opened hand comes right under what the step shows. No empty room is kept any more for steps with ODDS and WHY when the step you are on has neither. The arrows stay where they are while you step through the hand.
+
+## 1.54.2 - 2026-12-19
+
+- My Hands: the table of an opened hand is less tall. The line with the arrows and street dots under it now ends about level with the ODDS box beside it when you face a bet, so the WHY blocks start right under both and the hand takes less room. Each seat's chips sit in the free row over the board or under the pot, where they no longer run into the board in a narrow window.
+
+## 1.54.1 - 2026-12-19
+
+- My Hands: the line with the back and forward arrows, NEXT MISTAKE and the street dots sits right under the table of an opened hand, above the WHY blocks. Nothing over it changes height, so it is in the same place at every step and in every hand. It is always a single line: where the room is short the streets read PRE, FLOP, TURN, RIVER, END, and in a very long hand the dots get smaller.
+
+## 1.54.0 - 2026-12-19
+
+- My Hands: the opened hand is laid out tighter, in two columns of one width. The table is on the left with the first WHY block under it; your action, the solve's mix and ODDS are on the right with the second WHY block under them, edge on edge. Before, everything was in one long column beside the table. The hand takes about a fifth less room.
+- ODDS and WHY each have a header that stands out: the name on a lit tag and what the block is about in plain words. The verdict (AS THE SOLVE, MISTAKE) sits on the line of your action.
+- A click on a header folds that block to one line with its main numbers (pot odds, equity, EQR, MDF, what a bluff needs; for WHY the net and the kind of bet). It stays folded while you step through hands, until you click it again.
+- In ODDS a line now parts the three sums: the call, MDF and the bluffs.
+- Fixed: "Bluff needs" for your own bet or raise wrote the solve's nearest size instead of the chips you put in (a raise to 7.5 read "7.4 ÷ (7.4 + 7.5 pot)"). It now counts your own chips. The percent was right to within a point.
+
+## 1.53.0 - 2026-12-18
+
+- My Hands: an opened hand now shows the ODDS of each decision after the flop, with the sums written out in the hand's own amounts.
+- Facing a bet or a raise: your **pot odds** (the call ÷ the pot with your call in it), your **equity** against the hands the solve bets with there, and your **EQR**, the share of that equity the call really gets you once the betting still to come is counted. The three close: what you get less what you need, as a share of the pot, is exactly what the call earns more than the fold.
+- **MDF** against the bet (the pot ÷ the pot plus the bet), beside how much of your range the solve really continues with.
+- A bet or raise that is a bluff with your cards, your own or one the solve makes: **how often it has to get a fold** to break even (the bet ÷ the bet plus the pot), beside how often the solve's other player folds to it when you hold those cards.
+- Every row has a small bar with a line at the number it has to reach, and its name explains itself when you point at it.
+- Hands checked before this version show the pot odds, MDF and the folds a bluff needs right away. Their equity, EQR and the other player's folds were not kept: the ODDS button under an opened hand solves its flop again and adds them (the WHY button does too).
+- After the flop and two players only, like WHY.
+- Equity, EQR and the other player's folds arrive the next time GTOpen is restarted (it rebuilds itself). Until then the app asks for that restart.
+
+## 1.52.1 - 2026-12-18
+
+- My Hands: the forward and back arrows of an opened hand stay where they are while you step through it. Before, a step with WHY under it was taller than the others, so the arrows and the table of streets below them jumped down under the mouse. The space beside the table is now as tall as the hand's longest step from the start.
+- A WHY line in the opened hand uses the room on its right before it goes onto a second line.
+
+## 1.52.0 - 2026-12-18
+
+- My Hands: an opened hand now says why the solve's best action beats yours, folds included. Before, WHY only compared a bet with a check or a raise with a call, so after a call that should have been a fold it explained the raise and said nothing about the fold.
+- At each decision after the flop WHY now compares your action with every other choice the solve has there: a call with a fold, a bet with a check, a raise with a call, one bet size with another. Where your action lost chips, the solve's best action comes first and its heading says so, such as "Fold is best: your call compared with a fold".
+- A call compared with a fold has its own four lines: **Ahead** (the hands you beat), **Catches up** (hands that are ahead now, where calling still earns), **Loses** (the hands you lose to) and **Loses later** (hands you are ahead of now and lose to by the river). A call that earns its keep is named a bluff-catcher, a value call, a drawing call, a float or a call to improve.
+- When you folded, the same lines show what a call would have won and lost, so you can see whether the fold was right.
+- The numbers are exact, as before: the lines of a comparison add up to the difference between the two actions' EVs with your cards.
+- WHY in Browse and in the hand review: where a better hand calls and the bet still gains, the line read "Draw" for every hand without a pair. For a hand with no real draw, such as ace high that can pair up, it now reads **Improves**. "Draw" is kept for flush and straight draws.
+- Hands checked before this version keep the one comparison they had. The WHY button under an opened hand solves its flop again and adds the rest.
+- A choice the solve hardly ever makes at that spot is left out, because the solve never learned what follows it. After the flop and two players only, as before.
+- The new comparisons arrive the next time GTOpen is restarted (it rebuilds itself). Until then the app asks for that restart.
+
+## 1.51.0 - 2026-12-18
+
+- Finding the best bet size is faster. The comparison solves the same flop once for each candidate size, and those solves end close to each other. Each size now starts from what the solve of the nearest size learned instead of from nothing, and reaches the same accuracy in about half the rounds. This is the Best size report, FIND BEST SIZE in Browse and in a street report.
+- On our test desktop (RTX 5090), comparing five sizes plus the fine search on eight single-raised flops took about 4 minutes instead of 4 minutes 50. Four flops for the first player to act took 2 minutes 10 instead of 2 minutes 36, and four 3-bet pot flops 37 seconds instead of 47. The seconds fall less than the rounds because on a graphics card about 2 seconds of every solve are setting up and reading the result back, which this does not touch.
+- On a computer without a graphics card the gain is bigger, because there the rounds are nearly all of the time: in a processor test on turn spots, the solves that had a neighbour to start from took 10 seconds instead of 17.
+- The results are the same within the accuracy of the solves. In 82 pairs of solves on the desktop every EV agreed between the two ways. The best size was the same on 13 of 16 flops; on the other 3 the sizes tie, and the one named best changed inside the same tie band. One tie band came out one size wider.
+- There is nothing to set. A size more than twice or less than half the nearest solved one still starts from nothing, because a start from that far away does not help.
+- GTOpen is now built for the processor of your own computer instead of for any 64-bit processor. The results are identical to the last digit; the parts of a solve that run on the processor are faster. On the test desktop (Ryzen 5950X) 60 rounds of a deep flop on the processor took 31 seconds instead of 37. Solves on the graphics card change little.
+- Both arrive the next time GTOpen is restarted. That start rebuilds everything once, which takes about 4 minutes.
+
+## 1.50.0 - 2026-12-18
+
+- Postflop solves are smaller and faster on flops with a pair in two suits and a third card in another suit (7♣7♦A♥, about 1 flop in 12), and on three-of-a-kind flops. On 7♣7♦A♥ nothing changes when clubs and diamonds swap, so the two halves of the game are the same and GTOpen now solves one of them. It did this for two-tone and one-suit flops already, but missed it when the suits to swap were on the board.
+- On our test desktop (RTX 5090) 200 rounds of a deep single-raised pot took 3.4 seconds instead of 5.0 on 7♣7♦A♥, with a fifth less card memory, and 2.0 seconds instead of 5.3 on 7♣7♦7♥, with a third less. Turn boards with two pairs gain the same way. Every other board solves exactly as before.
+- The results are the same, within the accuracy of the solve. There is nothing to set.
+- On these flops a lock on single combos now has to treat twin combos alike (A♣K♣ and A♦K♦ on 7♣7♦A♥), as it already did on two-tone flops. The lock editor names the twin that is missing.
+- A solve of such a flop that an older version saved with locks loads and runs as it always did. Where its locks treat twins differently, GTOpen keeps solving it the old way instead of reading it wrong.
+- Thanks to soray42, who found and built the speed-up (pull request 213).
+- The speed-up arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.49.1 - 2026-12-18
+
+- A solve's progress no longer freezes just after it starts. If you started a solve right after building, editing a lock, stopping or loading, a late status reply from before the solve could stop the progress line, the iteration count and the chart from updating while the solve went on. In the postflop solver it could also show "solve done" at once, and then miss the real end of the solve and the Browse refresh. Fixed in the Preflop Lab and the postflop solver. A refresh of the page is enough.
+- Thanks to Eric Hauser, who found and fixed this (pull request 218).
+
+## 1.49.0 - 2026-12-17
+
+- My Hands: an opened hand now shows WHY at each of your decisions after the flop. Under the solve's mix for your cards it lists what your bet gains (value, equity denial, bluff) and what it costs (pays off, gets raised, loses action), in big blinds, with the kinds of hand each comes from, and how they net out against a check. It is the same split as WHY in Browse, for your own two cards.
+- When you checked or called, WHY is about the bet or raise the solve makes most there, so you see what you passed up.
+- The check works WHY out while it has the hand's flop solved. On our test machine that added 0.2 seconds to a flop whose solve took a minute.
+- A hand that was checked before this version has no WHY stored. A WHY button under the opened hand solves that one flop again and adds it.
+- No WHY before the flop, for a fold, or in pots with three or more players. Where the solve bets its whole range and you bet too, the hand says so and Browse's WHY covers it.
+- This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
+
+## 1.48.6 - 2026-12-17
+
+- My Hands: OPEN IN BROWSE in an opened hand now has dark text on its green, like SOLVE and the app's other green buttons. Its text was yellow, which was hard to read.
+- The step buttons above it (back, on, NEXT MISTAKE) had the same stray yellow text and now read like the app's other buttons.
+- A refresh of the page is enough to get this.
+
+## 1.48.5 - 2026-12-17
+
+- Browse, HANDS: the tip on a color block of a hand card now looks like the app's other tips: the action with its color, the hand, and how often and EV lined up in a small table. It was one plain line of text.
+- A refresh of the page is enough to get this.
+
+## 1.48.4 - 2026-12-17
+
+- My Hands: the text in the YOU column now has the color of the action you took, the same colors as the charts: a fold is blue, a check or call green, a bet or raise red, and a bet or raise all-in purple. This holds in the hands list and in the opened hand.
+- In the opened hand the row of your costliest decision keeps its red edge and tint. Its YOU text no longer turns red for that, so red there always means a bet or raise.
+- A refresh of the page is enough to get this.
+
+## 1.48.3 - 2026-12-17
+
+- My Hands: the green line round an opened hand now goes all the way round. The hand's row in the list had no line on top, a double line on its left and none on its right.
+- A refresh of the page is enough to get this.
+
+## 1.48.2 - 2026-12-17
+
+- Preflop Lab: the ante in the built-in CoinPoker scenarios from NL25 up is now 0.24 bb from every seat, not 0.16. CoinPoker's NL25 tables charge $0.06 today; the 0.16 came from hands played in the spring, when it was $0.04.
+- Only NL25 is confirmed at the table. NL50, NL100, NL200 and NL500 use the same 0.24 bb as our best estimate, so check the lobby if you play those.
+
+## 1.48.1 - 2026-12-17
+
+- Preflop Lab: the built-in CoinPoker scenarios from NL25 up now have the ante those tables play with: 0.16 bb from every seat ($0.04 at $0.10/$0.25, $0.08 at $0.25/$0.50). NL2, NL5 and NL10 have no ante, as before.
+- The NL25 and NL50 ante is read from real hands played there. For NL100, NL200 and NL500 we assumed the same 0.16 bb and have not confirmed it, so check the lobby if you play those.
+- The small blind is now 0.4 bb in the NL5, NL25 and NL500 scenarios, because those tables are $0.02/$0.05, $0.10/$0.25 and $2/$5. It was 0.5 bb.
+
+## 1.48.0 - 2026-12-17
+
+- My Hands: the replay of a hand now ends with how the hand ended. One more step after the last action, RESULT, shows who took the pot and how much, the cards the other players turned over at the showdown, and what the hand did to your stack ("YOUR RESULT · −30.4 BB").
+- A player who mucked reads "did not show". A hand run twice lists each board with who won it. A cash-out of an all-in is shown as what it paid.
+- Hands you read in before this version do not have their ending stored. Drop the same hand history file on My Hands again: the hands you already have get their ending, no new session is made and nothing is checked again. Until then the last step of a replay says so.
+- A refresh of the page is enough to get this.
+
+## 1.47.2 - 2026-12-17
+
+- My Hands: in a hand's replay it is now plain who you are up against. A player still in the hand has a lit seat and blue card backs, and a seat that folded fades further into the table. Before, the two looked almost alike.
+- A refresh of the page is enough to get this.
+
+## 1.47.1 - 2026-12-17
+
+- My Hands: an opened hand now replays from the beginning, at the deal. Before, it opened at your costliest decision. NEXT MISTAKE still jumps straight to the mistakes.
+- A refresh of the page is enough to get this.
+
+## 1.47.0 - 2026-12-17
+
+- My Hands: OPEN IN BROWSE now fills Bet sizing with more than the hand's own sizes. The sizes the hand was played with are still there, and the common ones come beside them: a small bet (33%), a big one (75%) and an overbet (125%) on every street, the usual raise, and a lead on the turn and river into the player who bet last.
+- A real size that is about the same as a common one takes its place (a 67% bet stands where 75% would be). Any other real size is added (a 188% shove sits beside 125%), and a real raise is added beside the usual one. Before, a real size always replaced the nearest one, and a real raise was the only raise.
+- How many of the common sizes you get depends on room. A 3-bet pot fits with all of them. A single-raised pot 100 bb deep with every size on every street is too big for any graphics card, so GTOpen tries the widest set first and steps down until the solve fits your card as it is at that moment: the flop overbet and the leads go first, then turn sizes, then river sizes. With no room for any of it you get what you had before. Without a graphics card the same is done by the size of the tree.
+- Browse still opens at your decision with your hand picked. The solve has more sizes than the check had, so it takes longer than before and its numbers can differ a little from the ones in the list.
+- A refresh of the page is enough to get this.
+
+## 1.46.0 - 2026-12-17
+
+- My Hands: a hand that is already in one of your sessions is no longer read in twice. Drop a newer export of the same tables and the new session holds only the hands you did not have yet, so no flop is solved a second time.
+- Under the drop area it says how many hands were skipped and which session has them. If the file holds nothing new, no session is made.
+- Sessions you already have are not changed. To read a file in from the start, delete its session first.
+- A refresh of the page is enough to get this.
+
+## 1.45.1 - 2026-12-17
+
+- Preflop Lab: eight new built-in scenarios for CoinPoker's six-max cash tables, one per stake from NL2 to NL500. They differ only in the rake cap: 5% rake at every stake, capped at 10 bb (NL2, NL5, NL10), 8 bb (NL25, NL50), 5 bb (NL100), 3 bb (NL200) and 1.6 bb (NL500).
+- The rest is the same in all eight: 100 bb stacks, opens of 2 bb, 3-bets and later raises of 3 times the raise in position and 3.5 times out of position with the callers' money added, up to 4 raises, all-in as a raise size, a jam once a raise commits over 33% of the stack, and limps allowed.
+- Their rake type is GG Network, because CoinPoker uses the same rule: a pot that ends before the flop is raked only after a 3-bet.
+- The caps are the ones for five or more players dealt in, as listed by rake trackers in October 2026. Check the lobby if a cap matters to you.
+
+## 1.45.0 - 2026-12-17
+
+- Preflop Lab: solves with three or more players in a pot are about two and a half times faster on a graphics card. On our test desktop (RTX 5090) 200 rounds of a six-player 100 bb game took 19 seconds instead of 50.
+- How: pots with three or more players are priced on 1,024 sample deals. While a solve is still rough, a learning round now uses 64 of them, a different set every time, so every deal is still used equally often. Once the accuracy check shows the solve is close (a total gap under 0.01 bb), it goes back to all 1,024, because the last digits need them. So the gain is largest early: about 3 times faster to a gap of 0.02 bb, 2 times to 0.01 and 1.5 times to 0.005 on the games we timed.
+- Every accuracy check uses all 1,024 as before, so the accuracy shown is measured exactly as it was.
+- A solve's numbers are no longer the same to the last digit as an older version's. Solving the same game the same way twice still gives the same answer.
+- Games with tournament payouts (ICM), the trust dial, side pots from unequal stacks, and games too big for the card in one piece are solved as before for now.
+- The speed-up arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.44.3 - 2026-12-17
+
+- Preflop Lab: solves with three or more players in a pot are faster on a graphics card, with the same results to the last digit. On our test desktop (RTX 5090) 200 rounds of a six-player 100 bb game took 42 seconds instead of 53.
+- The card used to start eight small jobs for every range it might need in a pass, and most of them had nothing to do. It now starts one.
+- Leafnet games: preparing what the net reads at each refresh takes a little over half the time (0.4 seconds instead of 0.7 per refresh on that game).
+- The speed-up arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.44.2 - 2026-12-17
+
+- Browse and Reports: WHY is worked out much faster. It used to go through the other player's range one hand at a time and replay the whole spot for each; it now follows each of your hands down only the lines that hand actually plays. The answers are the same as before.
+- On our test machine (4 processor threads) WHY on a wide single-raised flop took 3 seconds instead of 3 minutes. A report with WHY switched on saves that time on every flop.
+- A bet the whole range makes (a range bet) still takes a while the first time: GTOpen has to work out what a check would have earned first, and that part is a solve of its own.
+- The speed-up arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.44.1 - 2026-12-17
+
+- Preflop Lab: solving with the Leafnet model is faster. Most of the model's file turned out to be dead weight that does nothing except slow the processor down, and GTOpen now skips it. The results are exactly the same as before, to the last digit.
+- How much it saves depends on the game. On our test PC a six-player 100 bb cash game solved about a fifth faster (200 rounds in 60 seconds instead of 75). A game with few two-player flops, such as a short-stacked tournament table, hardly changes.
+- The speed-up arrives the next time GTOpen is restarted (it rebuilds itself).
+
+## 1.44.0 - 2026-12-16
+
+- Preflop Lab: games with tournament payouts (ICM) now use the Leafnet model for two-player flops, like every other game. Until now they used a simpler estimate. GTOpen turns Leafnet's answer into prize money and counts the risk to the stacks still behind.
+- We checked it on 24 two-player flop pots from four tournament stages (final tables, the bubble and 10% left), each solved on 8 flops with the payouts on. What a whole range is worth was off by 1.5% of the pot on average, against 2.7% with the simpler estimate. Single hands are still rougher than that, so treat close decisions as approximate.
+- These games take about twice as long to solve as before. They are still solved without blockers.
+- A saved tournament game keeps the flop values it was solved with. Press BUILD GAME and solve again to get the new ones.
+- This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
+
+## 1.43.0 - 2026-12-16
+
+- Preflop Lab: a player model built from real hands can now answer a raise differently depending on which seat raised and how big the raise is. Until now it had one answer per situation, with only a few size steps. The models that ship with GTOpen do not have this data and play as before; docs/raise_corrections.md says how to add it to a model of your own.
+- Such a model also answers big raises itself when you put it on a seat. Other models still leave a raise of 25% of the stack or more to the solver. "Adaptive responses from % of stack" in the model editor changes this for either kind.
+- This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
+
+## 1.42.1 - 2026-12-16
+
+- Fixed a rare wrong EV. When a hand's own cards block nearly everything the other player can hold, so it is only up against a tiny sliver of their range, the EV shown for it could be off by several big blinds (a fold could show +7 bb instead of 0). Those hands now show the right EV, whether the solve ran on the CPU or the graphics card.
+- Solving speed is unchanged.
+- Thanks to Tomasz Boguslawski, who found and fixed this (pull request 219).
+
+## Local fork history before merge (1.43.0-1.49.0)
+
+Entries from the local fork before integrating upstream 1.42.1-1.71.1 (kept verbatim for history; version numbers above are from upstream).
+
+### 1.49.0 - 2026-12-26
 
 - **Single-sided bet sizing simplification.** Under Bet sizing (2-player postflop, zero rake, no locks, no ICM, DCFR), choose OOP or IP to automatically pick a fixed non-allin bet menu across all lines and runouts (default Flop 1, Turn 1, River 2 sizes), while keeping legal all-ins, raises, probes, and the opponent's full bet sizes unchanged. Works for single-board solves and weighted Batch Solve subsets, saving normal `.gto` / `.cfr` files that open in Browse and continue with RE-SOLVE.
 - This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
 
-## 1.48.0 - 2026-12-22
+### 1.48.0 - 2026-12-22
 
 - **Edit Lines for 2-player postflop trees.** Click **Edit Lines** under Bet sizing to walk the action tree and remove individual bet, raise, donk, or all-in sizes at exact lines without changing your global bet sizing or other lines. Removed branches are pruned from the real tree (lowering node counts, RAM, VRAM, and solve time), stay in Browse, Batch Solve, saved `.gto` files, and exported Setup configs, and are re-checked if you change global settings.
 - This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
 
-## 1.47.0 - 2026-12-22
+### 1.47.0 - 2026-12-22
 
 - **Postflop GPU Memory Analysis.** Building a 2-player postflop tree now opens a GPU Memory Analysis popup showing estimated VRAM needs, available GPU budget, auto-selected execution mode (Full Resident, Terminal Scratch, Turn/River Grouping, or CPU Fallback), grouped turn/river card breakdown, memory breakdown, and system RAM usage. Click **Details** beside the memory summary to reopen it anytime.
 - This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
 
-## 1.46.0 - 2026-12-19
+### 1.46.0 - 2026-12-19
 
 - Preview and import heads-up PioSolver setups. Pasted ranges apply when you switch players, build a tree or start solving.
 - Open Small Compact saves and preserve custom betting lines when saving and reopening trees.
 - Choose from 108 weighted PioSolver 2021 flop subsets in Batch Solve.
 - Single and batch solves now default to 3,000 seconds per flop and Compact Full .gto saves for all streets.
 
-## 1.45.0 - 2026-12-15
+### 1.45.0 - 2026-12-15
 
 - **Faster saving with multi-threaded compression.** `.gto` saves now use multi-threaded zstd compression and streamlined full-tree compact streaming, cutting save times significantly without changing file compatibility.
 - **Live load progress.** Loading `.gto` or `.cfr` files now runs in the background with a progress bar showing phase, megabytes read, and node counts.
 - **Copy and paste Setup JSON.** Added a `Copy / Paste JSON` dialog next to Config Export/Import so you can copy or paste Setup JSON text directly without saving a `.json` file first.
 
-## 1.44.0 - 2026-12-15
+### 1.44.0 - 2026-12-15
 
 - **Compact Full `.gto` save mode.** Added a maximum-compression full-tree `.gto` save option (`Compact Full .gto`) in both Postflop saving and the Batch Solve Queue. It keeps all flop, turn, and river strategies for immediate browsing while shrinking full saves dramatically by omitting solver resume regrets, storing `n - 1` actions, using 8-bit river precision with zero-reach pruning, and raising compression.
 - This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
 
-## 1.43.0 - 2026-12-14
+### 1.43.0 - 2026-12-14
 
 - **PioSOLVER 3 `.cfr` saving and loading.** Postflop solves can now be saved as Small (no river) or Full `.cfr` files that open directly in PioViewer 3 / PioSOLVER 3, and existing `.cfr` files can be loaded back into GTOpen from `saves/` or any folder path on your computer.
 - **Much smaller `.gto` saves and instant on-demand river play.** Native `.gto` saves are now compressed and compact (both Full and Small without rivers). When you open a Small save in Browse and click a river card, GTOpen solves that single river on the fly in a fraction of a second and caches it.
 - **Live save progress.** Saving a postflop tree now runs in the background with a progress bar, phase, megabytes written, and completion notice, plus a format selector right beside the Save button.
 - **Save and load Postflop Setup configs as JSON.** Export or import your ranges, board, pot, stack, rake, bet sizes, and ICM setup as a `.json` file at any time, without needing to build or solve the tree first.
 - **Batch Solve Queue.** Solve a pasted list of flops (Pio weights like `AsKd7c:1.0` are stripped automatically) or a built-in 47-, 95-, or 184-flop subset one by one, saving each flop as `.cfr` or `.gto` to any output folder and skipping finished flops if you resume later.
-- This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
 
 ## 1.42.0 - 2026-12-12
 
