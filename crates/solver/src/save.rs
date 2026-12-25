@@ -1140,6 +1140,9 @@ impl Solver {
     /// stale data. `ensure_symmetric` is idempotent, so callers that already
     /// materialized (or disabled isomorphism) pay nothing.
     pub fn save(&mut self, path: &str) -> Result<(), String> {
+        if self.has_compact_iso() {
+            self.expand_compact_iso();
+        }
         self.ensure_symmetric();
         // Stage into `{path}.tmp`, then rename over the destination (the
         // idiom the server's report writer uses): creating the destination

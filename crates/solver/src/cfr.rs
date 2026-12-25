@@ -159,10 +159,10 @@ impl CompactIso {
                 let p_outer = perms[k as usize];
                 let p_inner = perms[k2 as usize];
                 let composed = [
-                    p_outer[p_inner[0] as usize],
-                    p_outer[p_inner[1] as usize],
-                    p_outer[p_inner[2] as usize],
-                    p_outer[p_inner[3] as usize],
+                    p_inner[p_outer[0] as usize],
+                    p_inner[p_outer[1] as usize],
+                    p_inner[p_outer[2] as usize],
+                    p_inner[p_outer[3] as usize],
                 ];
                 c = c2;
                 k = find_perm(composed);
@@ -597,6 +597,9 @@ impl Solver {
     /// was gathered there answers play that is no longer made, and left in
     /// the sums it would weigh on the average for hundreds of rounds.
     pub fn forget_below(&mut self, node_idx: u32, regrets: bool) {
+        if self.compact_iso.is_some() {
+            self.expand_compact_iso();
+        }
         let spot = self.spot.clone();
         let mut todo = vec![node_idx];
         while let Some(idx) = todo.pop() {
@@ -1787,7 +1790,13 @@ impl Solver {
     /// Average strategy from the accumulated strategy arena, IGNORING any lock
     /// on the node. This is the stable base for (re)computing a lock, so
     /// re-locking never compounds onto an already-locked strategy.
+    /// Average strategy of `node` from the solver's own strategy arena
+    /// (ignores locks). Requires expanded (non-compact) arenas.
     pub fn solved_strategy_into(&self, node: &Node, sigma: &mut [f32]) {
+        debug_assert!(
+            self.compact_iso.is_none(),
+            "solved_strategy_into requires expanded arenas (use average_strategy_into for compact_iso)"
+        );
         self.strategy_from(&self.strat[node.player as usize], node, sigma)
     }
 
@@ -1877,7 +1886,9 @@ impl Solver {
     /// populated tree. Cheap no-op when nothing changed or no symmetry exists.
     pub fn ensure_symmetric(&mut self) {
         if self.compact_iso.is_some() {
-            self.expand_compact_iso();
+            // Canonical-only compact arenas resolve twin nodes on demand in
+            // average_strategy_view; do NOT expand (would allocate ~2x RAM).
+            self.sym_dirty = false;
             return;
         }
         if !self.sym_dirty || !self.use_isomorphism || self.spot.suit_perms.len() < 2 {
