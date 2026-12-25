@@ -857,7 +857,7 @@ impl Solver {
                 if node.player as usize == p {
                     let nh = spot.hands[p].len();
                     let locked = self.lock_view(node_idx, free).is_some();
-                    if na == 1 && locked {
+                    if na == 1 {
                         self.cfr_s(
                             self.child_of(node, 0),
                             p,
@@ -1516,6 +1516,10 @@ impl Solver {
         let p = node.player as usize;
         let nh = self.spot.hands[p].len();
         let na = node.num_children as usize;
+        if na == 1 {
+            sigma.fill(1.0);
+            return;
+        }
         match store {
             Store::F32(b) => {
                 let strat = unsafe { b.slice(node.data_offset, na * nh) };
@@ -1841,6 +1845,59 @@ pub fn regret_match(regrets: &[f32], na: usize, nh: usize, sigma: &mut [f32]) {
     debug_assert_eq!(regrets.len(), na * nh);
     debug_assert_eq!(sigma.len(), na * nh);
     if nh == 0 || na == 0 {
+        return;
+    }
+    if na == 1 {
+        sigma.fill(1.0);
+        return;
+    }
+    if na == 2 {
+        let (r0, r1) = regrets.split_at(nh);
+        let (s0, s1) = sigma.split_at_mut(nh);
+        for (((dst0, dst1), &rv0), &rv1) in s0.iter_mut().zip(s1.iter_mut()).zip(r0).zip(r1) {
+            let p0 = if rv0 > 0.0 { rv0 } else { 0.0 };
+            let p1 = if rv1 > 0.0 { rv1 } else { 0.0 };
+            let sum = p0 + p1;
+            if sum > 1e-12 {
+                let inv = 1.0 / sum;
+                *dst0 = p0 * inv;
+                *dst1 = p1 * inv;
+            } else {
+                *dst0 = 0.5;
+                *dst1 = 0.5;
+            }
+        }
+        return;
+    }
+    if na == 3 {
+        let (r0, rest) = regrets.split_at(nh);
+        let (r1, r2) = rest.split_at(nh);
+        let (s0, srest) = sigma.split_at_mut(nh);
+        let (s1, s2) = srest.split_at_mut(nh);
+        for (((((dst0, dst1), dst2), &rv0), &rv1), &rv2) in s0
+            .iter_mut()
+            .zip(s1.iter_mut())
+            .zip(s2.iter_mut())
+            .zip(r0)
+            .zip(r1)
+            .zip(r2)
+        {
+            let p0 = if rv0 > 0.0 { rv0 } else { 0.0 };
+            let p1 = if rv1 > 0.0 { rv1 } else { 0.0 };
+            let p2 = if rv2 > 0.0 { rv2 } else { 0.0 };
+            let sum = p0 + p1 + p2;
+            if sum > 1e-12 {
+                let inv = 1.0 / sum;
+                *dst0 = p0 * inv;
+                *dst1 = p1 * inv;
+                *dst2 = p2 * inv;
+            } else {
+                let u = 1.0 / 3.0;
+                *dst0 = u;
+                *dst1 = u;
+                *dst2 = u;
+            }
+        }
         return;
     }
     for (s, &r) in sigma.iter_mut().zip(regrets) {
