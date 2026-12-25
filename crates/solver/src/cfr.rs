@@ -852,31 +852,71 @@ impl Solver {
             }
             KIND_ACTION => {
                 let na = node.num_children as usize;
+                let par_actions =
+                    dealt.len == 0 && na > 1 && node.street == spot.tree.root_street;
                 if node.player as usize == p {
                     let nh = spot.hands[p].len();
                     let locked = self.lock_view(node_idx, free).is_some();
-                    let mut sigma = scratch.take_overwrite(na * nh);
-                    self.current_strategy(node_idx, node, &mut sigma, free);
-                    let mut vals = scratch.take_zeroed(na * nh);
-                    let mut reach_buf = scratch.take_overwrite(nh);
-                    for a in 0..na {
-                        let sig = &sigma[a * nh..(a + 1) * nh];
-                        for ((dst, &rp), &s) in reach_buf.iter_mut().zip(reach_p).zip(sig) {
-                            *dst = rp * s;
-                        }
+                    if na == 1 && locked {
                         self.cfr_s(
-                            self.child_of(node, a),
+                            self.child_of(node, 0),
                             p,
-                            &reach_buf,
+                            reach_p,
                             reach_o,
                             dealt,
                             disc,
                             free,
-                            &mut vals[a * nh..(a + 1) * nh],
+                            out,
                             scratch,
                         );
+                        return;
                     }
-                    scratch.put(reach_buf);
+                    let mut sigma = scratch.take_overwrite(na * nh);
+                    self.current_strategy(node_idx, node, &mut sigma, free);
+                    let mut vals = scratch.take_zeroed(na * nh);
+                    if par_actions {
+                        vals.par_chunks_exact_mut(nh)
+                            .enumerate()
+                            .for_each(|(a, val_out)| {
+                                let mut local_scratch = Scratch::new();
+                                let sig = &sigma[a * nh..(a + 1) * nh];
+                                let mut reach_buf = local_scratch.take_overwrite(nh);
+                                for ((dst, &rp), &s) in reach_buf.iter_mut().zip(reach_p).zip(sig) {
+                                    *dst = rp * s;
+                                }
+                                self.cfr_s(
+                                    self.child_of(node, a),
+                                    p,
+                                    &reach_buf,
+                                    reach_o,
+                                    dealt,
+                                    disc,
+                                    free,
+                                    val_out,
+                                    &mut local_scratch,
+                                );
+                            });
+                    } else {
+                        let mut reach_buf = scratch.take_overwrite(nh);
+                        for a in 0..na {
+                            let sig = &sigma[a * nh..(a + 1) * nh];
+                            for ((dst, &rp), &s) in reach_buf.iter_mut().zip(reach_p).zip(sig) {
+                                *dst = rp * s;
+                            }
+                            self.cfr_s(
+                                self.child_of(node, a),
+                                p,
+                                &reach_buf,
+                                reach_o,
+                                dealt,
+                                disc,
+                                free,
+                                &mut vals[a * nh..(a + 1) * nh],
+                                scratch,
+                            );
+                        }
+                        scratch.put(reach_buf);
+                    }
                     if !self.fits.is_empty() {
                         if let Some(fit) = self.fits.get(&node_idx) {
                             fit.apply(&sigma, reach_p, &mut vals, na, nh);
@@ -894,37 +934,81 @@ impl Solver {
                     }
                     scratch.put(vals);
                     scratch.put(sigma);
+                } else if na == 1 {
+                    self.cfr_s(
+                        self.child_of(node, 0),
+                        p,
+                        reach_p,
+                        reach_o,
+                        dealt,
+                        disc,
+                        free,
+                        out,
+                        scratch,
+                    );
                 } else {
                     let o = 1 - p;
                     let nh_o = spot.hands[o].len();
                     let mut sigma = scratch.take_overwrite(na * nh_o);
                     self.current_strategy(node_idx, node, &mut sigma, free);
                     let nh = spot.hands[p].len();
-                    let mut reach_buf = scratch.take_overwrite(nh_o);
-                    let mut child_out = scratch.take_overwrite(nh);
-                    for a in 0..na {
-                        let sig = &sigma[a * nh_o..(a + 1) * nh_o];
-                        for ((dst, &ro), &s) in reach_buf.iter_mut().zip(reach_o).zip(sig) {
-                            *dst = ro * s;
+                    if par_actions {
+                        let partial: Vec<Vec<f32>> = (0..na)
+                            .into_par_iter()
+                            .map(|a| {
+                                let mut local_scratch = Scratch::new();
+                                let sig = &sigma[a * nh_o..(a + 1) * nh_o];
+                                let mut reach_buf = local_scratch.take_overwrite(nh_o);
+                                for ((dst, &ro), &s) in reach_buf.iter_mut().zip(reach_o).zip(sig) {
+                                    *dst = ro * s;
+                                }
+                                let mut child_out = vec![0.0f32; nh];
+                                self.cfr_s(
+                                    self.child_of(node, a),
+                                    p,
+                                    reach_p,
+                                    &reach_buf,
+                                    dealt,
+                                    disc,
+                                    free,
+                                    &mut child_out,
+                                    &mut local_scratch,
+                                );
+                                child_out
+                            })
+                            .collect();
+                        for child_out in &partial {
+                            for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
+                                *dst += v;
+                            }
                         }
-                        child_out.fill(0.0);
-                        self.cfr_s(
-                            self.child_of(node, a),
-                            p,
-                            reach_p,
-                            &reach_buf,
-                            dealt,
-                            disc,
-                            free,
-                            &mut child_out,
-                            scratch,
-                        );
-                        for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
-                            *dst += v;
+                    } else {
+                        let mut reach_buf = scratch.take_overwrite(nh_o);
+                        let mut child_out = scratch.take_overwrite(nh);
+                        for a in 0..na {
+                            let sig = &sigma[a * nh_o..(a + 1) * nh_o];
+                            for ((dst, &ro), &s) in reach_buf.iter_mut().zip(reach_o).zip(sig) {
+                                *dst = ro * s;
+                            }
+                            child_out.fill(0.0);
+                            self.cfr_s(
+                                self.child_of(node, a),
+                                p,
+                                reach_p,
+                                &reach_buf,
+                                dealt,
+                                disc,
+                                free,
+                                &mut child_out,
+                                scratch,
+                            );
+                            for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
+                                *dst += v;
+                            }
                         }
+                        scratch.put(child_out);
+                        scratch.put(reach_buf);
                     }
-                    scratch.put(child_out);
-                    scratch.put(reach_buf);
                     scratch.put(sigma);
                 }
             }
@@ -1250,33 +1334,77 @@ impl Solver {
         // Flop->Turn sweep is skipped to avoid scheduling/allocation overhead.
         let parallel = dealt.len == 0 && cards.len() > 1;
 
-        if !parallel && !has_non_trivial_iso {
+        if !parallel {
             // Fast sequential path with zero Vec allocation: reuse 3 scratch buffers
-            // across all cards and accumulate directly into `out`.
+            // across all representative cards (both with and without isomorphism).
             let mut rp = Buf::for_overwrite(nh);
             let mut ro = Buf::for_overwrite(reach_o.len());
             let mut child_out = Buf::for_overwrite(nh);
             let hands_p = &spot.hands[p];
             let hands_o = &spot.hands[1 - p];
             let children_base = node.children_start as usize;
-            for &c in cards {
-                let child = spot.tree.children[children_base + c as usize];
-                let cm = 1u64 << c;
-                for ((dst, h), &src) in rp.iter_mut().zip(hands_p).zip(reach_p) {
-                    *dst = if h.mask & cm != 0 { 0.0 } else { src };
-                }
-                if nh_o > 0 {
-                    for (dst, src) in ro.chunks_exact_mut(nh_o).zip(reach_o.chunks_exact(nh_o)) {
-                        for ((d, h), &s) in dst.iter_mut().zip(hands_o).zip(src) {
-                            *d = if h.mask & cm != 0 { 0.0 } else { s };
+            if !has_non_trivial_iso {
+                for &c in cards {
+                    let child = spot.tree.children[children_base + c as usize];
+                    let cm = 1u64 << c;
+                    for ((dst, h), &src) in rp.iter_mut().zip(hands_p).zip(reach_p) {
+                        *dst = if h.mask & cm != 0 { 0.0 } else { src };
+                    }
+                    if nh_o > 0 {
+                        for (dst, src) in ro.chunks_exact_mut(nh_o).zip(reach_o.chunks_exact(nh_o))
+                        {
+                            for ((d, h), &s) in dst.iter_mut().zip(hands_o).zip(src) {
+                                *d = if h.mask & cm != 0 { 0.0 } else { s };
+                            }
+                        }
+                    }
+                    child_out.fill(0.0);
+                    recurse(self, child, &rp, &ro, dealt.push(c), &mut child_out);
+                    for ((o, h), &v) in out.iter_mut().zip(hands_p).zip(child_out.iter()) {
+                        if h.mask & cm == 0 {
+                            *o += v;
                         }
                     }
                 }
-                child_out.fill(0.0);
-                recurse(self, child, &rp, &ro, dealt.push(c), &mut child_out);
-                for ((o, h), &v) in out.iter_mut().zip(hands_p).zip(child_out.iter()) {
-                    if h.mask & cm == 0 {
-                        *o += v;
+            } else {
+                for &rep in cards {
+                    if rep_of[rep as usize] != rep {
+                        continue;
+                    }
+                    let child = spot.tree.children[children_base + rep as usize];
+                    let rm = 1u64 << rep;
+                    for ((dst, h), &src) in rp.iter_mut().zip(hands_p).zip(reach_p) {
+                        *dst = if h.mask & rm != 0 { 0.0 } else { src };
+                    }
+                    if nh_o > 0 {
+                        for (dst, src) in ro.chunks_exact_mut(nh_o).zip(reach_o.chunks_exact(nh_o))
+                        {
+                            for ((d, h), &s) in dst.iter_mut().zip(hands_o).zip(src) {
+                                *d = if h.mask & rm != 0 { 0.0 } else { s };
+                            }
+                        }
+                    }
+                    child_out.fill(0.0);
+                    recurse(self, child, &rp, &ro, dealt.push(rep), &mut child_out);
+                    for &c in cards {
+                        if rep_of[c as usize] != rep {
+                            continue;
+                        }
+                        let cm = 1u64 << c;
+                        if c == rep {
+                            for ((o, h), &v) in out.iter_mut().zip(hands_p).zip(child_out.iter()) {
+                                if h.mask & cm == 0 {
+                                    *o += v;
+                                }
+                            }
+                        } else {
+                            let tbl = &spot.hand_perm[p][perm_of[c as usize]];
+                            for ((o, h), &idx) in out.iter_mut().zip(hands_p).zip(tbl) {
+                                if h.mask & cm == 0 {
+                                    *o += child_out[idx as usize];
+                                }
+                            }
+                        }
                     }
                 }
             }
