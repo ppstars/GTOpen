@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     game::{fold_cfv, showdown_cfv, Dealt, Spot},
-    scratch::Buf,
+    scratch::{Buf, Scratch},
     store::{Storage, Store},
     tree::{Node, KIND_ACTION, KIND_CHANCE, KIND_TERM_FOLD, KIND_TERM_SHOWDOWN, SENTINEL},
 };
@@ -787,6 +787,23 @@ impl Solver {
         free: bool,
         out: &mut [f32],
     ) {
+        let mut scratch = Scratch::new();
+        self.cfr_s(node_idx, p, reach_p, reach_o, dealt, disc, free, out, &mut scratch);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cfr_s(
+        &self,
+        node_idx: u32,
+        p: usize,
+        reach_p: &[f32],
+        reach_o: &[f32],
+        dealt: Dealt,
+        disc: &Discounts,
+        free: bool,
+        out: &mut [f32],
+        scratch: &mut Scratch,
+    ) {
         #[cfg(test)]
         self.traversal_visits.fetch_add(1, Ordering::Relaxed);
         // Zero opponent reach makes counterfactual values zero, but NOT the
@@ -831,31 +848,23 @@ impl Solver {
                 );
             }
             KIND_CHANCE => {
-                self.chance_node(
-                    node,
-                    p,
-                    reach_p,
-                    reach_o,
-                    dealt,
-                    out,
-                    |s, c, rp, ro, d, o| s.cfr(c, p, rp, ro, d, disc, free, o),
-                );
+                self.chance_node_s(node, p, reach_p, reach_o, dealt, disc, free, out, scratch);
             }
             KIND_ACTION => {
                 let na = node.num_children as usize;
                 if node.player as usize == p {
                     let nh = spot.hands[p].len();
                     let locked = self.lock_view(node_idx, free).is_some();
-                    let mut sigma = Buf::for_overwrite(na * nh);
+                    let mut sigma = scratch.take_overwrite(na * nh);
                     self.current_strategy(node_idx, node, &mut sigma, free);
-                    let mut vals = Buf::zeroed(na * nh);
-                    let mut reach_buf = Buf::for_overwrite(nh);
+                    let mut vals = scratch.take_zeroed(na * nh);
+                    let mut reach_buf = scratch.take_overwrite(nh);
                     for a in 0..na {
                         let sig = &sigma[a * nh..(a + 1) * nh];
                         for ((dst, &rp), &s) in reach_buf.iter_mut().zip(reach_p).zip(sig) {
                             *dst = rp * s;
                         }
-                        self.cfr(
+                        self.cfr_s(
                             self.child_of(node, a),
                             p,
                             &reach_buf,
@@ -864,8 +873,10 @@ impl Solver {
                             disc,
                             free,
                             &mut vals[a * nh..(a + 1) * nh],
+                            scratch,
                         );
                     }
+                    scratch.put(reach_buf);
                     if !self.fits.is_empty() {
                         if let Some(fit) = self.fits.get(&node_idx) {
                             fit.apply(&sigma, reach_p, &mut vals, na, nh);
@@ -881,21 +892,23 @@ impl Solver {
                             node_idx, node, p, &sigma, &vals, out, reach_p, disc, free,
                         );
                     }
+                    scratch.put(vals);
+                    scratch.put(sigma);
                 } else {
                     let o = 1 - p;
                     let nh_o = spot.hands[o].len();
-                    let mut sigma = Buf::for_overwrite(na * nh_o);
+                    let mut sigma = scratch.take_overwrite(na * nh_o);
                     self.current_strategy(node_idx, node, &mut sigma, free);
                     let nh = spot.hands[p].len();
-                    let mut reach_buf = Buf::for_overwrite(nh_o);
-                    let mut child_out = Buf::for_overwrite(nh);
+                    let mut reach_buf = scratch.take_overwrite(nh_o);
+                    let mut child_out = scratch.take_overwrite(nh);
                     for a in 0..na {
                         let sig = &sigma[a * nh_o..(a + 1) * nh_o];
                         for ((dst, &ro), &s) in reach_buf.iter_mut().zip(reach_o).zip(sig) {
                             *dst = ro * s;
                         }
                         child_out.fill(0.0);
-                        self.cfr(
+                        self.cfr_s(
                             self.child_of(node, a),
                             p,
                             reach_p,
@@ -904,14 +917,228 @@ impl Solver {
                             disc,
                             free,
                             &mut child_out,
+                            scratch,
                         );
                         for (dst, &v) in out.iter_mut().zip(child_out.iter()) {
                             *dst += v;
                         }
                     }
+                    scratch.put(child_out);
+                    scratch.put(reach_buf);
+                    scratch.put(sigma);
                 }
             }
             _ => unreachable!(),
+        }
+    }
+
+    /// CFR chance-node traversal reusing per-thread `Scratch` buffers.
+    /// Avoids `Vec<(u8, Buf)>` allocation on sequential isomorphic chance nodes
+    /// (e.g. Turn->River on paired boards).
+    #[allow(clippy::too_many_arguments)]
+    fn chance_node_s(
+        &self,
+        node: &Node,
+        p: usize,
+        reach_p: &[f32],
+        reach_o: &[f32],
+        dealt: Dealt,
+        disc: &Discounts,
+        free: bool,
+        out: &mut [f32],
+        scratch: &mut Scratch,
+    ) {
+        let spot = &*self.spot;
+        let nh = spot.hands[p].len();
+        let nh_o = spot.hands[1 - p].len();
+        let divisor = (46 - node.street as i32) as f32;
+
+        let mut cards_arr = [0u8; 52];
+        let mut ncards = 0usize;
+        let children_base = node.children_start as usize;
+        for c in 0..52u8 {
+            if spot.tree.children[children_base + c as usize] != SENTINEL && !dealt.contains(c) {
+                cards_arr[ncards] = c;
+                ncards += 1;
+            }
+        }
+        let cards = &cards_arr[..ncards];
+
+        let mut rep_of = [255u8; 52];
+        let mut perm_of = [0usize; 52];
+        let mut has_non_trivial_iso = false;
+        if self.use_isomorphism && spot.suit_perms.len() > 1 {
+            let (valid_arr, valid_len) = spot.perms_fixing_buf(&dealt);
+            if valid_len > 1 {
+                let valid = &valid_arr[..valid_len];
+                for &c in cards {
+                    let mut rep = c;
+                    let mut k_rep = 0usize;
+                    for &k in valid {
+                        let pc = crate::cards::permute_card(c, &spot.suit_perms[k]);
+                        if pc < rep {
+                            rep = pc;
+                            k_rep = k;
+                        }
+                    }
+                    rep_of[c as usize] = rep;
+                    perm_of[c as usize] = k_rep;
+                    if rep != c {
+                        has_non_trivial_iso = true;
+                    }
+                }
+            } else {
+                for &c in cards {
+                    rep_of[c as usize] = c;
+                }
+            }
+        } else {
+            for &c in cards {
+                rep_of[c as usize] = c;
+            }
+        }
+
+        let parallel = dealt.len == 0 && cards.len() > 1;
+        if !parallel {
+            let mut rp = scratch.take_overwrite(nh);
+            let mut ro = scratch.take_overwrite(reach_o.len());
+            let mut child_out = scratch.take_overwrite(nh);
+            let hands_p = &spot.hands[p];
+            let hands_o = &spot.hands[1 - p];
+            if !has_non_trivial_iso {
+                for &c in cards {
+                    let child = spot.tree.children[children_base + c as usize];
+                    let cm = 1u64 << c;
+                    for ((dst, h), &src) in rp.iter_mut().zip(hands_p).zip(reach_p) {
+                        *dst = if h.mask & cm != 0 { 0.0 } else { src };
+                    }
+                    if nh_o > 0 {
+                        for (dst, src) in ro.chunks_exact_mut(nh_o).zip(reach_o.chunks_exact(nh_o))
+                        {
+                            for ((d, h), &s) in dst.iter_mut().zip(hands_o).zip(src) {
+                                *d = if h.mask & cm != 0 { 0.0 } else { s };
+                            }
+                        }
+                    }
+                    child_out.fill(0.0);
+                    self.cfr_s(child, p, &rp, &ro, dealt.push(c), disc, free, &mut child_out, scratch);
+                    for ((o, h), &v) in out.iter_mut().zip(hands_p).zip(child_out.iter()) {
+                        if h.mask & cm == 0 {
+                            *o += v;
+                        }
+                    }
+                }
+            } else {
+                for &rep in cards {
+                    if rep_of[rep as usize] != rep {
+                        continue;
+                    }
+                    let child = spot.tree.children[children_base + rep as usize];
+                    let rm = 1u64 << rep;
+                    for ((dst, h), &src) in rp.iter_mut().zip(hands_p).zip(reach_p) {
+                        *dst = if h.mask & rm != 0 { 0.0 } else { src };
+                    }
+                    if nh_o > 0 {
+                        for (dst, src) in ro.chunks_exact_mut(nh_o).zip(reach_o.chunks_exact(nh_o))
+                        {
+                            for ((d, h), &s) in dst.iter_mut().zip(hands_o).zip(src) {
+                                *d = if h.mask & rm != 0 { 0.0 } else { s };
+                            }
+                        }
+                    }
+                    child_out.fill(0.0);
+                    self.cfr_s(child, p, &rp, &ro, dealt.push(rep), disc, free, &mut child_out, scratch);
+                    for &c in cards {
+                        if rep_of[c as usize] != rep {
+                            continue;
+                        }
+                        let cm = 1u64 << c;
+                        if c == rep {
+                            for ((o, h), &v) in out.iter_mut().zip(hands_p).zip(child_out.iter()) {
+                                if h.mask & cm == 0 {
+                                    *o += v;
+                                }
+                            }
+                        } else {
+                            let tbl = &spot.hand_perm[p][perm_of[c as usize]];
+                            for ((o, h), &idx) in out.iter_mut().zip(hands_p).zip(tbl) {
+                                if h.mask & cm == 0 {
+                                    *o += child_out[idx as usize];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            scratch.put(child_out);
+            scratch.put(ro);
+            scratch.put(rp);
+            let inv = 1.0 / divisor;
+            for x in out.iter_mut() {
+                *x *= inv;
+            }
+            return;
+        }
+
+        let mut reps_arr = [0u8; 52];
+        let mut nreps = 0usize;
+        for &c in cards {
+            if rep_of[c as usize] == c {
+                reps_arr[nreps] = c;
+                nreps += 1;
+            }
+        }
+        let reps = &reps_arr[..nreps];
+        let results: Vec<(u8, Vec<f32>)> = reps
+            .par_iter()
+            .map(|&c| {
+                let mut local_scratch = Scratch::new();
+                let child = self.spot.tree.children[children_base + c as usize];
+                let cm = 1u64 << c;
+                let mut rp = local_scratch.take_overwrite(nh);
+                for ((dst, h), &src) in rp.iter_mut().zip(spot.hands[p].iter()).zip(reach_p) {
+                    *dst = if h.mask & cm != 0 { 0.0 } else { src };
+                }
+                let mut ro = local_scratch.take_overwrite(reach_o.len());
+                if nh_o > 0 {
+                    for (dst, src) in ro.chunks_exact_mut(nh_o).zip(reach_o.chunks_exact(nh_o)) {
+                        for ((d, h), &s) in dst.iter_mut().zip(spot.hands[1 - p].iter()).zip(src) {
+                            *d = if h.mask & cm != 0 { 0.0 } else { s };
+                        }
+                    }
+                }
+                let mut child_out = vec![0.0f32; nh];
+                self.cfr_s(child, p, &rp, &ro, dealt.push(c), disc, free, &mut child_out, &mut local_scratch);
+                (c, child_out)
+            })
+            .collect();
+
+        let mut by_card: [Option<&[f32]>; 52] = [None; 52];
+        for (c, v) in &results {
+            by_card[*c as usize] = Some(&v[..]);
+        }
+        for &c in cards {
+            let rep = rep_of[c as usize];
+            let child_out = by_card[rep as usize].expect("orbit rep traversed");
+            let cm = 1u64 << c;
+            if c == rep {
+                for ((o, h), &v) in out.iter_mut().zip(spot.hands[p].iter()).zip(child_out) {
+                    if h.mask & cm == 0 {
+                        *o += v;
+                    }
+                }
+            } else {
+                let tbl = &spot.hand_perm[p][perm_of[c as usize]];
+                for ((o, h), &idx) in out.iter_mut().zip(spot.hands[p].iter()).zip(tbl) {
+                    if h.mask & cm == 0 {
+                        *o += child_out[idx as usize];
+                    }
+                }
+            }
+        }
+        let inv = 1.0 / divisor;
+        for x in out.iter_mut() {
+            *x *= inv;
         }
     }
 
@@ -1491,7 +1718,8 @@ pub fn regret_match(regrets: &[f32], na: usize, nh: usize, sigma: &mut [f32]) {
     for (s, &r) in sigma.iter_mut().zip(regrets) {
         *s = if r > 0.0 { r } else { 0.0 };
     }
-    let mut denom = Buf::for_overwrite(nh);
+    let mut stack = [0.0f32; 1326];
+    let denom = &mut stack[..nh];
     denom.copy_from_slice(&sigma[..nh]);
     for row in sigma[nh..].chunks_exact(nh) {
         for (d, &v) in denom.iter_mut().zip(row) {
@@ -1520,7 +1748,8 @@ pub fn regret_match_q(q: &[i16], na: usize, nh: usize, sigma: &mut [f32]) {
     for (s, &qv) in sigma.iter_mut().zip(q) {
         *s = if qv > 0 { qv as f32 } else { 0.0 };
     }
-    let mut denom = Buf::for_overwrite(nh);
+    let mut stack = [0.0f32; 1326];
+    let denom = &mut stack[..nh];
     denom.copy_from_slice(&sigma[..nh]);
     for row in sigma[nh..].chunks_exact(nh) {
         for (d, &v) in denom.iter_mut().zip(row) {
@@ -1550,7 +1779,8 @@ pub fn regret_match_inplace(sigma: &mut [f32], na: usize, nh: usize) {
             *s = 0.0;
         }
     }
-    let mut denom = Buf::for_overwrite(nh);
+    let mut stack = [0.0f32; 1326];
+    let denom = &mut stack[..nh];
     denom.copy_from_slice(&sigma[..nh]);
     for row in sigma[nh..].chunks_exact(nh) {
         for (d, &v) in denom.iter_mut().zip(row) {

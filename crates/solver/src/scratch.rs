@@ -46,3 +46,43 @@ impl std::ops::DerefMut for Buf {
         &mut self.v
     }
 }
+
+/// Explicit per-thread scratch buffer stack for recursive CFR traversals.
+/// Avoids both `mimalloc` per-node zero-fill traffic and Windows GNU TLS locks.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    free: Vec<Vec<f32>>,
+}
+
+impl Scratch {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            free: Vec::with_capacity(16),
+        }
+    }
+
+    #[inline]
+    pub fn take_zeroed(&mut self, len: usize) -> Vec<f32> {
+        let mut v = self.free.pop().unwrap_or_default();
+        v.clear();
+        v.resize(len, 0.0);
+        v
+    }
+
+    #[inline]
+    pub fn take_overwrite(&mut self, len: usize) -> Vec<f32> {
+        let mut v = self.free.pop().unwrap_or_default();
+        if v.len() < len {
+            v.resize(len, 0.0);
+        } else {
+            v.truncate(len);
+        }
+        v
+    }
+
+    #[inline]
+    pub fn put(&mut self, v: Vec<f32>) {
+        self.free.push(v);
+    }
+}
