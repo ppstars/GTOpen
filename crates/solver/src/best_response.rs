@@ -941,6 +941,334 @@ impl Solver {
         total
     }
 
+    /// Fused best-response + average-strategy traversal for player `p`.
+    /// Against a fixed average-strategy opponent, terminals, chance nodes,
+    /// opponent strategy loads, and opponent reach scaling are identical —
+    /// halving the work of raked general-sum `exploitability()`.
+    #[allow(clippy::too_many_arguments)]
+    fn br_and_avg_into_s(
+        &self,
+        node_idx: u32,
+        p: usize,
+        reach_o: &[f32],
+        dealt: Dealt,
+        out_br: &mut [f32],
+        out_avg: &mut [f32],
+        scratch: &mut Scratch,
+    ) {
+        if reach_o.iter().all(|&r| r <= 0.0) {
+            return;
+        }
+        let node = &self.spot.tree.nodes[node_idx as usize];
+        let spot = &*self.spot;
+        let nh = spot.hands[p].len();
+        match node.kind {
+            KIND_TERM_FOLD => {
+                let amount = spot.fold_payoff(node_idx, node, p);
+                fold_cfv(
+                    &spot.hands[p],
+                    &spot.hands[1 - p],
+                    reach_o,
+                    &spot.same_combo[p],
+                    amount,
+                    out_br,
+                );
+                out_avg.copy_from_slice(out_br);
+            }
+            KIND_TERM_SHOWDOWN => {
+                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(node_idx, node, p);
+                showdown_cfv(
+                    spot.river.get(&dealt),
+                    p,
+                    &spot.hands[p],
+                    &spot.hands[1 - p],
+                    reach_o,
+                    &spot.same_combo[p],
+                    t_win,
+                    t_lose,
+                    t_tie,
+                    out_br,
+                );
+                out_avg.copy_from_slice(out_br);
+            }
+            KIND_CHANCE => {
+                let nh_o = spot.hands[1 - p].len();
+                let divisor = (46 - node.street as i32) as f32;
+                let children_base = node.children_start as usize;
+                let mut cards_arr = [0u8; 52];
+                let mut ncards = 0usize;
+                for c in 0..52u8 {
+                    if spot.tree.children[children_base + c as usize] != SENTINEL
+                        && !dealt.contains(c)
+                    {
+                        cards_arr[ncards] = c;
+                        ncards += 1;
+                    }
+                }
+                let cards = &cards_arr[..ncards];
+
+                let mut rep_of = [255u8; 52];
+                let mut perm_of = [0usize; 52];
+                if self.use_isomorphism && spot.suit_perms.len() > 1 {
+                    let (valid_arr, valid_len) = spot.perms_fixing_buf(&dealt);
+                    if valid_len > 1 {
+                        let valid = &valid_arr[..valid_len];
+                        for &c in cards {
+                            let mut rep = c;
+                            let mut k_rep = 0usize;
+                            for &k in valid {
+                                let pc = crate::cards::permute_card(c, &spot.suit_perms[k]);
+                                if pc < rep {
+                                    rep = pc;
+                                    k_rep = k;
+                                }
+                            }
+                            rep_of[c as usize] = rep;
+                            perm_of[c as usize] = k_rep;
+                        }
+                    } else {
+                        for &c in cards {
+                            rep_of[c as usize] = c;
+                        }
+                    }
+                } else {
+                    for &c in cards {
+                        rep_of[c as usize] = c;
+                    }
+                }
+
+                let hands_p = &spot.hands[p];
+                let hands_o = &spot.hands[1 - p];
+                let parallel = dealt.len == 0 && cards.len() > 1;
+                if !parallel {
+                    let mut ro = scratch.take_overwrite(nh_o);
+                    let mut c_br = scratch.take_overwrite(nh);
+                    let mut c_avg = scratch.take_overwrite(nh);
+                    for &rep in cards {
+                        if rep_of[rep as usize] != rep {
+                            continue;
+                        }
+                        let child = spot.tree.children[children_base + rep as usize];
+                        let rm = 1u64 << rep;
+                        for ((d, h), &s) in ro.iter_mut().zip(hands_o).zip(reach_o) {
+                            *d = if h.mask & rm != 0 { 0.0 } else { s };
+                        }
+                        c_br.fill(0.0);
+                        c_avg.fill(0.0);
+                        self.br_and_avg_into_s(
+                            child,
+                            p,
+                            &ro,
+                            dealt.push(rep),
+                            &mut c_br,
+                            &mut c_avg,
+                            scratch,
+                        );
+                        for &c in cards {
+                            if rep_of[c as usize] != rep {
+                                continue;
+                            }
+                            let cm = 1u64 << c;
+                            if c == rep {
+                                for (((ob, oa), h), (&vb, &va)) in out_br
+                                    .iter_mut()
+                                    .zip(out_avg.iter_mut())
+                                    .zip(hands_p)
+                                    .zip(c_br.iter().zip(c_avg.iter()))
+                                {
+                                    if h.mask & cm == 0 {
+                                        *ob += vb;
+                                        *oa += va;
+                                    }
+                                }
+                            } else {
+                                let tbl = &spot.hand_perm[p][perm_of[c as usize]];
+                                for (((ob, oa), h), &idx) in out_br
+                                    .iter_mut()
+                                    .zip(out_avg.iter_mut())
+                                    .zip(hands_p)
+                                    .zip(tbl)
+                                {
+                                    if h.mask & cm == 0 {
+                                        *ob += c_br[idx as usize];
+                                        *oa += c_avg[idx as usize];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    scratch.put(c_avg);
+                    scratch.put(c_br);
+                    scratch.put(ro);
+                } else {
+                    use rayon::prelude::*;
+                    let mut reps_arr = [0u8; 52];
+                    let mut nreps = 0usize;
+                    for &c in cards {
+                        if rep_of[c as usize] == c {
+                            reps_arr[nreps] = c;
+                            nreps += 1;
+                        }
+                    }
+                    let results: Vec<(u8, Vec<f32>, Vec<f32>)> = reps_arr[..nreps]
+                        .par_iter()
+                        .map(|&c| {
+                            let mut ls = Scratch::new();
+                            let child = spot.tree.children[children_base + c as usize];
+                            let cm = 1u64 << c;
+                            let mut ro = ls.take_overwrite(nh_o);
+                            for ((d, h), &s) in ro.iter_mut().zip(hands_o).zip(reach_o) {
+                                *d = if h.mask & cm != 0 { 0.0 } else { s };
+                            }
+                            let mut c_br = vec![0.0f32; nh];
+                            let mut c_avg = vec![0.0f32; nh];
+                            self.br_and_avg_into_s(
+                                child,
+                                p,
+                                &ro,
+                                dealt.push(c),
+                                &mut c_br,
+                                &mut c_avg,
+                                &mut ls,
+                            );
+                            (c, c_br, c_avg)
+                        })
+                        .collect();
+                    let mut by_card: [Option<(&[f32], &[f32])>; 52] = [None; 52];
+                    for (c, vb, va) in &results {
+                        by_card[*c as usize] = Some((vb.as_slice(), va.as_slice()));
+                    }
+                    for &c in cards {
+                        let rep = rep_of[c as usize];
+                        let (c_br, c_avg) = by_card[rep as usize].expect("orbit rep traversed");
+                        let cm = 1u64 << c;
+                        if c == rep {
+                            for (((ob, oa), h), (&vb, &va)) in out_br
+                                .iter_mut()
+                                .zip(out_avg.iter_mut())
+                                .zip(hands_p)
+                                .zip(c_br.iter().zip(c_avg.iter()))
+                            {
+                                if h.mask & cm == 0 {
+                                    *ob += vb;
+                                    *oa += va;
+                                }
+                            }
+                        } else {
+                            let tbl = &spot.hand_perm[p][perm_of[c as usize]];
+                            for (((ob, oa), h), &idx) in out_br
+                                .iter_mut()
+                                .zip(out_avg.iter_mut())
+                                .zip(hands_p)
+                                .zip(tbl)
+                            {
+                                if h.mask & cm == 0 {
+                                    *ob += c_br[idx as usize];
+                                    *oa += c_avg[idx as usize];
+                                }
+                            }
+                        }
+                    }
+                }
+                let inv = 1.0 / divisor;
+                for x in out_br.iter_mut() {
+                    *x *= inv;
+                }
+                for x in out_avg.iter_mut() {
+                    *x *= inv;
+                }
+            }
+            KIND_ACTION => {
+                let na = node.num_children as usize;
+                if na == 1 {
+                    self.br_and_avg_into_s(
+                        spot.tree.children[node.children_start as usize],
+                        p,
+                        reach_o,
+                        dealt,
+                        out_br,
+                        out_avg,
+                        scratch,
+                    );
+                    return;
+                }
+                if node.player as usize == p {
+                    let mut sigma = scratch.take_overwrite(na * nh);
+                    self.average_strategy_view(node_idx, node, &mut sigma, false);
+                    let mut v_br = scratch.take_overwrite(nh);
+                    let mut v_avg = scratch.take_overwrite(nh);
+                    for a in 0..na {
+                        let child = spot.tree.children[node.children_start as usize + a];
+                        v_br.fill(0.0);
+                        v_avg.fill(0.0);
+                        self.br_and_avg_into_s(
+                            child,
+                            p,
+                            reach_o,
+                            dealt,
+                            &mut v_br,
+                            &mut v_avg,
+                            scratch,
+                        );
+                        let sig = &sigma[a * nh..(a + 1) * nh];
+                        if a == 0 {
+                            out_br.copy_from_slice(&v_br);
+                        } else {
+                            for (ob, &vb) in out_br.iter_mut().zip(v_br.iter()) {
+                                if vb > *ob {
+                                    *ob = vb;
+                                }
+                            }
+                        }
+                        for ((oa, &s), &va) in out_avg.iter_mut().zip(sig).zip(v_avg.iter()) {
+                            *oa += s * va;
+                        }
+                    }
+                    scratch.put(v_avg);
+                    scratch.put(v_br);
+                    scratch.put(sigma);
+                } else {
+                    let o_pl = 1 - p;
+                    let nh_o = spot.hands[o_pl].len();
+                    let mut sigma = scratch.take_overwrite(na * nh_o);
+                    self.average_strategy_view(node_idx, node, &mut sigma, false);
+                    let mut reach_buf = scratch.take_overwrite(nh_o);
+                    let mut v_br = scratch.take_overwrite(nh);
+                    let mut v_avg = scratch.take_overwrite(nh);
+                    for a in 0..na {
+                        let sig = &sigma[a * nh_o..(a + 1) * nh_o];
+                        for ((d, &r), &s) in reach_buf.iter_mut().zip(reach_o).zip(sig) {
+                            *d = r * s;
+                        }
+                        let child = spot.tree.children[node.children_start as usize + a];
+                        v_br.fill(0.0);
+                        v_avg.fill(0.0);
+                        self.br_and_avg_into_s(
+                            child,
+                            p,
+                            &reach_buf,
+                            dealt,
+                            &mut v_br,
+                            &mut v_avg,
+                            scratch,
+                        );
+                        for (ob, &vb) in out_br.iter_mut().zip(v_br.iter()) {
+                            *ob += vb;
+                        }
+                        for (oa, &va) in out_avg.iter_mut().zip(v_avg.iter()) {
+                            *oa += va;
+                        }
+                    }
+                    scratch.put(v_avg);
+                    scratch.put(v_br);
+                    scratch.put(reach_buf);
+                    scratch.put(sigma);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
     /// Exploitability of the current average strategy profile, in chips
     /// (average of both players' best-response gains).
     pub fn exploitability(&self) -> f64 {
@@ -952,6 +1280,39 @@ impl Solver {
         let denom = self.pair_weight_sum();
         if denom <= 0.0 {
             return f64::NAN;
+        }
+        if spot.tree.config.general_sum() && self.locks.is_empty() && self.fits.is_empty() {
+            // Fused BR + avg traversal: 2 walks instead of 4 (exact same result).
+            let eval_pair = |p: usize| -> (f64, f64) {
+                let nh = spot.hands[p].len();
+                let mut br = vec![0.0f32; nh];
+                let mut avg = vec![0.0f32; nh];
+                let mut scratch = Scratch::new();
+                self.br_and_avg_into_s(
+                    0,
+                    p,
+                    &spot.weights[1 - p],
+                    Dealt::default(),
+                    &mut br,
+                    &mut avg,
+                    &mut scratch,
+                );
+                let br_ev = spot.weights[p]
+                    .iter()
+                    .zip(br.iter())
+                    .map(|(&w, &v)| w as f64 * v as f64)
+                    .sum::<f64>()
+                    / denom;
+                let avg_ev = spot.weights[p]
+                    .iter()
+                    .zip(avg.iter())
+                    .map(|(&w, &v)| w as f64 * v as f64)
+                    .sum::<f64>()
+                    / denom;
+                (br_ev, avg_ev)
+            };
+            let ((br0, v0), (br1, v1)) = rayon::join(|| eval_pair(0), || eval_pair(1));
+            return ((br0 - v0) + (br1 - v1)) / 2.0;
         }
         let eval_br = |p: usize| -> f64 {
             let cfv = self.traverse_br(0, p, &spot.weights[1 - p], Dealt::default());
