@@ -305,6 +305,7 @@ struct CliArgs {
     dump_nodes: Option<String>,
     node_ids: Vec<String>,
     profile: bool,
+    check_plan: bool,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -340,6 +341,7 @@ fn parse_args() -> Result<CliArgs, String> {
     .map(String::from)
     .collect();
     let mut profile = false;
+    let mut check_plan = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -394,6 +396,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     .collect();
             }
             "--profile" => profile = true,
+            "--check-plan" => check_plan = true,
             other => return Err(format!("unknown arg: {other}")),
         }
         i += 1;
@@ -414,6 +417,7 @@ fn parse_args() -> Result<CliArgs, String> {
         dump_nodes,
         node_ids,
         profile,
+        check_plan,
     })
 }
 
@@ -518,14 +522,19 @@ fn main() -> Result<(), String> {
     let mut last_exploit_pct = f64::NAN;
 
     let t_solve = Instant::now();
-    if args.profile {
+    if args.profile || args.check_plan {
+        let mut plan = solver::check_plan::CheckPlan::postflop(0, target_pct);
         while solver.iteration < args.max_iters {
             let ti = Instant::now();
             solver.iterate();
             iter_secs_total += ti.elapsed().as_secs_f64();
 
-            let check = solver.iteration.is_multiple_of(args.check_every.max(1))
-                || solver.iteration >= args.max_iters;
+            let check = if args.check_plan {
+                plan.due(solver.iteration) || solver.iteration >= args.max_iters
+            } else {
+                solver.iteration.is_multiple_of(args.check_every.max(1))
+                    || solver.iteration >= args.max_iters
+            };
             if check {
                 let tc = Instant::now();
                 let e = solver.exploitability();
@@ -534,6 +543,9 @@ fn main() -> Result<(), String> {
                 checks += 1;
                 last_exploit_chips = e;
                 last_exploit_pct = e / pot * 100.0;
+                if args.check_plan {
+                    plan.measured(solver.iteration, last_exploit_pct);
+                }
                 println!(
                     "iter {:5}  exploit {:8.5} chips ({:.4}% pot)  [total {:.3}s | check {:.3}s]",
                     solver.iteration,
