@@ -1,0 +1,682 @@
+//! Standalone PioSOLVER script importer & CPU benchmark harness.
+//!
+//! Drives GTOpen's EXACT production CPU solver (`Spot::new_with_lines`,
+//! `TreeBuilder`, `Solver::run`) from a Pio script containing `set_board`,
+//! `set_eff_stack`, `set_pot`, `set_rake`, `set_isomorphism`, `set_range`,
+//! and exact `add_line` commands.
+//!
+//! GPU is explicitly disabled (compile-time CPU-only build; no `gpu` feature).
+//!
+//! Usage:
+//!   cargo run --release --example pio_bench -- <script.txt> [options]
+//!
+//! Options:
+//!   --threads N          Rayon thread count (default: all logical CPUs)
+//!   --storage f32|i16    Arena storage (default: f32)
+//!   --algo dcfr|cfr+|pcfr+  Algorithm (default: dcfr)
+//!   --iso 0|1            Override script set_isomorphism
+//!   --target-chips X     Target exploitability in chips (default: 0.22)
+//!   --max-iters N        Maximum iterations (default: 1000)
+//!   --check-every N      Check exploitability every N iterations (default: 10)
+//!   --dump-tree PATH     Dump expanded abstract action lines & tree stats
+//!   --out PATH           Write JSON summary of run metrics, EV, MES, root strategy
+//!   --profile            Print per-iteration vs check timing breakdown
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::Write,
+    sync::{atomic::AtomicBool, Arc},
+    time::Instant,
+};
+
+use solver::{
+    card_to_string, combo_from_index,
+    game::Dealt,
+    tree::{Action, LineOp, StreetSizing, KIND_ACTION, KIND_CHANCE, KIND_TERM_FOLD, KIND_TERM_SHOWDOWN},
+    Algorithm, RunOptions, Solver, Spot, SpotConfig, Storage, TreeConfig,
+};
+
+#[derive(Default)]
+struct PioScript {
+    board: Option<String>,
+    eff_stack: Option<f64>,
+    pot: Option<f64>,
+    rake_pct: f64,
+    rake_cap: f64,
+    iso_turn: bool,
+    iso_river: bool,
+    range_oop: Vec<f32>,
+    range_ip: Vec<f32>,
+    add_lines: Vec<Vec<i32>>,
+}
+
+fn parse_pio_script(text: &str) -> Result<PioScript, String> {
+    let mut s = PioScript::default();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(cmd) = parts.next() else {
+            continue;
+        };
+        match cmd {
+            "set_board" => {
+                let b = parts.collect::<Vec<_>>().join("");
+                s.board = Some(b);
+            }
+            "set_eff_stack" => {
+                let v: f64 = parts
+                    .next()
+                    .ok_or("set_eff_stack missing value")?
+                    .parse()
+                    .map_err(|e| format!("bad set_eff_stack: {e}"))?;
+                s.eff_stack = Some(v);
+            }
+            "set_pot" => {
+                // set_pot <oop> <ip> <main>
+                let vals: Result<Vec<f64>, _> = parts.map(|p| p.parse::<f64>()).collect();
+                let vals = vals.map_err(|e| format!("bad set_pot: {e}"))?;
+                if vals.len() != 3 {
+                    return Err(format!("set_pot expected 3 values, got {}", vals.len()));
+                }
+                if vals[0] != 0.0 || vals[1] != 0.0 {
+                    return Err(format!(
+                        "non-zero street contributions in set_pot not yet supported: {vals:?}"
+                    ));
+                }
+                s.pot = Some(vals[2]);
+            }
+            "set_rake" => {
+                let vals: Result<Vec<f64>, _> = parts.map(|p| p.parse::<f64>()).collect();
+                let vals = vals.map_err(|e| format!("bad set_rake: {e}"))?;
+                if vals.len() != 2 {
+                    return Err(format!("set_rake expected 2 values, got {}", vals.len()));
+                }
+                s.rake_pct = vals[0];
+                s.rake_cap = vals[1];
+            }
+            "set_isomorphism" => {
+                let vals: Result<Vec<u8>, _> = parts.map(|p| p.parse::<u8>()).collect();
+                let vals = vals.map_err(|e| format!("bad set_isomorphism: {e}"))?;
+                if vals.len() != 2 {
+                    return Err(format!(
+                        "set_isomorphism expected 2 values, got {}",
+                        vals.len()
+                    ));
+                }
+                s.iso_turn = vals[0] != 0;
+                s.iso_river = vals[1] != 0;
+            }
+            "set_range" => {
+                let pos = parts.next().ok_or("set_range missing OOP/IP")?;
+                let weights: Result<Vec<f32>, _> = parts.map(|p| p.parse::<f32>()).collect();
+                let weights = weights.map_err(|e| format!("bad set_range weight: {e}"))?;
+                if weights.len() != 1326 {
+                    return Err(format!(
+                        "set_range {pos}: expected 1326 weights, got {}",
+                        weights.len()
+                    ));
+                }
+                match pos {
+                    "OOP" => s.range_oop = weights,
+                    "IP" => s.range_ip = weights,
+                    other => return Err(format!("unknown set_range player: {other}")),
+                }
+            }
+            "clear_lines" => {
+                s.add_lines.clear();
+            }
+            "add_line" => {
+                let amts: Result<Vec<i32>, _> = parts.map(|p| p.parse::<i32>()).collect();
+                let amts = amts.map_err(|e| format!("bad add_line amount: {e}"))?;
+                s.add_lines.push(amts);
+            }
+            "build_tree" => {}
+            other => {
+                eprintln!("warning: ignoring unrecognized command {other:?}");
+            }
+        }
+    }
+    Ok(s)
+}
+
+/// Format exact 1326 f32 weights using GTOpen's per-combo syntax (`c1c2:weight`).
+/// Preserves exact IEEE-754 f32 values without rounding.
+fn weights_to_range_string(weights: &[f32]) -> String {
+    let mut parts = Vec::new();
+    for (idx, &w) in weights.iter().enumerate() {
+        if w <= 0.0 {
+            continue;
+        }
+        let (c1, c2) = combo_from_index(idx);
+        let c1s = card_to_string(c1);
+        let c2s = card_to_string(c2);
+        if w == 1.0 {
+            parts.push(format!("{c1s}{c2s}"));
+        } else {
+            parts.push(format!("{c1s}{c2s}:{w}"));
+        }
+    }
+    parts.join(",")
+}
+
+/// Collect unique abstract action lines matching Pio's `show_all_lines` format:
+/// e.g. `r`, `r:0`, `r:0:c`, `r:0:c:c:?:c`, `r:0:b16`, `r:0:b16:f`, `r:0:b16:c`.
+fn collect_abstract_lines(spot: &Spot, node_idx: u32, prefix: &str, out: &mut BTreeSet<String>) {
+    out.insert(prefix.to_string());
+    let node = &spot.tree.nodes[node_idx as usize];
+    match node.kind {
+        KIND_ACTION => {
+            let half = spot.tree.config.starting_pot / 2.0;
+            for i in 0..node.num_children as usize {
+                let act = spot.tree.actions[node.actions_start as usize + i];
+                let child = spot.tree.children[node.children_start as usize + i];
+                let token = match act {
+                    Action::Fold => "f".to_string(),
+                    Action::Check => "c".to_string(),
+                    Action::Call(_) => "c".to_string(),
+                    Action::Bet(amt) | Action::Raise(amt) => {
+                        let opp = 1 - node.player as usize;
+                        // Street base for acting player: own put minus prior street bet
+                        // For flop (street==root_street): street_base = 0; in general,
+                        // cumulative chip contribution beyond root pot/2.
+                        // Calculate exact cumulative chip amount using the child node's put[me]!
+                        let child_node = &spot.tree.nodes[child as usize];
+                        let cum = child_node.put[node.player as usize] - half;
+                        let _ = (amt, opp);
+                        if (cum - cum.round()).abs() < 1e-6 {
+                            format!("b{}", cum.round() as i64)
+                        } else {
+                            format!("b{cum:.2}")
+                        }
+                    }
+                };
+                let next_prefix = format!("{prefix}:{token}");
+                collect_abstract_lines(spot, child, &next_prefix, out);
+            }
+        }
+        KIND_CHANCE => {
+            // Pick first valid non-sentinel child to represent the abstract runout `?`.
+            for slot in 0..52 {
+                let child = spot.tree.children[node.children_start as usize + slot];
+                if child != solver::tree::SENTINEL {
+                    let next_prefix = format!("{prefix}:?");
+                    collect_abstract_lines(spot, child, &next_prefix, out);
+                    break;
+                }
+            }
+        }
+        KIND_TERM_FOLD | KIND_TERM_SHOWDOWN => {}
+        _ => {}
+    }
+}
+
+fn dump_tree_info(spot: &Spot, path: &str) -> Result<(), String> {
+    let mut lines = BTreeSet::new();
+    lines.insert("r".to_string());
+    collect_abstract_lines(spot, 0, "r:0", &mut lines);
+
+    let mut f = fs::File::create(path).map_err(|e| format!("create {path}: {e}"))?;
+    for l in &lines {
+        writeln!(f, "{l}").map_err(|e| format!("write {path}: {e}"))?;
+    }
+
+    let mut n_act = 0usize;
+    let mut n_oop = 0usize;
+    let mut n_ip = 0usize;
+    let mut n_chance = 0usize;
+    let mut n_fold = 0usize;
+    let mut n_sd = 0usize;
+    let mut sample_terminals = Vec::new();
+    let mut first_chance_children = None;
+    for (idx, n) in spot.tree.nodes.iter().enumerate() {
+        match n.kind {
+            KIND_ACTION => {
+                n_act += 1;
+                if n.player == 0 {
+                    n_oop += 1;
+                } else {
+                    n_ip += 1;
+                }
+            }
+            KIND_CHANCE => {
+                n_chance += 1;
+                if first_chance_children.is_none() {
+                    let valid = (0..52)
+                        .filter(|&c| {
+                            spot.tree.children[n.children_start as usize + c]
+                                != solver::tree::SENTINEL
+                        })
+                        .count();
+                    first_chance_children = Some((idx, n.street, valid));
+                }
+            }
+            KIND_TERM_FOLD => {
+                n_fold += 1;
+                if sample_terminals.len() < 4 {
+                    sample_terminals.push(format!(
+                        "FOLD idx={idx} player={} put={:?} t_win={:.4} t_lose={:.4}",
+                        n.player, n.put, n.t_win, n.t_lose
+                    ));
+                }
+            }
+            KIND_TERM_SHOWDOWN => {
+                n_sd += 1;
+                if sample_terminals.len() < 8 {
+                    sample_terminals.push(format!(
+                        "SD idx={idx} put={:?} t_win={:.4} t_lose={:.4} t_tie={:.4}",
+                        n.put, n.t_win, n.t_lose, n.t_tie
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    println!(
+        "tree dump -> {path}: {} abstract lines | total_nodes={} (action={} [oop={n_oop}, ip={n_ip}], chance={n_chance}, fold={n_fold}, showdown={n_sd})",
+        lines.len(),
+        spot.tree.nodes.len(),
+        n_act
+    );
+    if let Some((idx, st, cnt)) = first_chance_children {
+        println!("  first chance node idx={idx} to_street={st} valid_cards={cnt}");
+    }
+    for t in &sample_terminals {
+        println!("  terminal: {t}");
+    }
+    Ok(())
+}
+
+struct CliArgs {
+    script: String,
+    threads: usize,
+    storage: Storage,
+    algo: Algorithm,
+    iso_override: Option<bool>,
+    target_chips: f64,
+    max_iters: u32,
+    check_every: u32,
+    dump_tree: Option<String>,
+    out_json: Option<String>,
+    profile: bool,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        return Err("usage: pio_bench <script.txt> [--threads N] [--storage f32|i16] [--algo dcfr|cfr+|pcfr+] [--iso 0|1] [--target-chips X] [--max-iters N] [--check-every N] [--dump-tree PATH] [--out PATH] [--profile]".into());
+    }
+    let script = args[1].clone();
+    let default_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let mut threads = default_threads;
+    let mut storage = Storage::F32;
+    let mut algo = Algorithm::Dcfr;
+    let mut iso_override = None;
+    let mut target_chips = 0.22;
+    let mut max_iters = 1000u32;
+    let mut check_every = 10u32;
+    let mut dump_tree = None;
+    let mut out_json = None;
+    let mut profile = false;
+
+    let mut i = 2;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {a}"))
+        };
+        match a {
+            "--threads" => threads = next(&mut i)?.parse().map_err(|e| format!("bad --threads: {e}"))?,
+            "--storage" => {
+                storage = match next(&mut i)?.as_str() {
+                    "f32" => Storage::F32,
+                    "i16" | "compressed" => Storage::Compressed,
+                    other => return Err(format!("bad --storage: {other}")),
+                };
+            }
+            "--algo" => algo = Algorithm::parse(&next(&mut i)?)?,
+            "--iso" => {
+                iso_override = Some(match next(&mut i)?.as_str() {
+                    "0" | "false" | "off" => false,
+                    "1" | "true" | "on" => true,
+                    other => return Err(format!("bad --iso: {other}")),
+                });
+            }
+            "--target-chips" => {
+                target_chips = next(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("bad --target-chips: {e}"))?
+            }
+            "--max-iters" => {
+                max_iters = next(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("bad --max-iters: {e}"))?
+            }
+            "--check-every" => {
+                check_every = next(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("bad --check-every: {e}"))?
+            }
+            "--dump-tree" => dump_tree = Some(next(&mut i)?),
+            "--out" => out_json = Some(next(&mut i)?),
+            "--profile" => profile = true,
+            other => return Err(format!("unknown arg: {other}")),
+        }
+        i += 1;
+    }
+
+    Ok(CliArgs {
+        script,
+        threads,
+        storage,
+        algo,
+        iso_override,
+        target_chips,
+        max_iters,
+        check_every,
+        dump_tree,
+        out_json,
+        profile,
+    })
+}
+
+fn main() -> Result<(), String> {
+    let args = parse_args()?;
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(args.threads)
+        .build_global()
+        .map_err(|e| format!("rayon init: {e}"))?;
+
+    let gpu_compiled = cfg!(feature = "gpu");
+    if gpu_compiled {
+        return Err("pio_bench must be built without --features gpu for CPU benchmarking".into());
+    }
+    println!(
+        "pio_bench: gpu=OFF threads={} storage={:?} algo={} target_chips={} max_iters={} check_every={}",
+        rayon::current_num_threads(),
+        args.storage,
+        args.algo.name(),
+        args.target_chips,
+        args.max_iters,
+        args.check_every
+    );
+
+    let text = fs::read_to_string(&args.script).map_err(|e| format!("read {}: {e}", args.script))?;
+    let pio = parse_pio_script(&text)?;
+    let board = pio.board.ok_or("missing set_board")?;
+    let pot = pio.pot.ok_or("missing set_pot")?;
+    let stack = pio.eff_stack.ok_or("missing set_eff_stack")?;
+    if pio.range_oop.len() != 1326 || pio.range_ip.len() != 1326 {
+        return Err("missing set_range OOP or IP".into());
+    }
+    let use_iso = args.iso_override.unwrap_or(pio.iso_turn);
+
+    let config = SpotConfig {
+        board: board.clone(),
+        range_oop: weights_to_range_string(&pio.range_oop),
+        range_ip: weights_to_range_string(&pio.range_ip),
+        tree: TreeConfig {
+            starting_pot: pot,
+            effective_stack: stack,
+            rake_pct: pio.rake_pct,
+            rake_cap: pio.rake_cap,
+            oop: [StreetSizing::default(), StreetSizing::default(), StreetSizing::default()],
+            ip: [StreetSizing::default(), StreetSizing::default(), StreetSizing::default()],
+            allin_threshold: 1.0,
+            add_allin: false,
+            max_raises: 100,
+            carry_aggressor_through_checks: Some(false),
+            icm: None,
+        },
+    };
+    let line_ops: Vec<LineOp> = pio.add_lines.iter().cloned().map(LineOp::Add).collect();
+
+    let t_build = Instant::now();
+    let spot = Arc::new(Spot::new_with_lines(config, &line_ops, None)?);
+    let build_secs = t_build.elapsed().as_secs_f64();
+
+    let t_alloc = Instant::now();
+    let mut solver = Solver::with_storage(spot.clone(), args.storage);
+    solver.algo = args.algo;
+    solver.use_isomorphism = use_iso;
+    let alloc_secs = t_alloc.elapsed().as_secs_f64();
+
+    let pair_mass = solver.pair_weight_sum();
+    let oop_mass: f64 = spot.weights[0].iter().map(|&w| w as f64).sum();
+    let ip_mass: f64 = spot.weights[1].iter().map(|&w| w as f64).sum();
+
+    println!(
+        "built in {build_secs:.4}s (alloc {alloc_secs:.4}s): board={board} pot={pot} stack={stack} rake={} cap={} iso={} (script turn={} river={}, suit_perms={})",
+        pio.rake_pct,
+        pio.rake_cap,
+        use_iso,
+        pio.iso_turn,
+        pio.iso_river,
+        spot.suit_perms.len()
+    );
+    println!(
+        "  hands: OOP={} (mass {oop_mass:.6}), IP={} (mass {ip_mass:.6}), compatible_pair_mass={pair_mass:.6}",
+        spot.hands[0].len(),
+        spot.hands[1].len()
+    );
+    println!(
+        "  tree: nodes={} action_nodes={} tree_bytes={:.2} MB arena_bytes={:.2} MB lines={}",
+        spot.tree.nodes.len(),
+        spot.num_action_nodes(),
+        spot.tree.bytes() as f64 / 1e6,
+        solver.arena_bytes() as f64 / 1e6,
+        line_ops.len()
+    );
+
+    if let Some(ref dump_path) = args.dump_tree {
+        dump_tree_info(&spot, dump_path)?;
+    }
+
+    let target_pct = args.target_chips / pot * 100.0;
+    let mut iter_secs_total = 0.0f64;
+    let mut check_secs_total = 0.0f64;
+    let mut checks = 0u32;
+    let mut last_exploit_chips = f64::NAN;
+    let mut last_exploit_pct = f64::NAN;
+
+    let t_solve = Instant::now();
+    if args.profile {
+        while solver.iteration < args.max_iters {
+            let ti = Instant::now();
+            solver.iterate();
+            iter_secs_total += ti.elapsed().as_secs_f64();
+
+            let check = solver.iteration.is_multiple_of(args.check_every.max(1))
+                || solver.iteration >= args.max_iters;
+            if check {
+                let tc = Instant::now();
+                let e = solver.exploitability();
+                let dt_c = tc.elapsed().as_secs_f64();
+                check_secs_total += dt_c;
+                checks += 1;
+                last_exploit_chips = e;
+                last_exploit_pct = e / pot * 100.0;
+                println!(
+                    "iter {:5}  exploit {:8.5} chips ({:.4}% pot)  [total {:.3}s | check {:.3}s]",
+                    solver.iteration,
+                    e,
+                    last_exploit_pct,
+                    t_solve.elapsed().as_secs_f64(),
+                    dt_c
+                );
+                if e <= args.target_chips {
+                    break;
+                }
+            }
+        }
+    } else {
+        let stop = AtomicBool::new(false);
+        let run_opts = RunOptions {
+            max_iterations: args.max_iters,
+            target_exploit_pct: target_pct,
+            check_every: args.check_every,
+        };
+        let p = solver.run(&run_opts, &stop, |p| {
+            println!(
+                "iter {:5}  exploit {:8.5} chips ({:.4}% pot)  [{:.3}s]",
+                p.iteration, p.exploit_chips, p.exploit_pct_pot, p.elapsed_secs
+            );
+        });
+        last_exploit_chips = p.exploit_chips;
+        last_exploit_pct = p.exploit_pct_pot;
+    }
+    let solve_secs = t_solve.elapsed().as_secs_f64();
+
+    // Final exact evaluation using the same average strategy
+    solver.ensure_symmetric();
+    let half_pot = pot / 2.0;
+    let denom = solver.pair_weight_sum();
+    let mut ev_net = [0f64; 2];
+    let mut br_net = [0f64; 2];
+    for p in 0..2 {
+        let cfv_avg = solver.traverse_avg(0, p, &spot.weights[1 - p], Dealt::default());
+        ev_net[p] = spot.weights[p]
+            .iter()
+            .zip(cfv_avg.iter())
+            .map(|(&w, &v)| w as f64 * v as f64)
+            .sum::<f64>()
+            / denom;
+        let cfv_br = solver.traverse_br(0, p, &spot.weights[1 - p], Dealt::default());
+        br_net[p] = spot.weights[p]
+            .iter()
+            .zip(cfv_br.iter())
+            .map(|(&w, &v)| w as f64 * v as f64)
+            .sum::<f64>()
+            / denom;
+    }
+    let ev_pot = [half_pot + ev_net[0], half_pot + ev_net[1]];
+    let mes_pot = [half_pot + br_net[0], half_pot + br_net[1]];
+    let br_gain = [br_net[0] - ev_net[0], br_net[1] - ev_net[1]];
+    let final_exploit = (br_gain[0] + br_gain[1]) / 2.0;
+
+    // Root action frequencies (weighted by OOP reach * valid)
+    let root_node = &spot.tree.nodes[0];
+    let view = solver.node_view(&[]).map_err(|e| format!("node_view: {e}"))?;
+    let root_actions: Vec<String> = (0..root_node.num_children as usize)
+        .map(|i| {
+            let act = spot.tree.actions[root_node.actions_start as usize + i];
+            let child = spot.tree.children[root_node.children_start as usize + i];
+            match act {
+                Action::Fold => "f".to_string(),
+                Action::Check => "c".to_string(),
+                Action::Call(_) => "c".to_string(),
+                Action::Bet(_) | Action::Raise(_) => {
+                    let cum = spot.tree.nodes[child as usize].put[0] - half_pot;
+                    if (cum - cum.round()).abs() < 1e-6 {
+                        format!("b{}", cum.round() as i64)
+                    } else {
+                        format!("b{cum:.2}")
+                    }
+                }
+            }
+        })
+        .collect();
+    let mut root_freq = vec![0f64; root_node.num_children as usize];
+    let mut total_w = 0f64;
+    for h in &view.players[0].hands {
+        let w = h.reach as f64 * h.valid as f64;
+        total_w += w;
+        if let Some(ref strat) = h.strategy {
+            for (k, &p) in strat.iter().enumerate() {
+                if k < root_freq.len() {
+                    root_freq[k] += w * p as f64;
+                }
+            }
+        }
+    }
+    if total_w > 0.0 {
+        for x in &mut root_freq {
+            *x /= total_w;
+        }
+    }
+
+    println!(
+        "done: iter={} solve={solve_secs:.4}s exploit={final_exploit:.5} chips ({:.4}% pot) | EV OOP={:.4} (MES {:.4}) IP={:.4} (MES {:.4}) | sum={:.4}",
+        solver.iteration,
+        final_exploit / pot * 100.0,
+        ev_pot[0],
+        mes_pot[0],
+        ev_pot[1],
+        mes_pot[1],
+        ev_pot[0] + ev_pot[1]
+    );
+    if args.profile {
+        println!(
+            "profile: iter_total={iter_secs_total:.4}s ({:.2} ms/iter) check_total={check_secs_total:.4}s ({checks} checks, {:.2} ms/check)",
+            if solver.iteration > 0 { iter_secs_total * 1000.0 / solver.iteration as f64 } else { 0.0 },
+            if checks > 0 { check_secs_total * 1000.0 / checks as f64 } else { 0.0 },
+        );
+    }
+    println!(
+        "root_actions={:?} root_freq={:?}",
+        root_actions,
+        root_freq
+            .iter()
+            .map(|x| format!("{:.4}", x))
+            .collect::<Vec<_>>()
+    );
+
+    if let Some(ref out_path) = args.out_json {
+        let summary = serde_json::json!({
+            "script": args.script,
+            "gpu": false,
+            "threads": rayon::current_num_threads(),
+            "storage": format!("{:?}", args.storage),
+            "algo": args.algo.name(),
+            "use_isomorphism": use_iso,
+            "suit_perms": spot.suit_perms.len(),
+            "board": board,
+            "pot": pot,
+            "effective_stack": stack,
+            "rake_pct": pio.rake_pct,
+            "rake_cap": pio.rake_cap,
+            "hands_oop": spot.hands[0].len(),
+            "hands_ip": spot.hands[1].len(),
+            "mass_oop": oop_mass,
+            "mass_ip": ip_mass,
+            "compatible_pair_mass": pair_mass,
+            "nodes": spot.tree.nodes.len(),
+            "action_nodes": spot.num_action_nodes(),
+            "tree_bytes": spot.tree.bytes(),
+            "arena_bytes": solver.arena_bytes(),
+            "build_secs": build_secs,
+            "alloc_secs": alloc_secs,
+            "solve_secs": solve_secs,
+            "iterations": solver.iteration,
+            "iter_secs_total": if args.profile { Some(iter_secs_total) } else { None },
+            "check_secs_total": if args.profile { Some(check_secs_total) } else { None },
+            "checks": if args.profile { Some(checks) } else { None },
+            "last_exploit_chips_during_run": last_exploit_chips,
+            "last_exploit_pct_during_run": last_exploit_pct,
+            "final_exploit_chips": final_exploit,
+            "final_exploit_pct_pot": final_exploit / pot * 100.0,
+            "ev_oop": ev_pot[0],
+            "ev_ip": ev_pot[1],
+            "ev_sum": ev_pot[0] + ev_pot[1],
+            "mes_oop": mes_pot[0],
+            "mes_ip": mes_pot[1],
+            "br_gain_oop": br_gain[0],
+            "br_gain_ip": br_gain[1],
+            "root_actions": root_actions,
+            "root_freq": root_freq,
+        });
+        fs::write(out_path, serde_json::to_string_pretty(&summary).unwrap())
+            .map_err(|e| format!("write {out_path}: {e}"))?;
+        println!("wrote summary -> {out_path}");
+    }
+
+    Ok(())
+}
