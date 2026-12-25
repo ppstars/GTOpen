@@ -152,6 +152,7 @@ export function buildBatchRequest({
   maxSeconds = 3000,
   skipExisting = true,
   spot,
+  simplify = null,
 }) {
   if (!spot || typeof spot !== 'object') {
     throw new Error('Configure the Postflop Setup form first');
@@ -208,5 +209,6 @@ export function buildBatchRequest({
     target_exploit_pct: target,
     max_seconds: maxSec,
     skip_existing: Boolean(skipExisting),
+    ...(simplify ? { simplify } : {}),
   };
 }

@@ -80,6 +80,20 @@ pub struct BatchStatus {
     pub elapsed_secs: f64,
     pub error: String,
     pub items: Vec<BatchFlopItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplify_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplify_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplify_candidate_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplify_candidate_total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplify_selected_menu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplify_timing: Option<crate::simplify_job::SimplifyTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplify_temp_dir: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -110,6 +124,8 @@ pub struct BatchStartRequest {
     pub max_seconds: Option<f64>,
     #[serde(default = "default_true")]
     pub skip_existing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplify: Option<crate::simplify_job::SimplifyRequest>,
 }
 
 fn default_batch_name() -> String {
@@ -224,6 +240,8 @@ pub struct SavedBatchTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_iterations: Option<u32>,
     pub skip_existing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simplify: Option<crate::simplify_job::SimplifyRequest>,
     pub saved_at: u64,
 }
 
@@ -289,6 +307,7 @@ fn task_from_request(
         max_seconds: req.max_seconds,
         max_iterations: req.max_iterations,
         skip_existing: req.skip_existing,
+        simplify: req.simplify.clone(),
         saved_at: unix_now(),
     }
 }
@@ -610,6 +629,7 @@ pub async fn list_tasks() -> Json<Vec<SavedBatchTaskSummary>> {
             max_iterations: task.max_iterations,
             max_seconds: task.max_seconds,
             skip_existing: task.skip_existing,
+            simplify: task.simplify.clone(),
         };
         let weighted = resolve_flops(&probe_req).unwrap_or_default();
         let existing = count_existing_outputs(std::path::Path::new(&task.output_dir), &weighted, mode);
@@ -666,6 +686,7 @@ pub async fn load_task(
         max_iterations: task.max_iterations,
         max_seconds: task.max_seconds,
         skip_existing: task.skip_existing,
+        simplify: task.simplify.clone(),
     };
     let weighted = resolve_flops(&probe_req).unwrap_or_default();
     let existing = count_existing_outputs(std::path::Path::new(&task.output_dir), &weighted, mode);
@@ -783,15 +804,33 @@ pub async fn start(
             "a postflop solve is currently running; stop it before starting a batch".into(),
         ));
     }
+    if state.simplify.running() {
+        return Err((
+            StatusCode::CONFLICT,
+            "a simplification solve is currently running; stop it before starting a batch".into(),
+        ));
+    }
 
-    check_batch_dir_consistency(&out_dir, &req.spot)?;
+    if let Some(ref sreq) = req.simplify {
+        let fp = crate::batch_simplify::compute_fingerprint(
+            &req.spot,
+            sreq,
+            &weighted_flops,
+            req.target_exploit_pct,
+            mode,
+        );
+        crate::batch_simplify::check_dir_conflict(&out_dir, &fp, sreq.target)
+            .map_err(|e| (StatusCode::CONFLICT, e))?;
+    } else {
+        check_batch_dir_consistency(&out_dir, &req.spot)?;
+    }
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| bad_request(format!("cannot create output directory {}: {e}", out_dir.display())))?;
     write_weights_file(&out_dir, &weighted_flops).map_err(bad_request)?;
     let saved_task = task_from_request(&req, &out_dir, mode, &weighted_flops);
     let _ = persist_batch_task(&saved_task, &out_dir);
 
-    let flops: Vec<String> = weighted_flops.into_iter().map(|(f, _)| f).collect();
+    let flops: Vec<String> = weighted_flops.iter().map(|(f, _)| f.clone()).collect();
     let out_dir_str = out_dir.to_string_lossy().to_string();
     let total = flops.len();
 
@@ -828,6 +867,7 @@ pub async fn start(
                     ..Default::default()
                 })
                 .collect(),
+            ..Default::default()
         };
     }
 
@@ -841,21 +881,48 @@ pub async fn start(
     let max_seconds = req.max_seconds;
     let skip_existing = req.skip_existing;
 
-    std::thread::spawn(move || {
-        run_batch_worker(
-            batch_status,
-            started_at,
-            stop,
-            spot,
-            flops,
-            out_dir,
-            mode,
+    if let Some(sreq) = req.simplify.clone() {
+        let fp = crate::batch_simplify::compute_fingerprint(
+            &spot,
+            &sreq,
+            &weighted_flops,
             target,
-            max_iters,
-            max_seconds,
-            skip_existing,
+            mode,
         );
-    });
+        std::thread::spawn(move || {
+            crate::batch_simplify::run_batch_simplify_worker(
+                batch_status,
+                started_at,
+                stop,
+                spot,
+                sreq,
+                weighted_flops,
+                out_dir,
+                mode,
+                target,
+                max_iters,
+                max_seconds,
+                skip_existing,
+                fp,
+            );
+        });
+    } else {
+        std::thread::spawn(move || {
+            run_batch_worker(
+                batch_status,
+                started_at,
+                stop,
+                spot,
+                flops,
+                out_dir,
+                mode,
+                target,
+                max_iters,
+                max_seconds,
+                skip_existing,
+            );
+        });
+    }
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -887,9 +954,9 @@ pub async fn stop(State(state): State<Arc<AppState>>) -> Json<serde_json::Value>
     Json(serde_json::json!({ "ok": true }))
 }
 
-struct RunningGuard {
-    status: Arc<Mutex<BatchStatus>>,
-    started_at: Arc<Mutex<Option<Instant>>>,
+pub(crate) struct RunningGuard {
+    pub(crate) status: Arc<Mutex<BatchStatus>>,
+    pub(crate) started_at: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Drop for RunningGuard {

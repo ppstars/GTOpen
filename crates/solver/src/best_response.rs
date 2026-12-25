@@ -94,6 +94,170 @@ impl Solver {
         out
     }
 
+    /// Counterfactual values for player `p` when `p` plays a best response
+    /// restricted to the allowed child action bitmask at each of `p`'s decision
+    /// nodes, while the opponent plays the current average strategy.
+    ///
+    /// `allowed_masks` is indexed by `node_idx`. For nodes where `node.player == p`,
+    /// bit `a` permits child action index `a`.
+    pub fn traverse_br_masked(
+        &self,
+        node_idx: u32,
+        p: usize,
+        reach_o: &[f32],
+        dealt: Dealt,
+        allowed_masks: &[u64],
+    ) -> Vec<f32> {
+        let mut out = vec![0f32; self.spot.hands[p].len()];
+        self.br_masked_into(node_idx, p, reach_o, dealt, allowed_masks, &mut out);
+        out
+    }
+
+    /// Restricted best-response traversal for player `p` over `allowed_masks`.
+    /// Read-only: never modifies regrets, strategy arenas, or iteration state.
+    #[allow(clippy::too_many_arguments)]
+    fn br_masked_into(
+        &self,
+        node_idx: u32,
+        p: usize,
+        reach_o: &[f32],
+        dealt: Dealt,
+        allowed_masks: &[u64],
+        out: &mut [f32],
+    ) {
+        if reach_o.iter().all(|&r| r <= 0.0) {
+            return;
+        }
+        let node = &self.spot.tree.nodes[node_idx as usize];
+        let spot = &*self.spot;
+        let nh = spot.hands[p].len();
+        match node.kind {
+            KIND_TERM_FOLD => {
+                let amount = spot.fold_payoff(node_idx, node, p);
+                fold_cfv(
+                    &spot.hands[p],
+                    &spot.hands[1 - p],
+                    reach_o,
+                    &spot.same_combo[p],
+                    amount,
+                    out,
+                );
+            }
+            KIND_TERM_SHOWDOWN => {
+                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(node_idx, node, p);
+                showdown_cfv(
+                    spot.river.get(&dealt),
+                    p,
+                    &spot.hands[p],
+                    &spot.hands[1 - p],
+                    reach_o,
+                    &spot.same_combo[p],
+                    t_win,
+                    t_lose,
+                    t_tie,
+                    out,
+                );
+            }
+            KIND_CHANCE => {
+                let reach_p_dummy = Buf::filled(nh, 1.0);
+                self.chance_node(
+                    node,
+                    p,
+                    &reach_p_dummy,
+                    reach_o,
+                    dealt,
+                    out,
+                    |s, c, _rp, ro, d, o| s.br_masked_into(c, p, ro, d, allowed_masks, o),
+                );
+            }
+            KIND_ACTION => {
+                let na = node.num_children as usize;
+                if node.player as usize == p {
+                    debug_assert!(na <= 64, "action mask supports up to 64 actions");
+                    let mask = allowed_masks.get(node_idx as usize).copied().unwrap_or(0);
+                    let mut vals = Buf::for_overwrite(nh);
+                    let mut first = true;
+                    for a in 0..na {
+                        if ((mask >> a) & 1) == 0 {
+                            continue;
+                        }
+                        let child = spot.tree.children[node.children_start as usize + a];
+                        vals.fill(0.0);
+                        self.br_masked_into(child, p, reach_o, dealt, allowed_masks, &mut vals);
+                        if first {
+                            out.copy_from_slice(&vals);
+                            first = false;
+                        } else {
+                            for i in 0..nh {
+                                if vals[i] > out[i] {
+                                    out[i] = vals[i];
+                                }
+                            }
+                        }
+                    }
+                    debug_assert!(!first, "node {node_idx} has empty allowed action mask");
+                } else {
+                    let o_pl = 1 - p;
+                    let nh_o = spot.hands[o_pl].len();
+                    let mut sigma = Buf::for_overwrite(na * nh_o);
+                    self.average_strategy_view(node_idx, node, &mut sigma, false);
+                    let mut reach_buf = Buf::for_overwrite(nh_o);
+                    let mut vals = Buf::for_overwrite(nh);
+                    for a in 0..na {
+                        let sig = &sigma[a * nh_o..(a + 1) * nh_o];
+                        for j in 0..nh_o {
+                            reach_buf[j] = reach_o[j] * sig[j];
+                        }
+                        let child = spot.tree.children[node.children_start as usize + a];
+                        vals.fill(0.0);
+                        self.br_masked_into(child, p, &reach_buf, dealt, allowed_masks, &mut vals);
+                        for i in 0..nh {
+                            out[i] += vals[i];
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Root EV of player `p`'s restricted best response against the opponent's
+    /// frozen average strategy, normalized over valid card-non-overlapping hand pairs.
+    ///
+    /// Note: counterfactual values already include opponent reach, so we only
+    /// weight by `spot.weights[p]` and divide by `pair_weight_sum()`.
+    pub fn rbr_ev(&self, p: usize, allowed_masks: &[u64]) -> f64 {
+        let spot = &*self.spot;
+        let denom = self.pair_weight_sum();
+        if denom <= 0.0 {
+            return f64::NAN;
+        }
+        let cfv = self.traverse_br_masked(0, p, &spot.weights[1 - p], Dealt::default(), allowed_masks);
+        spot.weights[p]
+            .iter()
+            .zip(cfv.iter())
+            .map(|(&w, &v)| w as f64 * v as f64)
+            .sum::<f64>()
+            / denom
+    }
+
+    /// Root EV of player `p` when both players play the current average strategy,
+    /// normalized identically to `exploitability()` and `rbr_ev()`.
+    pub fn avg_root_ev(&self, p: usize) -> f64 {
+        let spot = &*self.spot;
+        let denom = self.pair_weight_sum();
+        if denom <= 0.0 {
+            return f64::NAN;
+        }
+        let cfv = self.traverse_avg(0, p, &spot.weights[1 - p], Dealt::default());
+        spot.weights[p]
+            .iter()
+            .zip(cfv.iter())
+            .map(|(&w, &v)| w as f64 * v as f64)
+            .sum::<f64>()
+            / denom
+    }
+
     /// Best-response traversal writing into `out` (must be zeroed on entry).
     /// With `rec`, the action each hand picks at each of `p`'s free decision
     /// nodes is written down.

@@ -31,6 +31,9 @@ import {
   createEditLinesModal, canonicalLinesFingerprint, formatEditLinesSummary,
   removeInvalidModifications, cloneLines,
 } from './edit_lines.js';
+import {
+  DEFAULT_KEEP, computeMenuStats, rootStreetFromBoard, stageLabel, formatSecs, formatSimplifySummary,
+} from './simplify.js';
 
 const $ = id => document.getElementById(id);
 initTooltips();
@@ -48,6 +51,21 @@ const positionsReady = versionInfo.then(info => {
 const serverLevel = versionInfo.then(info => info?.server_level ?? 0);
 let serverShares = false;
 serverLevel.then(lv => { serverShares = lv >= SHARE_LEVEL; });
+const SIMPLIFY_LEVEL = 28;
+let serverSimplifies = false;
+const simplifyState = {
+  target: 'off', // 'off' | 'oop' | 'ip'
+  keep: [...DEFAULT_KEEP],
+  running: false,
+  stopping: false,
+  activePruned: false,
+  pollTimer: null,
+  lastStatus: null,
+};
+serverLevel.then(lv => {
+  serverSimplifies = lv >= SIMPLIFY_LEVEL;
+  if (typeof syncSimplifyUi === 'function') syncSimplifyUi();
+});
 initShare({
   els: {
     item: $('share-item'), label: $('share-label'), light: $('share-light'), note: $('share-note'),
@@ -180,6 +198,7 @@ function syncPositionNames() {
     const text = tabLabel(names, p);
     if (tab && tab.textContent !== text) tab.textContent = text;
   });
+  if (typeof syncSimplifyUi === 'function') syncSimplifyUi();
 }
 
 function setPositionFields(names) {
@@ -243,6 +262,7 @@ function setSetupPlayers(n) {
     ? 'Reports are for two players only for now. Set Players to 2 on the Setup/Solve Postflop page to run one.'
     : REPORT_RUN_TIP;
   try { localStorage.setItem('gtopen-setup-players', String(setupPlayers)); } catch { /* storage off */ }
+  if (typeof syncSimplifyUi === 'function') syncSimplifyUi();
 }
 $('seg-players').addEventListener('click', e => {
   const b = e.target.closest('button');
@@ -461,6 +481,7 @@ async function applySpotToSetup(spot, { ranges = true } = {}) {
   }
   syncEditLinesUi();
   scheduleLineValidation();
+  if (typeof syncSimplifyUi === 'function') syncSimplifyUi();
   refreshSession();
 }
 
@@ -1320,19 +1341,21 @@ $('btn-build').addEventListener('click', () => { buildTree({ trigger: 'build-but
 /** SOLVE: rebuild first when SETUP no longer describes the tree, then run.
  *  buildTree carries the only discard confirms (running/unsaved/locks); an
  *  edited field alone never raises a modal — the run line shows it. */
-async function startSolve() {
+async function startSolve(isResolve = false) {
   if (!await commitRange()) return;
-  if (state.running || state.building) return;
-  // SETUP is the source of truth: board clicks and range/stakes/size edits
-  // touch no build state, so after build-A-then-edit-to-B a bare solve would
-  // silently study A while the UI shows B. Mirror the Preflop Lab: when the
-  // SETUP fingerprint no longer matches the built tree (or nothing is built),
-  // SOLVE rebuilds first — buildTree carries the discard confirms — and a
-  // refused or failed build aborts the solve.
+  if (state.running || state.building || simplifyState.running) return;
+  if (!isResolve && setupPlayers === 2 && simplifyState.target !== 'off') {
+    await startSimplifySolve();
+    return;
+  }
+  // If continuing an already-loaded pruned simplified session via RE-SOLVE,
+  // bypass SETUP drift rebuild so the pruned tree continues directly.
+  const continuePruned = isResolve && state.built && simplifyState.activePruned;
   const cur = currentSpotRequest({ quiet: true });
-  if (!state.built || !cur || spotFingerprint(cur) !== state.builtFingerprint) {
+  if (!continuePruned && (!state.built || !cur || spotFingerprint(cur) !== state.builtFingerprint)) {
     if (!await buildTree({ trigger: 'solve-auto' })) return;
   }
+  if (!continuePruned) simplifyState.activePruned = false;
   try {
     await api.solve({
       max_iterations: 1000000,
@@ -1355,9 +1378,17 @@ async function startSolve() {
     reportError(e, startSolve);
   }
 }
-$('btn-solve').addEventListener('click', startSolve);
+$('btn-solve').addEventListener('click', () => startSolve(false));
 
 $('btn-stop').addEventListener('click', async () => {
+  if (simplifyState.running) {
+    if (simplifyState.stopping) return;
+    simplifyState.stopping = true;
+    $('status-text').textContent = 'stopping simplification…';
+    try { await api.simplifyStop(); } catch (e) { simplifyState.stopping = false; reportError(e); }
+    pollSimplifyStatus();
+    return;
+  }
   if (state.stopping) return;
   state.stopping = true;
   refreshSession(); // the buttons and the status lines say "stopping" at once
@@ -1369,7 +1400,7 @@ $('btn-stop').addEventListener('click', async () => {
 
 // Header solve controls — solve/stop/monitor from any screen, so Browse is the
 // operational home and re-solving (e.g. after a node lock) never needs a tab switch.
-$('btn-solve-top').addEventListener('click', startSolve);
+$('btn-solve-top').addEventListener('click', () => startSolve(true));
 $('btn-stop-top').addEventListener('click', () => $('btn-stop').click());
 let firstPoll = true;
 /** The last solve error put in the error bar (a three-player solve that
@@ -2077,9 +2108,12 @@ function renderBatchStatus(st) {
   const elapsed = formatDuration(st.elapsed_secs || 0);
   const eta = st.running ? formatEta(st.elapsed_secs || 0, st.done - (st.skipped || 0), st.total - (st.skipped || 0)) : '';
   const engTag = st.current_engine ? ` · ${st.current_engine.toUpperCase()}` : '';
+  const simpTag = st.simplify_stage
+    ? ` [${stageLabel(st.simplify_stage)}${st.simplify_target ? ` · ${st.simplify_target}` : ''}${st.simplify_selected_menu ? ` · ${st.simplify_selected_menu}` : ''}${st.simplify_candidate_total ? ` (${st.simplify_candidate_index || 0}/${st.simplify_candidate_total})` : ''}]`
+    : '';
   const cur = st.running && st.current_flop
-    ? `${st.current_flop} (${st.current_phase}${engTag}${st.current_iter ? ` · it ${st.current_iter} · ${st.current_exploit_pct.toFixed(2)}%` : ''})`
-    : st.current_phase;
+    ? `${st.current_flop} (${st.current_phase}${engTag}${st.current_iter ? ` · it ${st.current_iter} · ${st.current_exploit_pct.toFixed(2)}%` : ''})${simpTag}`
+    : `${st.current_phase}${simpTag}`;
   const parts = [
     `${st.done}/${st.total}`,
     cur,
@@ -2150,6 +2184,7 @@ function buildCurrentBatchRequest() {
     ...(form.lines?.length ? { lines: form.lines } : {}),
     ...(serverKeepsPositions && form.positions ? { positions: form.positions } : {}),
   };
+  const simpReq = currentSimplifyRequest();
   return buildBatchRequest({
     name: $('batch-name')?.value || 'batch',
     subset: $('batch-subset')?.value || 'custom',
@@ -2160,6 +2195,7 @@ function buildCurrentBatchRequest() {
     maxSeconds: +($('batch-timeout')?.value || 3000),
     skipExisting: !!$('batch-skip')?.checked,
     spot,
+    simplify: simpReq,
   });
 }
 
@@ -2254,6 +2290,227 @@ $('btn-batch-stop')?.addEventListener('click', async () => {
 // Resume polling if a batch, save, or load is already running on page reload
 refreshBatchTasks();
 pollBatchStatus();
+
+// ---------------------------------------------------------------------------
+// Single-sided automatic bet sizing simplification controller
+// ---------------------------------------------------------------------------
+function currentSimplifyRequest(overrides = {}) {
+  if (setupPlayers !== 2 || simplifyState.target === 'off') return null;
+  return {
+    target: simplifyState.target,
+    keep: [...simplifyState.keep],
+    allow_temp_add_allin: Boolean(overrides.allow_temp_add_allin),
+    allow_temp_no_donk: Boolean(overrides.allow_temp_no_donk),
+  };
+}
+
+function populateKeepSelect(sel, available, currentVal) {
+  if (!sel) return;
+  sel.innerHTML = '';
+  if (available <= 0) {
+    const opt = document.createElement('option');
+    opt.value = '0';
+    opt.textContent = '0';
+    sel.appendChild(opt);
+    sel.value = '0';
+    sel.disabled = true;
+    return;
+  }
+  sel.disabled = false;
+  for (let k = 1; k <= available; k++) {
+    const opt = document.createElement('option');
+    opt.value = String(k);
+    opt.textContent = String(k);
+    sel.appendChild(opt);
+  }
+  sel.value = String(Math.max(1, Math.min(currentVal, available)));
+}
+
+function syncSimplifyUi() {
+  const pos = positionNames() || [];
+  const oopLabel = (pos[0] || '').trim() ? `OOP · ${pos[0].trim()}` : 'OOP';
+  const ipLabel = (pos[1] || '').trim() ? `IP · ${pos[1].trim()}` : 'IP';
+  const btnOop = $('btn-simplify-oop');
+  const btnIp = $('btn-simplify-ip');
+  if (btnOop) { btnOop.textContent = oopLabel; btnOop.disabled = !serverSimplifies; }
+  if (btnIp) { btnIp.textContent = ipLabel; btnIp.disabled = !serverSimplifies; }
+  $('simplify-old-note')?.classList.toggle('hidden', serverSimplifies || simplifyState.target === 'off');
+
+  document.querySelectorAll('#simplify-target-seg .seg-btn').forEach(btn => {
+    const val = btn.dataset.simplifyTarget;
+    const active = val === simplifyState.target;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+
+  const controls = $('simplify-controls');
+  const activeTarget = simplifyState.target !== 'off' && setupPlayers === 2;
+  if (controls) controls.classList.toggle('hidden', !activeTarget);
+
+  const batchNote = $('batch-simplify-note');
+  if (batchNote) {
+    if (activeTarget) {
+      const targetPos = simplifyState.target === 'oop' ? (pos[0]?.trim() || 'OOP') : (pos[1]?.trim() || 'IP');
+      const subsetVal = $('batch-subset')?.value || 'custom';
+      const countText = subsetVal === 'custom'
+        ? `${parseFlopList($('batch-flops')?.value || '').flops.length || 'N'} flops`
+        : `${subsetVal.replace(/^pio-/, '')} flops`;
+      batchNote.textContent = `All ${countText} in this batch share one ${targetPos} menu.`;
+      batchNote.classList.remove('hidden');
+    } else {
+      batchNote.classList.add('hidden');
+    }
+  }
+
+  if (!activeTarget) return;
+  const rs = rootStreetFromBoard(state.board.join(''));
+  const streets = collectSizes(simplifyState.target);
+  const stats = computeMenuStats(streets, simplifyState.keep, rs);
+  const wraps = ['simplify-keep-flop-wrap', 'simplify-keep-turn-wrap', 'simplify-keep-river-wrap'];
+  const sels = ['simplify-keep-flop', 'simplify-keep-turn', 'simplify-keep-river'];
+  for (let s = 0; s < 3; s++) {
+    $(wraps[s])?.classList.toggle('hidden', s < rs);
+    populateKeepSelect($(sels[s]), stats.available[s], stats.effectiveKeep[s]);
+    if (stats.available[s] > 0) simplifyState.keep[s] = stats.effectiveKeep[s];
+  }
+  const countEl = $('simplify-count');
+  if (countEl) {
+    countEl.textContent = stats.total === 1
+      ? '1 candidate menu · Solves directly without RBR'
+      : `${stats.total} candidate menus · One menu across all runouts`;
+  }
+}
+
+document.querySelectorAll('#simplify-target-seg .seg-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const val = btn.dataset.simplifyTarget;
+    if (val !== 'off' && !serverSimplifies) {
+      toast('Restart GTOpen to enable automatic simplification', true);
+      return;
+    }
+    simplifyState.target = val;
+    syncSimplifyUi();
+  });
+});
+
+['simplify-keep-flop', 'simplify-keep-turn', 'simplify-keep-river'].forEach((id, s) => {
+  $(id)?.addEventListener('change', e => {
+    const v = parseInt(e.target.value, 10);
+    if (Number.isFinite(v) && v >= 0) simplifyState.keep[s] = v;
+    syncSimplifyUi();
+  });
+});
+
+$('sizes-body')?.addEventListener('input', syncSimplifyUi);
+$('batch-subset')?.addEventListener('change', syncSimplifyUi);
+$('batch-flops')?.addEventListener('input', syncSimplifyUi);
+$('board-bar')?.addEventListener('click', () => setTimeout(syncSimplifyUi, 0));
+
+function renderSimplifyStatus(st) {
+  const card = $('simplify-status-card');
+  const titleEl = $('simplify-status-title');
+  const metaEl = $('simplify-status-meta');
+  const rowsEl = $('simplify-status-rows');
+  const noteEl = $('simplify-status-note');
+  if (!card || !st || st.stage === 'idle') return;
+  card.classList.remove('hidden');
+
+  if (st.stage === 'done' && st.selected) {
+    const sum = formatSimplifySummary(st);
+    if (sum) {
+      titleEl.textContent = sum.title;
+      metaEl.textContent = sum.meta;
+      rowsEl.innerHTML = sum.rows.map(r => `<div>${r}</div>`).join('');
+      noteEl.textContent = sum.note;
+    }
+    return;
+  }
+  const cand = st.candidate_total ? ` · candidate ${st.candidate_index || 0}/${st.candidate_total}` : '';
+  const acc = st.current_exploit_pct > 0 ? ` · ${st.current_exploit_pct.toFixed(2)}% pot` : '';
+  const eta = st.eta_secs != null && st.eta_secs > 0 ? ` · ~${formatSecs(st.eta_secs)} left` : '';
+  const eng = st.engine ? ` · ${st.engine.toUpperCase()}` : '';
+  titleEl.textContent = `${stageLabel(st.stage)}${st.position ? ` · ${st.position}` : ''}`;
+  metaEl.textContent = `${st.board || ''}${cand}${acc}${eng} · ${formatSecs(st.elapsed_secs)}${eta}`.replace(/^\s*·\s*/, '');
+  rowsEl.innerHTML = st.error ? `<div class="simplify-warn">${st.error}</div>` : '';
+  noteEl.textContent = st.gpu_note || '';
+}
+
+async function pollSimplifyStatus() {
+  clearTimeout(simplifyState.pollTimer);
+  try {
+    const st = await api.simplifyStatus();
+    simplifyState.lastStatus = st;
+    simplifyState.running = !!st?.running;
+    if (!simplifyState.running) simplifyState.stopping = false;
+    renderSimplifyStatus(st);
+    $('btn-solve')?.classList.toggle('hidden', simplifyState.running);
+    $('btn-stop')?.classList.toggle('hidden', !simplifyState.running);
+    if (simplifyState.running) {
+      $('status-text').textContent = `${stageLabel(st.stage)} · ${st.position || ''}`;
+      simplifyState.pollTimer = setTimeout(pollSimplifyStatus, 450);
+    } else if (st?.stage === 'done') {
+      simplifyState.activePruned = true;
+      await pollStatus();
+      toast(`Simplified ${st.position}: ${st.selected?.display || ''}`);
+    } else if (st?.stage === 'error') {
+      reportError(new Error(st.error || 'Simplification failed'));
+    } else if (st?.stage === 'stopped') {
+      toast('Simplification stopped');
+    }
+  } catch { /* ignore transient poll errors */ }
+}
+
+async function startSimplifySolve() {
+  const spot = currentSpotRequest();
+  if (!spot) return;
+  const targetPct = +($('run-target')?.value || 0.5);
+  const maxSeconds = +($('run-timeout')?.value || 3000);
+  try {
+    let simp = currentSimplifyRequest();
+    let pre = await api.simplifyPreflight({ spot, simplify: simp, target_exploit_pct: targetPct });
+    if (!pre.report.ok) {
+      const blocking = pre.report.issues.filter(i => !i.overridable);
+      if (blocking.length > 0) {
+        reportError(new Error(blocking.map(i => i.message).join(' | ')));
+        return;
+      }
+      const overridable = pre.report.issues.filter(i => i.overridable);
+      const msg = overridable.map(i => `• ${i.message}`).join('\n')
+        + '\n\nApply these temporary settings for this simplification run only? (Your Setup inputs will not be modified.)';
+      if (!confirm(msg)) return;
+      simp = currentSimplifyRequest({
+        allow_temp_add_allin: overridable.some(i => i.kind === 'add_allin_off'),
+        allow_temp_no_donk: overridable.some(i => i.kind === 'donk_enabled'),
+      });
+      pre = await api.simplifyPreflight({ spot, simplify: simp, target_exploit_pct: targetPct });
+      if (!pre.report.ok) {
+        reportError(new Error(pre.report.issues.map(i => i.message).join(' | ')));
+        return;
+      }
+    }
+    clearError();
+    simplifyState.activePruned = false;
+    await api.simplifyStart({
+      spot,
+      simplify: simp,
+      target_exploit_pct: targetPct,
+      max_seconds: maxSeconds,
+    });
+    simplifyState.running = true;
+    toast(`Simplifying ${simp.target.toUpperCase()} (${pre.report.candidate_count} menus)…`);
+    pollSimplifyStatus();
+  } catch (e) {
+    reportError(e);
+  }
+}
+
+syncSimplifyUi();
+api.simplifyStatus().then(st => {
+  if (st && st.stage && st.stage !== 'idle') {
+    renderSimplifyStatus(st);
+    if (st.running) pollSimplifyStatus();
+  }
+}).catch(() => {});
 api.saveStatus().then(st => {
   if (st && st.state === 'saving') {
     $('btn-save').disabled = true;

@@ -125,6 +125,10 @@ export const api = {
   setPositions: positions => req('POST', '/api/spot/positions', { positions }),
   /** Lightweight action-tree preview & validation for Edit Lines (zero arenas). */
   linePreview: body => req('POST', '/api/spot/line_preview', body),
+  simplifyPreflight: body => req('POST', '/api/simplify/preflight', body),
+  simplifyStart: body => req('POST', '/api/simplify/start', body),
+  simplifyStatus: () => req('GET', '/api/simplify/status'),
+  simplifyStop: () => req('POST', '/api/simplify/stop'),
   node: path => req('POST', mw() ? '/api/mw/node' : '/api/node', { path }),
   exploit: (path, exploiter) => req('POST', mw() ? '/api/mw/exploit' : '/api/exploit', { path, exploiter }),
   /** Why a bet (action `target`) gains over the check, hand by hand; `groups`

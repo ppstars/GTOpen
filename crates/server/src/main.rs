@@ -26,6 +26,7 @@ use solver::{
 
 type ApiError = (StatusCode, String);
 
+mod batch_simplify;
 mod batch_solve;
 mod hands;
 mod multiway_api;
@@ -33,6 +34,7 @@ mod rangelab;
 mod report_queue;
 mod save_dispatch;
 mod share;
+mod simplify_job;
 mod sweep;
 mod version;
 mod why;
@@ -55,6 +57,8 @@ mod preflop_stop_tests;
 mod preflop_trust_tests;
 #[cfg(test)]
 mod save_resume_tests;
+#[cfg(test)]
+mod simplify_tests;
 #[cfg(test)]
 mod stop_tests;
 #[cfg(test)]
@@ -153,6 +157,8 @@ struct AppState {
     load_status: Arc<Mutex<save_dispatch::LoadStatus>>,
     /// Sequential Batch Solve Queue (`/api/batch/*`).
     batch: batch_solve::BatchState,
+    /// Single-sided automatic bet sizing simplification (`/api/simplify/*`).
+    simplify: simplify_job::SimplifyState,
 }
 
 /// A report's per-board line summaries (see solver::report), in memory.
@@ -1147,6 +1153,12 @@ async fn start_solve(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SolveRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if state.simplify.running() {
+        return Err((
+            StatusCode::CONFLICT,
+            "a simplification solve is currently running".to_string(),
+        ));
+    }
     let mut session_guard = state.session.lock().unwrap();
     let session = session_guard
         .as_mut()
@@ -6305,6 +6317,7 @@ async fn main() {
         save_status: Arc::new(Mutex::new(save_dispatch::SaveStatus::idle())),
         load_status: Arc::new(Mutex::new(save_dispatch::LoadStatus::idle())),
         batch: Default::default(),
+        simplify: Default::default(),
     });
     share::start(state.clone());
 
@@ -6377,6 +6390,10 @@ async fn main() {
         .route("/api/batch/task/save", post(batch_solve::save_task))
         .route("/api/batch/task/load", post(batch_solve::load_task))
         .route("/api/batch/task/delete", post(batch_solve::delete_task))
+        .route("/api/simplify/preflight", post(simplify_job::preflight))
+        .route("/api/simplify/start", post(simplify_job::start))
+        .route("/api/simplify/status", get(simplify_job::status))
+        .route("/api/simplify/stop", post(simplify_job::stop))
         .route("/api/presets", get(get_presets))
         .route("/api/preflop/spot", post(pf_build))
         .route("/api/preflop/estimate", post(pf_estimate))

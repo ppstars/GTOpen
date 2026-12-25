@@ -188,6 +188,27 @@
           <span id="edit-lines-status" class="edit-lines-status dim"></span>
           <button id="btn-edit-lines-clean" type="button" class="btn ghost xs danger hidden" data-tip="Remove line modifications that no longer match the current global settings.">Remove invalid</button>
         </div>
+        <div class="simplify-box only-2" id="simplify-box">
+          <div class="simplify-head">
+            <span class="simplify-title">Strategy Simplification</span>
+            <div class="seg" role="radiogroup" aria-label="Simplify target player" id="simplify-target-seg">
+              <button type="button" class="seg-btn active" data-simplify-target="off" aria-pressed="true">Off</button>
+              <button type="button" class="seg-btn" data-simplify-target="oop" aria-pressed="false" id="btn-simplify-oop">OOP</button>
+              <button type="button" class="seg-btn" data-simplify-target="ip" aria-pressed="false" id="btn-simplify-ip">IP</button>
+            </div>
+          </div>
+          <div id="simplify-controls" class="simplify-controls hidden">
+            <div class="simplify-keep-row">
+              <span class="dim">Keep sizes</span>
+              <label id="simplify-keep-flop-wrap">Flop <select id="simplify-keep-flop"></select></label>
+              <label id="simplify-keep-turn-wrap">Turn <select id="simplify-keep-turn"></select></label>
+              <label id="simplify-keep-river-wrap">River <select id="simplify-keep-river"></select></label>
+            </div>
+            <div class="simplify-note dim">Legal all-ins are kept separately. Raises and the opponent's bet sizes stay unchanged.</div>
+            <div class="simplify-count mono" id="simplify-count"></div>
+            <div id="simplify-old-note" class="simplify-warn hidden">Restart GTOpen to use automatic bet sizing simplification.</div>
+          </div>
+        </div>
       </section>
       </div>
 
@@ -218,6 +239,12 @@
             <div class="mem-info-row">
               <div id="mem-info" class="mono dim" tabindex="0" data-tip="RAM is the solver's own data in this computer's normal memory. The GPU memory figure is the most a solve could take on the GPU; the real fit is checked when the solve starts, and a spot that does not fit is solved on the CPU instead."></div>
               <button id="btn-gpu-details" type="button" class="btn ghost xs hidden" data-tip="Open the GPU Memory Analysis breakdown for the current 2-player postflop tree.">Details</button>
+            </div>
+            <div id="simplify-status-card" class="simplify-status-card hidden" aria-live="polite">
+              <div class="simplify-status-title" id="simplify-status-title"></div>
+              <div class="simplify-status-meta mono dim" id="simplify-status-meta"></div>
+              <div class="simplify-status-rows" id="simplify-status-rows"></div>
+              <div class="simplify-status-note dim" id="simplify-status-note"></div>
             </div>
           </div>
           <div class="solve-progress" id="panel-progress">
@@ -295,6 +322,7 @@
               </label>
               <div id="batch-flops-hint" class="mono dim"></div>
             </div>
+            <div id="batch-simplify-note" class="simplify-note mono hidden"></div>
             <div class="btn-row">
               <button id="btn-batch-start" type="button" class="btn primary">START BATCH</button>
               <button id="btn-batch-save-task" type="button" class="btn" data-tip="Save current Setup + Batch settings so you can reload and resume later.">SAVE TASK</button>

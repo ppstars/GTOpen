@@ -2,6 +2,11 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.49.0 - 2026-12-26
+
+- **Single-sided bet sizing simplification.** Under Bet sizing (2-player postflop, zero rake, no locks, no ICM, DCFR), choose OOP or IP to automatically pick a fixed non-allin bet menu across all lines and runouts (default Flop 1, Turn 1, River 2 sizes), while keeping legal all-ins, raises, probes, and the opponent's full bet sizes unchanged. Works for single-board solves and weighted Batch Solve subsets, saving normal `.gto` / `.cfr` files that open in Browse and continue with RE-SOLVE.
+- This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
+
 ## 1.48.0 - 2026-12-22
 
 - **Edit Lines for 2-player postflop trees.** Click **Edit Lines** under Bet sizing to walk the action tree and remove individual bet, raise, donk, or all-in sizes at exact lines without changing your global bet sizing or other lines. Removed branches are pruned from the real tree (lowering node counts, RAM, VRAM, and solve time), stay in Browse, Batch Solve, saved `.gto` files, and exported Setup configs, and are re-checked if you change global settings.

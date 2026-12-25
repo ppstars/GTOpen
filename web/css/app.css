@@ -3465,3 +3465,85 @@ table.sr-table tr[data-card]:hover td { background: var(--panel2); }
   background: var(--bg2);
   border-top: 1px solid var(--line);
 }
+
+/* Single-sided automatic bet sizing simplification */
+.simplify-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.simplify-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.simplify-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.simplify-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  background: var(--bg2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.simplify-keep-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.simplify-keep-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.simplify-keep-row select {
+  padding: 2px 6px;
+  min-width: 48px;
+}
+.simplify-note {
+  font-size: 11.5px;
+}
+.simplify-count {
+  font-size: 11.5px;
+  color: var(--accent, #5ec4ff);
+}
+.simplify-warn {
+  font-size: 11.5px;
+  color: #ffb0a8;
+}
+.simplify-status-card {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg2);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.simplify-status-title {
+  font-weight: 600;
+}
+.simplify-status-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+}
+.simplify-status-note {
+  font-size: 11px;
+}
