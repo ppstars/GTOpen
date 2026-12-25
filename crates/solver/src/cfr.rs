@@ -2297,8 +2297,10 @@ mod discount_tests {
     fn the_average_leans_on_later_rounds_except_from_the_river() {
         let kept = |algo, cards| Discounts::for_solve(algo, cards, 9).strat;
         let power = |g: i32| 0.9f64.powi(g) as f32;
-        assert_eq!(kept(Algorithm::Dcfr, 3), power(4));
-        assert_eq!(kept(Algorithm::Dcfr, 4), power(4));
+        // DCFR uses power-of-4-reset gamma_t: at t=9, nearest_pow4=4 -> t_g=5.
+        let dcfr_pow4_9 = (5.0f64 / 6.0f64).powi(3) as f32;
+        assert_eq!(kept(Algorithm::Dcfr, 3), dcfr_pow4_9);
+        assert_eq!(kept(Algorithm::Dcfr, 4), dcfr_pow4_9);
         assert_eq!(kept(Algorithm::Dcfr, 5), power(2));
         for cards in 3..=5 {
             assert_eq!(kept(Algorithm::CfrPlus, cards), power(2));
