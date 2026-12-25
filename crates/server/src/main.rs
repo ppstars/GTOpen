@@ -518,6 +518,9 @@ struct TreeInfo {
     hands_oop: usize,
     hands_ip: usize,
     board: String,
+    /// Detailed read-only GPU & system memory analysis for the build popup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu_memory: Option<solver::gpu_plan::GpuMemoryAnalysis>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -640,6 +643,9 @@ struct SpotRequest {
     /// Labels only: the page shows them in place of OOP / IP. Kept in saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     positions: Option<[String; 2]>,
+    /// Custom per-line tree edits (e.g. removing specific Bet/Raise actions at exact lines).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lines: Vec<solver::tree::LineOp>,
 }
 
 /// Position names as they are kept: trimmed, at most 12 characters each, and
@@ -738,7 +744,7 @@ fn default_max_raises() -> u8 {
     10
 }
 
-fn convert_sizing(streets: &[SizesRequest]) -> Result<[StreetSizing; 3], String> {
+pub(crate) fn convert_sizing(streets: &[SizesRequest]) -> Result<[StreetSizing; 3], String> {
     if streets.len() != 3 {
         return Err("need sizing for exactly 3 streets".to_string());
     }
@@ -813,19 +819,31 @@ fn gpu_budget() -> (u64, bool) {
 }
 
 /// Build the tree-info summary returned to the UI, including the RAM (arena)
-/// and estimated VRAM footprint plus the live GPU budget for this spot.
-fn tree_info(spot: &Spot, arena_mb: f64) -> TreeInfo {
+/// and estimated VRAM footprint plus the live GPU budget and detailed layout
+/// analysis for this spot. Computed once per build/load (never on status polls).
+fn tree_info(
+    spot: &Spot,
+    arena_mb: f64,
+    input: &solver::gpu_plan::GpuAnalysisInput,
+) -> TreeInfo {
     let (gpu_cap_mb, gpu_available) = gpu_budget();
     let vram_mb = spot.vram_estimate_bytes() as f64 / 1e6;
-    // Only a spot that may not fit whole pays for the second plan.
+    let gpu_snap = if gpu_available {
+        solver::gpu_plan::query_gpu_device_snapshot(Some(gpu_cap_mb * 1_000_000))
+    } else {
+        None
+    };
+    #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+    let mut analysis = solver::gpu_plan::analyze_hu_gpu_memory(spot, input, gpu_snap);
     #[cfg(feature = "gpu")]
+    if !gpu_available && !gpu_enabled() {
+        analysis.fallback_reason = Some("GPU disabled (SOLVER_GPU=0)".to_string());
+    }
     let gpu_min_mb = if gpu_available && vram_mb > gpu_cap_mb as f64 {
-        solver::gpu::estimate_low_memory_bytes(spot, true) as f64 / 1e6
+        analysis.minimum_total_bytes as f64 / 1e6
     } else {
         0.0
     };
-    #[cfg(not(feature = "gpu"))]
-    let gpu_min_mb = 0.0;
     TreeInfo {
         nodes: spot.tree.nodes.len(),
         action_nodes: spot.num_action_nodes(),
@@ -837,6 +855,7 @@ fn tree_info(spot: &Spot, arena_mb: f64) -> TreeInfo {
         hands_oop: spot.hands[0].len(),
         hands_ip: spot.hands[1].len(),
         board: spot.config.board.clone(),
+        gpu_memory: Some(analysis),
     }
 }
 
@@ -951,6 +970,65 @@ fn node_budget(cap_mb: f64, config: &SpotConfig, storage: Storage) -> usize {
 /// arenas.
 const TREE_BYTES_PER_NODE: f64 = 100.0;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinePreviewRequest {
+    #[serde(default)]
+    board: String,
+    starting_pot: f64,
+    effective_stack: f64,
+    #[serde(default)]
+    rake_pct: f64,
+    #[serde(default)]
+    rake_cap: f64,
+    #[serde(
+        default = "default_allin_threshold",
+        deserialize_with = "deserialize_allin_threshold"
+    )]
+    allin_threshold: f64,
+    #[serde(default)]
+    add_allin: bool,
+    #[serde(default = "default_max_raises")]
+    max_raises: u8,
+    oop: Vec<SizesRequest>,
+    ip: Vec<SizesRequest>,
+    #[serde(default)]
+    path: Vec<solver::tree::LineStep>,
+    #[serde(default)]
+    lines: Vec<solver::tree::LineOp>,
+}
+
+async fn line_preview(
+    Json(req): Json<LinePreviewRequest>,
+) -> Result<Json<solver::tree::LinePreviewResponse>, ApiError> {
+    let board_trimmed = req.board.trim();
+    let root_street = if board_trimmed.is_empty() {
+        0u8
+    } else {
+        match solver::parse_cards(board_trimmed) {
+            Ok(cards) if (3..=5).contains(&cards.len()) => (cards.len() - 3) as u8,
+            Ok(cards) if cards.len() < 3 => 0u8,
+            _ => return Err(bad_request("invalid board for line preview")),
+        }
+    };
+    let tree_cfg = TreeConfig {
+        starting_pot: req.starting_pot,
+        effective_stack: req.effective_stack,
+        rake_pct: req.rake_pct / 100.0,
+        rake_cap: req.rake_cap,
+        oop: convert_sizing(&req.oop).map_err(bad_request)?,
+        ip: convert_sizing(&req.ip).map_err(bad_request)?,
+        allin_threshold: req.allin_threshold / 100.0,
+        add_allin: req.add_allin,
+        max_raises: req.max_raises,
+        carry_aggressor_through_checks: Some(false),
+        icm: None,
+    };
+    let resp = solver::tree::preview_line_tree(&tree_cfg, root_street, &req.path, &req.lines)
+        .map_err(bad_request)?;
+    Ok(Json(resp))
+}
+
 async fn build_spot(
     State(state): State<Arc<AppState>>,
     Json(mut req): Json<SpotRequest>,
@@ -967,10 +1045,17 @@ async fn build_spot(
     let storage = storage_from_env();
     let cap_mb = mem_cap_mb() + old_arena_credit_mb(&state) + multiway_api::arena_credit_mb();
     let node_cap = node_budget(cap_mb, &config, storage);
-    let spot = tokio::task::spawn_blocking(move || Spot::new_with_limit(config, Some(node_cap)))
-        .await
-        .map_err(|e| bad_request(e.to_string()))?
-        .map_err(bad_request)?;
+    let lines = req.lines.clone();
+    let spot = tokio::task::spawn_blocking(move || {
+        if lines.is_empty() {
+            Spot::new_with_limit(config, Some(node_cap))
+        } else {
+            Spot::new_with_lines(config, &lines, Some(node_cap))
+        }
+    })
+    .await
+    .map_err(|e| bad_request(e.to_string()))?
+    .map_err(bad_request)?;
 
     let arena_mb = spot.arena_bytes_for(storage) as f64 / 1e6;
     let tree_mb = spot.tree_bytes() as f64 / 1e6;
@@ -981,7 +1066,14 @@ async fn build_spot(
         )));
     }
 
-    let info = tree_info(&spot, arena_mb);
+    let spot = Arc::new(spot);
+    let spot_for_info = Arc::clone(&spot);
+    let info = tokio::task::spawn_blocking(move || {
+        let input = solver::gpu_plan::GpuAnalysisInput::for_spot(storage, Algorithm::Dcfr, true);
+        tree_info(&spot_for_info, arena_mb, &input)
+    })
+    .await
+    .map_err(|e| bad_request(e.to_string()))?;
 
     // The new spot is valid and fits: NOW stop any running solve and drop
     // the old session, freeing its arena before the new one is allocated.
@@ -994,7 +1086,7 @@ async fn build_spot(
     .await
     .map_err(|e| bad_request(e.to_string()))?;
 
-    let solver = tokio::task::spawn_blocking(move || Solver::with_storage(Arc::new(spot), storage))
+    let solver = tokio::task::spawn_blocking(move || Solver::with_storage(spot, storage))
         .await
         .map_err(|e| bad_request(e.to_string()))?;
 
@@ -3663,8 +3755,12 @@ fn solve_board(
     // STRICT build (this is a new tree, not a saved one), under the
     // node budget derived from the memory cap.
     let node_cap = node_budget(cap_mb, &cfg, storage);
-    let built = Spot::new_with_limit(cfg, Some(node_cap))
-        .map_err(|e| BoardErr::Failed(format!("{board}: {e}")))?;
+    let built = if sr.lines.is_empty() {
+        Spot::new_with_limit(cfg, Some(node_cap))
+    } else {
+        Spot::new_with_lines(cfg, &sr.lines, Some(node_cap))
+    }
+    .map_err(|e| BoardErr::Failed(format!("{board}: {e}")))?;
     let arena_mb = built.arena_bytes_for(storage) as f64 / 1e6;
     if arena_mb > cap_mb {
         return Err(BoardErr::Failed(format!(
@@ -5979,11 +6075,13 @@ async fn load_solve(
             }
 
             let spot = &solver.spot;
-            let info = tree_info(spot, solver.arena_bytes() as f64 / 1e6);
+            let input = solver::gpu_plan::GpuAnalysisInput::from_solver(&solver);
+            let info = tree_info(spot, solver.arena_bytes() as f64 / 1e6, &input);
             let iteration = solver.iteration;
             let mut spot_request = spot_request_from_config(&spot.config);
             if let Some(req) = spot_request.as_mut() {
                 req.positions = clean_positions(solver.positions.clone());
+                req.lines = spot.lines.clone();
             }
             let session = Session {
                 solver: Arc::new(Mutex::new(solver)),
@@ -6080,6 +6178,7 @@ fn spot_request_from_config(config: &SpotConfig) -> Option<SpotRequest> {
         ip: conv(&t.ip),
         icm: t.icm.clone(),
         positions: None, // names are not part of the config; the caller adds them
+        lines: Vec::new(),
     })
 }
 
@@ -6226,6 +6325,7 @@ async fn main() {
     let app = Router::new()
         .route("/api/version", get(version::get_version))
         .route("/api/spot", post(build_spot))
+        .route("/api/spot/line_preview", post(line_preview))
         .route("/api/spot/positions", post(set_positions))
         .route("/api/solve", post(start_solve))
         .route("/api/stop", post(stop_solve))
@@ -7038,6 +7138,172 @@ mod allin_threshold_tests {
             let (status, response) = post_json(app.clone(), "/api/spot", body.clone()).await;
             assert_eq!(status, StatusCode::OK, "{literal}: {response}");
         }
+    }
+
+    #[tokio::test]
+    async fn gpu_memory_analysis_cached_and_refreshed_across_spot_and_status() {
+        let state = Arc::new(AppState::default());
+        let app = Router::new()
+            .route("/api/spot", post(build_spot))
+            .route("/api/status", get(get_status))
+            .with_state(state.clone());
+
+        let get_status_json = |app: Router| async move {
+            let response = app
+                .oneshot(Request::get("/api/status").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+
+        // Build river tree
+        let mut river_body: serde_json::Value = serde_json::from_str(BASE).unwrap();
+        river_body["board"] = serde_json::json!("Ks7h2d3c4s");
+        let (status, resp1) = post_json(app.clone(), "/api/spot", river_body).await;
+        assert_eq!(status, StatusCode::OK, "{resp1}");
+        let tree1: serde_json::Value = serde_json::from_str(&resp1).unwrap();
+
+        // Legacy TreeInfo fields preserved
+        assert!(tree1["nodes"].as_u64().unwrap() > 0);
+        assert!(tree1["vram_mb"].as_f64().is_some());
+        assert!(tree1["arena_mb"].as_f64().is_some());
+        assert_eq!(tree1["board"], "Ks7h2d3c4s");
+
+        // gpu_memory present and well-formed
+        let gm1 = &tree1["gpu_memory"];
+        assert_eq!(gm1["estimated"], true);
+        assert!(gm1["full_resident_device_bytes"].as_u64().unwrap() > 0);
+        assert!(gm1["system_ram"]["solver_arena_bytes"].as_u64().unwrap() > 0);
+        assert!(gm1["breakdown"]["regret_strategy_bytes"].is_u64());
+        #[cfg(not(feature = "gpu"))]
+        {
+            assert!(gm1["gpu"].is_null());
+            assert_eq!(gm1["mode"], "unavailable");
+            assert_eq!(gm1["fits_budget"], false);
+            assert_eq!(gm1["exceeds_budget"], false);
+            assert!(gm1["budget_usage_pct"].is_null());
+            assert!(gm1["remaining_budget_bytes"].is_null());
+            assert!(gm1["over_budget_bytes"].is_null());
+            assert!(gm1["over_budget_pct"].is_null());
+            assert!(gm1["budget_warning"].is_null());
+        }
+
+        // /api/status returns exact cached tree + gpu_memory
+        let st1 = get_status_json(app.clone()).await;
+        assert_eq!(st1["tree"]["gpu_memory"], *gm1);
+
+        // Consecutive /api/spot with a turn tree refreshes gpu_memory without stale data
+        let mut turn_body: serde_json::Value = serde_json::from_str(BASE).unwrap();
+        turn_body["board"] = serde_json::json!("Ks7h2d3c");
+        let (status, resp2) = post_json(app.clone(), "/api/spot", turn_body).await;
+        assert_eq!(status, StatusCode::OK, "{resp2}");
+        let tree2: serde_json::Value = serde_json::from_str(&resp2).unwrap();
+        let gm2 = &tree2["gpu_memory"];
+        assert_eq!(tree2["board"], "Ks7h2d3c");
+        assert!(
+            gm2["full_resident_device_bytes"].as_u64().unwrap()
+                > gm1["full_resident_device_bytes"].as_u64().unwrap(),
+            "turn tree should have larger VRAM estimate than river tree"
+        );
+        let st2 = get_status_json(app.clone()).await;
+        assert_eq!(st2["tree"]["gpu_memory"], *gm2);
+        assert_ne!(st2["tree"]["gpu_memory"], *gm1);
+    }
+
+    #[tokio::test]
+    async fn edit_lines_preview_build_and_node_work() {
+        let state = Arc::new(AppState::default());
+        let app = Router::new()
+            .route("/api/spot", post(build_spot))
+            .route("/api/spot/line_preview", post(line_preview))
+            .route("/api/node", post(get_node))
+            .route("/api/status", get(get_status))
+            .with_state(state);
+
+        let get_status_json = |app: Router| async move {
+            let response = app
+                .oneshot(Request::get("/api/status").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+
+        let sizing = serde_json::json!([
+            {"bet": "33 75", "raise": "", "donk": ""},
+            {"bet": "50 100", "raise": "", "donk": ""},
+            {"bet": "30 50 100", "raise": "", "donk": ""}
+        ]);
+        let preview_req = serde_json::json!({
+            "board": "AsKd7c2h3s",
+            "starting_pot": 100.0,
+            "effective_stack": 300.0,
+            "oop": sizing,
+            "ip": sizing,
+            "path": [],
+            "lines": [
+                {"RemovePath": [{"kind": "Bet", "amount": 30.0}]},
+                {"RemovePath": [{"kind": "Bet", "amount": 100.0}]}
+            ]
+        });
+        let (st, resp) = post_json(app.clone(), "/api/spot/line_preview", preview_req).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let pv: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(pv["valid_count"], 2);
+        assert_eq!(pv["invalid_count"], 0);
+        assert_eq!(pv["modified_nodes"].as_array().unwrap().len(), 1);
+
+        // Baseline build
+        let base_body = serde_json::json!({
+            "board": "AsKd7c2h3s",
+            "range_oop": "AA,KK",
+            "range_ip": "QQ,JJ",
+            "starting_pot": 100.0,
+            "effective_stack": 300.0,
+            "allin_threshold": 85,
+            "oop": sizing,
+            "ip": sizing
+        });
+        let (st, base_resp) = post_json(app.clone(), "/api/spot", base_body.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{base_resp}");
+        let base_info: serde_json::Value = serde_json::from_str(&base_resp).unwrap();
+
+        // Modified build removing B30 and B100
+        let mut mod_body = base_body.clone();
+        mod_body["lines"] = serde_json::json!([
+            {"RemovePath": [{"kind": "Bet", "amount": 30.0}]},
+            {"RemovePath": [{"kind": "Bet", "amount": 100.0}]}
+        ]);
+        let (st, mod_resp) = post_json(app.clone(), "/api/spot", mod_body.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{mod_resp}");
+        let mod_info: serde_json::Value = serde_json::from_str(&mod_resp).unwrap();
+        assert!(mod_info["nodes"].as_u64().unwrap() < base_info["nodes"].as_u64().unwrap());
+        assert!(mod_info["action_nodes"].as_u64().unwrap() < base_info["action_nodes"].as_u64().unwrap());
+        assert!(mod_info["arena_mb"].as_f64().unwrap() < base_info["arena_mb"].as_f64().unwrap());
+
+        // /api/node at root should only have Check and Bet 50
+        let (st, node_resp) = post_json(app.clone(), "/api/node", serde_json::json!({"path": []})).await;
+        assert_eq!(st, StatusCode::OK, "{node_resp}");
+        let node: serde_json::Value = serde_json::from_str(&node_resp).unwrap();
+        let actions = node["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2, "expected only Check + Bet 50: {actions:?}");
+
+        // Status echoes spot_request.lines
+        let status = get_status_json(app.clone()).await;
+        assert_eq!(status["spot_request"]["lines"].as_array().unwrap().len(), 2);
+
+        // Changing global pot makes existing lines invalid (rejected by /api/spot, flagged by preview)
+        let mut bad_body = mod_body.clone();
+        bad_body["starting_pot"] = serde_json::json!(120.0);
+        let (st, err_resp) = post_json(app.clone(), "/api/spot", bad_body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err_resp}");
     }
 }
 

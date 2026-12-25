@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use solver::{cfr::Solver, game::Spot, range::Range};
 
 use crate::{
-    bad_request, clean_positions, lock_unpoisoned, mem_cap_mb, node_budget,
+    bad_request, clean_positions, convert_sizing, lock_unpoisoned, mem_cap_mb, node_budget,
     report_solve_watch_with_timeout, sanitize_name,
     save_dispatch::{save_with_progress, DispatchSaveMode},
     saves_dir, storage_from_env, ApiError, AppState, SpotRequest,
@@ -310,6 +310,241 @@ fn persist_batch_task(task: &SavedBatchTask, out_dir: &std::path::Path) -> Resul
     Ok(())
 }
 
+fn has_existing_solve_outputs(out_dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(out_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("gto") || ext.eq_ignore_ascii_case("cfr")
+                })
+    })
+}
+
+fn round6(x: f64) -> i64 {
+    (x * 1e6).round() as i64
+}
+
+fn canonical_step_key(step: &solver::tree::LineStep) -> String {
+    use solver::tree::LineStep;
+    match step {
+        LineStep::Fold => "F".to_string(),
+        LineStep::Check => "X".to_string(),
+        LineStep::Call => "C".to_string(),
+        LineStep::Bet(x) => format!("B:{}", round6(*x)),
+        LineStep::Raise(x) => format!("R:{}", round6(*x)),
+    }
+}
+
+fn canonical_lines_key(lines: &[solver::tree::LineOp]) -> Vec<String> {
+    use solver::tree::LineOp;
+    let mut keys: Vec<String> = lines
+        .iter()
+        .map(|op| match op {
+            LineOp::Add(v) => format!("ADD:{v:?}"),
+            LineOp::Remove(v) => format!("REM:{v:?}"),
+            LineOp::RemovePath(steps) => {
+                let s = steps
+                    .iter()
+                    .map(canonical_step_key)
+                    .collect::<Vec<_>>()
+                    .join("/");
+                format!("RP:{s}")
+            }
+            LineOp::RemoveChecked { steps, meta } => {
+                let s = steps
+                    .iter()
+                    .map(canonical_step_key)
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let pct = meta
+                    .pot_pct
+                    .map(|p| round6(p).to_string())
+                    .unwrap_or_else(|| "none".to_string());
+                format!(
+                    "RC:{s}|rs={}|ts={}|p={}|k={}|pct={pct}|ai={}|d={}",
+                    meta.root_street,
+                    meta.target_street,
+                    meta.player,
+                    meta.action_kind,
+                    meta.all_in,
+                    meta.is_donk
+                )
+            }
+        })
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn ranges_equal(a: &str, b: &str) -> bool {
+    match (Range::parse(a), Range::parse(b)) {
+        (Ok(ra), Ok(rb)) => ra
+            .weights
+            .iter()
+            .zip(rb.weights.iter())
+            .all(|(x, y)| (x - y).abs() <= 1e-5),
+        _ => a.trim() == b.trim(),
+    }
+}
+
+fn bet_sizes_equal(a: &[solver::tree::BetSize], b: &[solver::tree::BetSize]) -> bool {
+    use solver::tree::BetSize;
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| match (x, y) {
+        (BetSize::PotPct(p), BetSize::PotPct(q)) => (p - q).abs() <= 1e-6,
+        (BetSize::PrevMult(p), BetSize::PrevMult(q)) => (p - q).abs() <= 1e-6,
+        (BetSize::AllIn, BetSize::AllIn) => true,
+        _ => false,
+    })
+}
+
+fn diff_spot_tree_configs(existing: &SpotRequest, incoming: &SpotRequest) -> Vec<String> {
+    let mut diffs = Vec::new();
+    if (existing.starting_pot - incoming.starting_pot).abs() > 1e-6 {
+        diffs.push(format!(
+            "Starting Pot ({} -> {})",
+            existing.starting_pot, incoming.starting_pot
+        ));
+    }
+    if (existing.effective_stack - incoming.effective_stack).abs() > 1e-6 {
+        diffs.push(format!(
+            "Effective Stack ({} -> {})",
+            existing.effective_stack, incoming.effective_stack
+        ));
+    }
+    if !ranges_equal(&existing.range_oop, &incoming.range_oop) {
+        diffs.push("OOP Range".to_string());
+    }
+    if !ranges_equal(&existing.range_ip, &incoming.range_ip) {
+        diffs.push("IP Range".to_string());
+    }
+
+    let street_names = ["Flop", "Turn", "River"];
+    for (player, a_req, b_req) in [
+        ("OOP", &existing.oop, &incoming.oop),
+        ("IP", &existing.ip, &incoming.ip),
+    ] {
+        match (convert_sizing(a_req), convert_sizing(b_req)) {
+            (Ok(a), Ok(b)) => {
+                for s in 0..3 {
+                    if !bet_sizes_equal(&a[s].bet, &b[s].bet) {
+                        diffs.push(format!("{player} {} Bet Sizing", street_names[s]));
+                    }
+                    if !bet_sizes_equal(&a[s].raise, &b[s].raise) {
+                        diffs.push(format!("{player} {} Raise Sizing", street_names[s]));
+                    }
+                    if !bet_sizes_equal(&a[s].donk, &b[s].donk) {
+                        diffs.push(format!("{player} {} Donk Sizing", street_names[s]));
+                    }
+                }
+            }
+            _ => {
+                if serde_json::to_string(a_req).ok() != serde_json::to_string(b_req).ok() {
+                    diffs.push(format!("{player} Global Sizing"));
+                }
+            }
+        }
+    }
+
+    if (existing.rake_pct - incoming.rake_pct).abs() > 1e-6
+        || (existing.rake_cap - incoming.rake_cap).abs() > 1e-6
+    {
+        diffs.push(format!(
+            "Rake ({}%/{} -> {}%/{})",
+            existing.rake_pct, existing.rake_cap, incoming.rake_pct, incoming.rake_cap
+        ));
+    }
+    if (existing.allin_threshold - incoming.allin_threshold).abs() > 1e-6 {
+        diffs.push(format!(
+            "All-in Threshold ({}% -> {}%)",
+            existing.allin_threshold, incoming.allin_threshold
+        ));
+    }
+    if existing.add_allin != incoming.add_allin {
+        diffs.push(format!(
+            "Add All-in ({} -> {})",
+            existing.add_allin, incoming.add_allin
+        ));
+    }
+    if existing.max_raises != incoming.max_raises {
+        diffs.push(format!(
+            "Max Raises ({} -> {})",
+            existing.max_raises, incoming.max_raises
+        ));
+    }
+    if existing.icm != incoming.icm {
+        diffs.push("ICM".to_string());
+    }
+    if canonical_lines_key(&existing.lines) != canonical_lines_key(&incoming.lines) {
+        diffs.push(format!(
+            "Edit Lines ({} rule(s) -> {} rule(s))",
+            existing.lines.len(),
+            incoming.lines.len()
+        ));
+    }
+    diffs
+}
+
+/// Verify that `out_dir` does not already contain `.gto`/`.cfr` results from a
+/// different or unverifiable game-tree configuration before touching any files
+/// on disk (`batch_task.json`, `weight.txt`, or solved outputs).
+fn check_batch_dir_consistency(
+    out_dir: &std::path::Path,
+    incoming_spot: &SpotRequest,
+) -> Result<(), ApiError> {
+    if !has_existing_solve_outputs(out_dir) {
+        return Ok(());
+    }
+    let meta_path = out_dir.join("batch_task.json");
+    if !meta_path.exists() {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "Output directory '{}' already contains solved files, but batch_task.json is missing so game-tree consistency cannot be verified. Refusing to mix unverified results — choose a new output directory.",
+                out_dir.display()
+            ),
+        ));
+    }
+    let text = std::fs::read_to_string(&meta_path).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            format!(
+                "Output directory '{}' already contains solved files, and batch_task.json could not be read to verify game-tree consistency ({e}). Choose a new output directory.",
+                out_dir.display()
+            ),
+        )
+    })?;
+    let saved: SavedBatchTask = serde_json::from_str(&text).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            format!(
+                "Output directory '{}' already contains solved files, and batch_task.json could not be parsed to verify game-tree consistency ({e}). Choose a new output directory.",
+                out_dir.display()
+            ),
+        )
+    })?;
+    let diffs = diff_spot_tree_configs(&saved.spot, incoming_spot);
+    if !diffs.is_empty() {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "Output directory '{}' already contains solved files from a different game tree configuration. Differences: {}. Refusing to mix incompatible results or overwrite existing files — choose a new output directory.",
+                out_dir.display(),
+                diffs.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// POST `/api/batch/task/save`
 pub async fn save_task(
     Json(req): Json<BatchStartRequest>,
@@ -327,6 +562,7 @@ pub async fn save_task(
     validate_spot(&req.spot)?;
     let weighted_flops = resolve_flops(&req).map_err(bad_request)?;
     let out_dir = resolve_output_dir(&req)?;
+    check_batch_dir_consistency(&out_dir, &req.spot)?;
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| bad_request(format!("cannot create output directory {}: {e}", out_dir.display())))?;
     write_weights_file(&out_dir, &weighted_flops).map_err(bad_request)?;
@@ -470,7 +706,23 @@ fn resolve_output_dir(req: &BatchStartRequest) -> Result<PathBuf, ApiError> {
 fn validate_spot(spot: &SpotRequest) -> Result<(), ApiError> {
     let mut probe = spot.clone();
     probe.board = "AhKs2d".to_string();
-    probe.to_spot_config().map_err(bad_request)?;
+    let cfg = probe.to_spot_config().map_err(bad_request)?;
+    if !spot.lines.is_empty() {
+        let preview = solver::tree::preview_line_tree(&cfg.tree, 0, &[], &spot.lines)
+            .map_err(bad_request)?;
+        if preview.invalid_count > 0 {
+            let detail = preview
+                .modifications
+                .iter()
+                .find(|m| !m.valid)
+                .and_then(|m| m.error.as_deref())
+                .unwrap_or("invalid custom line modification");
+            return Err(bad_request(format!(
+                "invalid custom line modification(s) ({}): {detail}",
+                preview.invalid_count
+            )));
+        }
+    }
     for (who, text) in [("OOP", &spot.range_oop), ("IP", &spot.range_ip)] {
         let r = Range::parse(text).map_err(|e| bad_request(format!("{who} range: {e}")))?;
         if r.weights.iter().all(|w| *w <= 0.0) {
@@ -532,6 +784,7 @@ pub async fn start(
         ));
     }
 
+    check_batch_dir_consistency(&out_dir, &req.spot)?;
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| bad_request(format!("cannot create output directory {}: {e}", out_dir.display())))?;
     write_weights_file(&out_dir, &weighted_flops).map_err(bad_request)?;
@@ -728,7 +981,11 @@ fn run_batch_worker(
             }
         };
         let node_cap = node_budget(cap_mb, &cfg, storage);
-        let built = match Spot::new_with_limit(cfg, Some(node_cap)) {
+        let built = match if sr.lines.is_empty() {
+            Spot::new_with_limit(cfg, Some(node_cap))
+        } else {
+            Spot::new_with_lines(cfg, &sr.lines, Some(node_cap))
+        } {
             Ok(s) => s,
             Err(e) => {
                 mark_failed(&status, idx, format!("{flop}: {e}"));
@@ -1268,6 +1525,310 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{resp}");
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[tokio::test]
+    async fn batch_task_persists_custom_lines_and_rejects_invalid() {
+        let app = Router::new()
+            .route("/api/batch/task/save", post(save_task))
+            .route("/api/batch/task/load", post(load_task))
+            .route("/api/batch/task/delete", post(delete_task));
+
+        let task_name = format!("unit_lines_task_{}", std::process::id());
+        let out_dir = std::env::temp_dir().join(&task_name);
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let lines = serde_json::json!([
+            {"RemovePath": [
+                {"kind": "Check"}, {"kind": "Check"},
+                {"kind": "Check"}, {"kind": "Check"},
+                {"kind": "Bet", "amount": 30.0}
+            ]}
+        ]);
+        let req = serde_json::json!({
+            "name": task_name,
+            "spot": {
+                "board": "AhKs2d",
+                "range_oop": "AA,KK",
+                "range_ip": "QQ,JJ",
+                "starting_pot": 100.0,
+                "effective_stack": 300.0,
+                "oop": [
+                    {"bet":"33 75","raise":"","donk":""},
+                    {"bet":"50 100","raise":"","donk":""},
+                    {"bet":"30 50 100","raise":"","donk":""}
+                ],
+                "ip": [
+                    {"bet":"33 75","raise":"","donk":""},
+                    {"bet":"50 100","raise":"","donk":""},
+                    {"bet":"30 50 100","raise":"","donk":""}
+                ],
+                "lines": lines
+            },
+            "flops": ["AsKd7c:1.0"],
+            "output_dir": out_dir.to_string_lossy().to_string(),
+            "save_mode": "compact_gto",
+            "target_exploit_pct": 0.5,
+            "max_seconds": 60.0,
+            "skip_existing": true
+        });
+        let (st, resp) = post_json(app.clone(), "/api/batch/task/save", req.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+
+        let (st, resp) = post_json(
+            app.clone(),
+            "/api/batch/task/load",
+            serde_json::json!({ "name": task_name }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let loaded: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(loaded["task"]["spot"]["lines"], lines);
+
+        // validate_spot rejects invalid custom lines
+        let mut bad_req = req.clone();
+        bad_req["spot"]["starting_pot"] = serde_json::json!(120.0);
+        let (st, err) = post_json(app.clone(), "/api/batch/task/save", bad_req).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+
+        let _ = post_json(
+            app.clone(),
+            "/api/batch/task/delete",
+            serde_json::json!({ "name": task_name }),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    fn walk_tree_actions<'a>(
+        tree: &'a solver::tree::Tree,
+        steps: &[solver::tree::LineStep],
+    ) -> &'a [solver::tree::Action] {
+        use solver::tree::{step_matches_action, KIND_ACTION, KIND_CHANCE};
+        let mut cur = 0u32;
+        for step in steps {
+            while tree.nodes[cur as usize].kind == KIND_CHANCE {
+                let n = &tree.nodes[cur as usize];
+                cur = (0..52)
+                    .map(|c| tree.children[n.children_start as usize + c])
+                    .find(|&ch| ch != u32::MAX)
+                    .unwrap();
+            }
+            let n = &tree.nodes[cur as usize];
+            assert_eq!(n.kind, KIND_ACTION);
+            let s = n.actions_start as usize;
+            let acts = &tree.actions[s..s + n.num_children as usize];
+            let idx = acts
+                .iter()
+                .position(|&a| step_matches_action(step, a))
+                .unwrap_or_else(|| panic!("step {step:?} not in {acts:?}"));
+            cur = tree.children[n.children_start as usize + idx];
+        }
+        while tree.nodes[cur as usize].kind == KIND_CHANCE {
+            let n = &tree.nodes[cur as usize];
+            cur = (0..52)
+                .map(|c| tree.children[n.children_start as usize + c])
+                .find(|&ch| ch != u32::MAX)
+                .unwrap();
+        }
+        let n = &tree.nodes[cur as usize];
+        assert_eq!(n.kind, KIND_ACTION);
+        let s = n.actions_start as usize;
+        &tree.actions[s..s + n.num_children as usize]
+    }
+
+    #[tokio::test]
+    async fn batch_solve_two_flops_with_edit_lines_and_resume_conflict() {
+        let state = Arc::new(AppState::default());
+        let app = Router::new()
+            .route("/api/batch/start", post(start))
+            .route("/api/batch/status", get(status))
+            .route("/api/batch/task/save", post(save_task))
+            .route("/api/batch/task/delete", post(delete_task))
+            .with_state(state);
+
+        let task_name = format!("unit_real_batch_lines_{}", std::process::id());
+        let out_dir = std::env::temp_dir().join(&task_name);
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let xx_xx = serde_json::json!([
+            {"kind": "Check"}, {"kind": "Check"},
+            {"kind": "Check"}, {"kind": "Check"}
+        ]);
+        let lines = serde_json::json!([
+            {
+                "RemoveChecked": {
+                    "steps": [
+                        {"kind": "Check"}, {"kind": "Check"},
+                        {"kind": "Check"}, {"kind": "Check"},
+                        {"kind": "Bet", "amount": 30.0}
+                    ],
+                    "meta": {
+                        "root_street": 0,
+                        "target_street": 2,
+                        "player": 0,
+                        "action_kind": "bet",
+                        "pot_pct": 30.0,
+                        "all_in": false,
+                        "is_donk": false
+                    }
+                }
+            },
+            {
+                "RemoveChecked": {
+                    "steps": [
+                        {"kind": "Check"}, {"kind": "Check"},
+                        {"kind": "Check"}, {"kind": "Check"},
+                        {"kind": "Bet", "amount": 100.0}
+                    ],
+                    "meta": {
+                        "root_street": 0,
+                        "target_street": 2,
+                        "player": 0,
+                        "action_kind": "bet",
+                        "pot_pct": 100.0,
+                        "all_in": false,
+                        "is_donk": false
+                    }
+                }
+            }
+        ]);
+        let sizing = serde_json::json!([
+            {"bet": "33 75", "raise": "", "donk": ""},
+            {"bet": "50 100", "raise": "", "donk": ""},
+            {"bet": "30 50 100", "raise": "", "donk": ""}
+        ]);
+        let base_req = serde_json::json!({
+            "name": task_name,
+            "spot": {
+                "board": "AsKd7c",
+                "range_oop": "AA",
+                "range_ip": "KK",
+                "starting_pot": 100.0,
+                "effective_stack": 300.0,
+                "allin_threshold": 85,
+                "oop": sizing,
+                "ip": sizing,
+                "lines": lines
+            },
+            "flops": ["AsKd7c", "Qs9d4c"],
+            "output_dir": out_dir.to_string_lossy().to_string(),
+            "save_mode": "compact_gto",
+            "target_exploit_pct": 10.0,
+            "max_iterations": 2,
+            "skip_existing": true
+        });
+        let _ = xx_xx;
+
+        // 1. Actually run Batch Solve on 2 flops
+        let (st, resp) = post_json(app.clone(), "/api/batch/start", base_req.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let mut final_st = serde_json::Value::Null;
+        for _ in 0..1200 {
+            let (s, v) = get_json(app.clone(), "/api/batch/status").await;
+            assert_eq!(s, StatusCode::OK);
+            if !v["running"].as_bool().unwrap_or(true) {
+                final_st = v;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(final_st["current_phase"], "done", "batch status: {final_st}");
+        assert_eq!(final_st["done"], 2);
+        assert_eq!(final_st["failed"], 0);
+
+        // 2. Reload BOTH .gto files and verify pruned & untouched nodes
+        use solver::tree::{Action, LineStep};
+        let target_path = vec![
+            LineStep::Check, LineStep::Check,
+            LineStep::Check, LineStep::Check,
+        ];
+        let ip_path = vec![
+            LineStep::Check, LineStep::Check,
+            LineStep::Check, LineStep::Check,
+            LineStep::Check,
+        ];
+        let other_path = vec![
+            LineStep::Bet(33.0), LineStep::Call,
+            LineStep::Check, LineStep::Check,
+        ];
+        for flop in ["AsKd7c", "Qs9d4c"] {
+            let file_path = out_dir.join(format!("{flop}.gto"));
+            assert!(file_path.exists(), "missing {}", file_path.display());
+            let loaded = Solver::load_compact(file_path.to_str().unwrap()).unwrap();
+            assert_eq!(loaded.spot.lines.len(), 2, "{flop}: lines lost");
+            assert_eq!(
+                walk_tree_actions(&loaded.spot.tree, &target_path),
+                &[Action::Check, Action::Bet(50.0)],
+                "{flop}: target river OOP should only have Check + Bet(50)"
+            );
+            assert_eq!(
+                walk_tree_actions(&loaded.spot.tree, &ip_path),
+                &[Action::Check, Action::Bet(30.0), Action::Bet(50.0), Action::Bet(100.0)],
+                "{flop}: river IP after check should remain intact"
+            );
+            assert_eq!(
+                walk_tree_actions(&loaded.spot.tree, &other_path).len(),
+                4,
+                "{flop}: other river line (B33-C-X-X) should keep all 4 actions"
+            );
+        }
+
+        // Snapshot files before conflict checks
+        let task_bytes = std::fs::read(out_dir.join("batch_task.json")).unwrap();
+        let weight_bytes = std::fs::read(out_dir.join("weight.txt")).unwrap();
+        let f1_bytes = std::fs::read(out_dir.join("AsKd7c.gto")).unwrap();
+
+        // 3. Same config resume succeeds and skips both existing flops
+        let (st, resp) = post_json(app.clone(), "/api/batch/start", base_req.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let mut resume_st = serde_json::Value::Null;
+        for _ in 0..200 {
+            let (s, v) = get_json(app.clone(), "/api/batch/status").await;
+            assert_eq!(s, StatusCode::OK);
+            if !v["running"].as_bool().unwrap_or(true) {
+                resume_st = v;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(resume_st["skipped"], 2, "resume status: {resume_st}");
+
+        // 4. Modified Edit Lines -> 409 Conflict, files untouched
+        let mut diff_lines = base_req.clone();
+        diff_lines["spot"]["lines"] = serde_json::json!([lines[0].clone()]);
+        let (st, err) = post_json(app.clone(), "/api/batch/start", diff_lines.clone()).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{err}");
+        assert!(err.contains("Edit Lines"), "{err}");
+        let (st, err) = post_json(app.clone(), "/api/batch/task/save", diff_lines).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{err}");
+        assert!(err.contains("Edit Lines"), "{err}");
+        assert_eq!(std::fs::read(out_dir.join("batch_task.json")).unwrap(), task_bytes);
+        assert_eq!(std::fs::read(out_dir.join("weight.txt")).unwrap(), weight_bytes);
+        assert_eq!(std::fs::read(out_dir.join("AsKd7c.gto")).unwrap(), f1_bytes);
+
+        // 5. Modified Starting Pot -> 409 Conflict naming Starting Pot
+        let mut diff_pot = base_req.clone();
+        diff_pot["spot"]["starting_pot"] = serde_json::json!(120.0);
+        diff_pot["spot"]["lines"] = serde_json::json!([]);
+        let (st, err) = post_json(app.clone(), "/api/batch/start", diff_pot).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{err}");
+        assert!(err.contains("Starting Pot"), "{err}");
+        assert!(err.contains("Edit Lines"), "{err}");
+
+        // 6. Missing batch_task.json with existing .gto files -> 409 Conflict (unverifiable)
+        std::fs::remove_file(out_dir.join("batch_task.json")).unwrap();
+        let (st, err) = post_json(app.clone(), "/api/batch/start", base_req).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{err}");
+        assert!(err.contains("cannot be verified"), "{err}");
+
+        let _ = post_json(
+            app.clone(),
+            "/api/batch/task/delete",
+            serde_json::json!({ "name": task_name }),
+        )
+        .await;
         let _ = std::fs::remove_dir_all(&out_dir);
     }
 }

@@ -24,6 +24,13 @@ import { exportTreeConfig, parseTreeConfig, defaultTreeConfigFilename } from './
 import {
   subsetSizes, parseFlopList, formatBytes, formatDuration, formatEta, defaultOutputDir, buildBatchRequest,
 } from './batch_solve.js';
+import {
+  createGpuMemoryModal, shouldAutoOpenGpuModal, hasGpuMemoryDetails,
+} from './gpu_memory_modal.js';
+import {
+  createEditLinesModal, canonicalLinesFingerprint, formatEditLinesSummary,
+  removeInvalidModifications, cloneLines,
+} from './edit_lines.js';
 
 const $ = id => document.getElementById(id);
 initTooltips();
@@ -95,6 +102,8 @@ const state = {
 
   board: [],          // card strings
   polling: null,
+  customLines: [],    // LineOp[] for 2-player Edit Lines
+  customLinesValidation: null, // latest { validCount, invalidCount, modifications }
 };
 
 /** Postflop screens that show the shared spot strip (the Preflop Lab has its
@@ -427,6 +436,8 @@ async function applySpotToSetup(spot, { ranges = true } = {}) {
   if (spot.rake_cap != null) $('cfg-rakecap').value = spot.rake_cap;
   if (spot.allin_threshold != null) $('cfg-allinthr').value = allinThresholdPercent(spot.allin_threshold);
   if (spot.add_allin != null) $('cfg-addallin').checked = !!spot.add_allin;
+  state.customLines = Array.isArray(spot.lines) ? cloneLines(spot.lines) : [];
+  state.customLinesValidation = null;
   postflopIcm.set(spot.icm || null);
   if (spot.board) {
     state.board = spot.board.match(/.{2}/g) || state.board;
@@ -448,6 +459,8 @@ async function applySpotToSetup(spot, { ranges = true } = {}) {
     await editor.setWeightsFromText(spot.range_oop || '');
     selectRangeTab(0);
   }
+  syncEditLinesUi();
+  scheduleLineValidation();
   refreshSession();
 }
 
@@ -634,6 +647,43 @@ function detailLine(info, st) {
     `${memSummary(info)}${compute ? ` · ${compute}` : ''}`;
 }
 
+// Postflop 2-player GPU Memory Analysis floating popup + Details button
+const gpuMemModal = createGpuMemoryModal($('gpu-mem-modal'));
+window.gpuMemModal = gpuMemModal;
+let latestGpuMemory = null;
+let latestGpuSpotLabel = '';
+let latestGpuMemorySig = '';
+
+function syncGpuMemoryUi(treeInfo, spotReq) {
+  const three = isThreeWay(spotReq);
+  const hasDetails = hasGpuMemoryDetails({ threeWay: three, treeInfo });
+  const btn = $('btn-gpu-details');
+  if (btn) btn.classList.toggle('hidden', !hasDetails);
+  if (!hasDetails) {
+    latestGpuMemory = null;
+    latestGpuSpotLabel = '';
+    latestGpuMemorySig = '';
+    if (gpuMemModal.isOpen()) gpuMemModal.close();
+    return;
+  }
+  const spotLabel = spotReq?.board || '';
+  const sig = JSON.stringify(treeInfo.gpu_memory) + '|' + spotLabel;
+  latestGpuMemory = treeInfo.gpu_memory;
+  latestGpuSpotLabel = spotLabel;
+  if (sig !== latestGpuMemorySig) {
+    latestGpuMemorySig = sig;
+    if (gpuMemModal.isOpen()) {
+      gpuMemModal.update(latestGpuMemory, { spotLabel });
+    }
+  }
+}
+
+$('btn-gpu-details')?.addEventListener('click', () => {
+  if (latestGpuMemory) {
+    gpuMemModal.open(latestGpuMemory, { spotLabel: latestGpuSpotLabel });
+  }
+});
+
 /** The SETUP page's current spot as a SpotRequest (shared by BUILD and
  *  flop reports). Returns null when the config is incomplete. Quiet skips the
  *  error surface (used by live drift checks). */
@@ -674,6 +724,7 @@ function currentSpotRequest({ quiet = false } = {}) {
     oop: collectSizes('oop'),
     ip: collectSizes('ip'),
     ...(icm ? { icm } : {}),
+    ...(state.customLines.length ? { lines: cloneLines(state.customLines) } : {}),
     // labels only (not part of the fingerprint below): BB, BTN, …
     ...(serverKeepsPositions && positionNames() ? { positions: positionNames() } : {}),
   };
@@ -707,6 +758,7 @@ function spotFingerprint(req) {
     !!req.add_allin, +req.max_raises,
     sizes(req.oop), sizes(req.ip),
     icmFingerprint(req.icm),
+    canonicalLinesFingerprint(req.lines),
   ]);
 }
 
@@ -753,7 +805,121 @@ let setupTimer = null;
 function scheduleSessionRefresh() {
   clearTimeout(setupTimer);
   setupTimer = setTimeout(refreshSession, 150);
+  scheduleLineValidation();
 }
+
+// ---------------------------------------------------------------------------
+// Edit Lines (2-player local action removal)
+// ---------------------------------------------------------------------------
+
+function linePreviewBaseRequest() {
+  if (setupPlayers === 3) return null;
+  const starting_pot = +$('cfg-pot').value;
+  const effective_stack = +$('cfg-stack').value;
+  if (!Number.isFinite(starting_pot) || starting_pot <= 0) return null;
+  if (!Number.isFinite(effective_stack) || effective_stack <= 0) return null;
+  return {
+    board: state.board.join(''),
+    starting_pot,
+    effective_stack,
+    rake_pct: +$('cfg-rake').value || 0,
+    rake_cap: +$('cfg-rakecap').value || 0,
+    allin_threshold: allinThresholdRequest(+$('cfg-allinthr').value),
+    add_allin: $('cfg-addallin').checked,
+    max_raises: 10,
+    oop: collectSizes('oop'),
+    ip: collectSizes('ip'),
+  };
+}
+
+function syncEditLinesUi() {
+  const statusEl = $('edit-lines-status');
+  const cleanBtn = $('btn-edit-lines-clean');
+  if (!statusEl || !cleanBtn) return;
+  const total = state.customLines.length;
+  if (total === 0) {
+    statusEl.textContent = '';
+    statusEl.className = 'edit-lines-status dim';
+    cleanBtn.classList.add('hidden');
+    return;
+  }
+  const val = state.customLinesValidation;
+  const validCount = val ? val.validCount : total;
+  const invalidCount = val ? val.invalidCount : 0;
+  statusEl.textContent = formatEditLinesSummary({ validCount, invalidCount, totalCount: total });
+  statusEl.className = `edit-lines-status ${invalidCount > 0 ? 'is-invalid' : 'has-mods'}`;
+  cleanBtn.classList.toggle('hidden', invalidCount === 0);
+}
+
+let lineValTimer = null;
+let lineValSeq = 0;
+let lastLineValKey = '';
+function scheduleLineValidation({ force = false } = {}) {
+  if (setupPlayers === 3 || state.customLines.length === 0) {
+    state.customLinesValidation = null;
+    lastLineValKey = '';
+    syncEditLinesUi();
+    return;
+  }
+  const base = linePreviewBaseRequest();
+  if (!base) return;
+  const key = JSON.stringify([base, state.customLines]);
+  if (!force && key === lastLineValKey) return;
+  clearTimeout(lineValTimer);
+  lineValTimer = setTimeout(async () => {
+    const seq = ++lineValSeq;
+    lastLineValKey = key;
+    try {
+      const resp = await api.linePreview({ ...base, path: [], lines: state.customLines });
+      if (seq !== lineValSeq) return;
+      state.customLinesValidation = {
+        validCount: resp.valid_count || 0,
+        invalidCount: resp.invalid_count || 0,
+        modifications: resp.modifications || [],
+      };
+      syncEditLinesUi();
+    } catch {
+      if (seq !== lineValSeq) return;
+      // Keep previous validation text on transient errors; build will strictly validate.
+    }
+  }, force ? 0 : 250);
+}
+
+const editLinesModal = createEditLinesModal({
+  fetchPreview: body => api.linePreview(body),
+  getPreviewBase: linePreviewBaseRequest,
+  getPositions: () => positionNames(),
+  onApply: (nextLines, preview) => {
+    state.customLines = cloneLines(nextLines);
+    state.customLinesValidation = preview
+      ? {
+          validCount: preview.valid_count || 0,
+          invalidCount: preview.invalid_count || 0,
+          modifications: preview.modifications || [],
+        }
+      : null;
+    lastLineValKey = '';
+    syncEditLinesUi();
+    refreshSession();
+    toast(state.customLines.length
+      ? `Applied ${state.customLines.length} line modification${state.customLines.length === 1 ? '' : 's'} — rebuild tree to solve`
+      : 'Cleared all line modifications');
+  },
+});
+
+$('btn-edit-lines')?.addEventListener('click', () => {
+  editLinesModal.open(state.customLines);
+});
+$('btn-edit-lines-clean')?.addEventListener('click', () => {
+  const mods = state.customLinesValidation?.modifications || [];
+  state.customLines = removeInvalidModifications(state.customLines, mods);
+  state.customLinesValidation = null;
+  lastLineValKey = '';
+  syncEditLinesUi();
+  scheduleLineValidation({ force: true });
+  refreshSession();
+  toast('Removed invalid line modifications');
+});
 
 /** Recompute the strip, the run-state line and the action labels from the
  *  live SETUP + last /api/status. Cheap enough to run on every poll. */
@@ -1030,7 +1196,7 @@ window.addEventListener('mouseup', scheduleSessionRefresh);
 /** Build the tree from SETUP. Resolves true when the build landed — shared by
  *  the BUILD TREE button, SOLVE's auto-rebuild on a changed SETUP, and the
  *  reports' OPEN IN BROWSE build-then-solve. */
-async function buildTree() {
+async function buildTree({ trigger = 'auto' } = {}) {
   if (!await commitRange()) return false;
   if (state.building) return false;
   await positionsReady; // whether the request may carry the position names
@@ -1109,6 +1275,10 @@ async function buildTree() {
     // the pill, strip, readouts, chart and header solve bar — after a finished
     // solve nothing polls any more, so they kept describing the previous solve
     state.building = false;
+    syncGpuMemoryUi(info, cfg);
+    if (shouldAutoOpenGpuModal({ trigger, threeWay: three, treeInfo: info })) {
+      gpuMemModal.open(info.gpu_memory, { spotLabel: cfg.board || '' });
+    }
     refreshSession();
     pollStatus();
     toast('tree built');
@@ -1131,7 +1301,7 @@ async function buildTree() {
     state.builtSpot = prevBuiltSpot;
     state.builtFingerprint = prevFingerprint;
     state.building = false;
-    reportError(e, buildTree);
+    reportError(e, () => buildTree({ trigger }));
     refreshSession();
     pollStatus(); // resync pill + header solve bar with the surviving session
     return false;
@@ -1141,7 +1311,7 @@ async function buildTree() {
     state.building = false;
   }
 }
-$('btn-build').addEventListener('click', () => { buildTree(); });
+$('btn-build').addEventListener('click', () => { buildTree({ trigger: 'build-button' }); });
 
 // ---------------------------------------------------------------------------
 // Solve (step 05 of the Setup/Solve Postflop page)
@@ -1161,7 +1331,7 @@ async function startSolve() {
   // refused or failed build aborts the solve.
   const cur = currentSpotRequest({ quiet: true });
   if (!state.built || !cur || spotFingerprint(cur) !== state.builtFingerprint) {
-    if (!await buildTree()) return;
+    if (!await buildTree({ trigger: 'solve-auto' })) return;
   }
   try {
     await api.solve({
@@ -1276,6 +1446,7 @@ async function pollStatus() {
   }
   state.running = st.state === 'running';
   $('mem-info').textContent = st.tree ? detailLine(st.tree, st) : '';
+  syncGpuMemoryUi(st.tree, st.spot_request);
   // Browse names three players by their seats (also after a page reload)
   browser.seats = isThreeWay(st.spot_request) ? (st.spot_request.seats || SEAT_DEFAULTS).slice() : null;
   // ... and two players by their positions; the server keeps those with the
@@ -1689,6 +1860,7 @@ function readCurrentSetupFormForConfig() {
     oop: collectSizes('oop'),
     ip: collectSizes('ip'),
     icm,
+    ...(state.customLines.length ? { lines: cloneLines(state.customLines) } : {}),
   };
 }
 
@@ -1975,6 +2147,7 @@ function buildCurrentBatchRequest() {
     oop: form.oop,
     ip: form.ip,
     ...(form.icm ? { icm: form.icm } : {}),
+    ...(form.lines?.length ? { lines: form.lines } : {}),
     ...(serverKeepsPositions && form.positions ? { positions: form.positions } : {}),
   };
   return buildBatchRequest({

@@ -108,6 +108,9 @@ export function exportTreeConfig(input) {
     ip: cleanStreetSizes(input?.ip, true),
   };
   if (icm) out.icm = icm;
+  if (Array.isArray(input?.lines) && input.lines.length > 0) {
+    out.lines = JSON.parse(JSON.stringify(input.lines));
+  }
   return out;
 }
 
@@ -202,6 +205,9 @@ export function parseTreeConfig(jsonText) {
     oop: cleanStreetSizes(raw.oop, true),
     ip: cleanStreetSizes(raw.ip, true),
     ...(icm ? { icm } : {}),
+    ...(Array.isArray(raw.lines) && raw.lines.length > 0
+      ? { lines: JSON.parse(JSON.stringify(raw.lines)) }
+      : {}),
   };
 }
 

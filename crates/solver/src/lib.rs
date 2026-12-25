@@ -19,6 +19,7 @@ pub mod fit;
 pub mod game;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod gpu_plan;
 pub mod gpu_turn;
 pub mod icm;
 pub mod lock_history;

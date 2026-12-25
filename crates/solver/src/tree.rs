@@ -248,12 +248,59 @@ pub struct Tree {
     pub data_size: [u64; 2],
 }
 
+/// Exact action step along a line from the root node.
+/// Street-total `f64` amounts are used for `Bet` and `Raise` to preserve
+/// decimal sizes without rounding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "amount")]
+pub enum LineStep {
+    Fold,
+    Check,
+    Call,
+    Bet(f64),
+    Raise(f64),
+}
+
+/// Semantic fingerprint captured when a line-removal rule is created in Edit
+/// Lines, used to detect when global configuration changes alter what the same
+/// chip amount or action path means (pot/stack/root street/all-in/donk/size%).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LineRemovalMeta {
+    /// Board root street when the rule was created (0 = flop, 1 = turn, 2 = river).
+    pub root_street: u8,
+    /// Street of the target decision node (0 = flop, 1 = turn, 2 = river).
+    pub target_street: u8,
+    /// Acting player at the target decision node (0 = OOP, 1 = IP).
+    pub player: u8,
+    /// Original action kind: "bet" | "raise" | "donk".
+    pub action_kind: String,
+    /// Original pot percentage (bet % of pot, or raise % of pot-after-call) when not all-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pot_pct: Option<f64>,
+    /// Whether the removed action was all-in when created.
+    pub all_in: bool,
+    /// Whether the removed action was a donk bet when created.
+    #[serde(default)]
+    pub is_donk: bool,
+}
+
 /// Whole-hand cumulative chip amounts, starting at the root. A zero facing
 /// a bet means fold. Edits are applied in order, before dealing chance cards.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LineOp {
     Add(Vec<i32>),
     Remove(Vec<i32>),
+    /// Remove a specific aggressive action (Bet/Raise) at an exact action
+    /// path from the root. Uses f64 street-total amounts for exact decimal
+    /// matching and strictly rejects missing intermediate paths.
+    RemovePath(Vec<LineStep>),
+    /// Semantically checked removal rule: verifies both exact path/amount AND
+    /// original meaning (starting street, target street, player, action kind,
+    /// donk/all-in status, and pot percentage).
+    RemoveChecked {
+        steps: Vec<LineStep>,
+        meta: LineRemovalMeta,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -465,10 +512,45 @@ impl<'a> TreeBuilder<'a> {
             builder.action_node(state)?;
         } else {
             let mut draft = builder.draft_action_node(state)?;
-            for op in lines {
-                match op {
-                    LineOp::Add(line) => apply_draft_line(&builder, &mut draft, line, false)?,
-                    LineOp::Remove(line) => apply_draft_line(&builder, &mut draft, line, true)?,
+            let all_remove_path = lines.iter().all(|op| {
+                matches!(op, LineOp::RemovePath(_) | LineOp::RemoveChecked { .. })
+            });
+            if all_remove_path {
+                // Validate every rule against the unmodified tree first so an
+                // invalid rule from changed global settings fails fast and is
+                // never silently ignored or shadowed by an ancestor removal.
+                let mut unique_paths: Vec<&[LineStep]> = Vec::new();
+                for op in lines {
+                    let (steps, meta) = match op {
+                        LineOp::RemovePath(s) => (s.as_slice(), None),
+                        LineOp::RemoveChecked { steps, meta } => (steps.as_slice(), Some(meta)),
+                        _ => unreachable!(),
+                    };
+                    validate_remove_path_on_draft(&builder, &draft, steps, meta)?;
+                    if !unique_paths.iter().any(|p| steps_equal(p, steps)) {
+                        unique_paths.push(steps);
+                    }
+                }
+                // Apply deepest removals first so removing an ancestor never
+                // invalidates a deeper path that was already validated.
+                unique_paths.sort_by(|a, b| b.len().cmp(&a.len()));
+                for steps in unique_paths {
+                    apply_remove_path(&mut draft, steps)?;
+                }
+            } else {
+                for op in lines {
+                    match op {
+                        LineOp::Add(line) => apply_draft_line(&builder, &mut draft, line, false)?,
+                        LineOp::Remove(line) => apply_draft_line(&builder, &mut draft, line, true)?,
+                        LineOp::RemovePath(steps) => {
+                            validate_remove_path_on_draft(&builder, &draft, steps, None)?;
+                            apply_remove_path(&mut draft, steps)?;
+                        }
+                        LineOp::RemoveChecked { steps, meta } => {
+                            validate_remove_path_on_draft(&builder, &draft, steps, Some(meta))?;
+                            apply_remove_path(&mut draft, steps)?;
+                        }
+                    }
                 }
             }
             builder.flatten_draft(&draft)?;
@@ -1197,7 +1279,7 @@ fn apply_draft_line(
 
         if let Some(idx) = actions.iter().position(|&a| action_matches(a, want)) {
             cur = &mut children[idx];
-        } else if matches!(want, Action::Bet(_) | Action::Raise(_)) {
+        } else if !is_remove && matches!(want, Action::Bet(_) | Action::Raise(_)) {
             let child = builder.draft_apply_action(st, want)?;
             let pos = action_sort_pos(actions, want);
             actions.insert(pos, want);
@@ -1208,6 +1290,1052 @@ fn apply_draft_line(
         }
     }
     Ok(())
+}
+
+/// Convert a concrete tree [`Action`] into a [`LineStep`].
+pub fn action_to_step(action: Action) -> LineStep {
+    match action {
+        Action::Fold => LineStep::Fold,
+        Action::Check => LineStep::Check,
+        Action::Call(_) => LineStep::Call,
+        Action::Bet(x) => LineStep::Bet(x),
+        Action::Raise(x) => LineStep::Raise(x),
+    }
+}
+
+/// Exact matching between a [`LineStep`] and a concrete tree [`Action`].
+pub fn step_matches_action(step: &LineStep, action: Action) -> bool {
+    match (step, action) {
+        (LineStep::Fold, Action::Fold) | (LineStep::Check, Action::Check) => true,
+        (LineStep::Call, Action::Call(_)) => true,
+        (LineStep::Bet(x), Action::Bet(y)) | (LineStep::Raise(x), Action::Raise(y)) => {
+            x.is_finite() && (x - y).abs() < 1e-6
+        }
+        _ => false,
+    }
+}
+
+fn step_eq(a: &LineStep, b: &LineStep) -> bool {
+    match (a, b) {
+        (LineStep::Fold, LineStep::Fold)
+        | (LineStep::Check, LineStep::Check)
+        | (LineStep::Call, LineStep::Call) => true,
+        (LineStep::Bet(x), LineStep::Bet(y)) | (LineStep::Raise(x), LineStep::Raise(y)) => {
+            x.is_finite() && y.is_finite() && (x - y).abs() < 1e-6
+        }
+        _ => false,
+    }
+}
+
+fn steps_equal(a: &[LineStep], b: &[LineStep]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| step_eq(x, y))
+}
+
+fn validate_remove_target(step: &LineStep) -> Result<(), String> {
+    match step {
+        LineStep::Bet(x) | LineStep::Raise(x) => {
+            if !x.is_finite() || *x <= 0.0 {
+                return Err(format!("invalid bet/raise amount {x}"));
+            }
+            Ok(())
+        }
+        LineStep::Check => Err("cannot remove Check action".to_string()),
+        LineStep::Call => Err("cannot remove Call action".to_string()),
+        LineStep::Fold => Err("cannot remove Fold action".to_string()),
+    }
+}
+
+fn format_step_raw(step: &LineStep) -> String {
+    match step {
+        LineStep::Fold => "Fold".to_string(),
+        LineStep::Check => "Check".to_string(),
+        LineStep::Call => "Call".to_string(),
+        LineStep::Bet(x) => format!("Bet {}", trim_num(*x)),
+        LineStep::Raise(x) => format!("Raise {}", trim_num(*x)),
+    }
+}
+
+fn validate_semantic_meta(
+    root_street: u8,
+    st: &BuildState,
+    desc: &ActionMeta,
+    meta: &LineRemovalMeta,
+) -> Result<(), String> {
+    if meta.root_street != root_street {
+        return Err(format!(
+            "Starting street changed (rule created for {}, current board is {})",
+            street_name(meta.root_street),
+            street_name(root_street)
+        ));
+    }
+    if meta.target_street != st.street {
+        return Err(format!(
+            "Target street changed (rule was for {}, now {})",
+            street_name(meta.target_street),
+            street_name(st.street)
+        ));
+    }
+    if meta.player != st.to_act {
+        return Err(format!(
+            "Acting player changed (rule was for {}, now {})",
+            player_name(meta.player),
+            player_name(st.to_act)
+        ));
+    }
+    if meta.all_in != desc.all_in {
+        return Err(if desc.all_in {
+            "All-in status changed (rule was a normal bet/raise, now All-in)".to_string()
+        } else {
+            "All-in status changed (rule was All-in, now a normal bet/raise)".to_string()
+        });
+    }
+    if meta.is_donk != desc.is_donk {
+        return Err(if desc.is_donk {
+            "Action type changed (rule was a normal bet, now a donk bet)".to_string()
+        } else {
+            "Action type changed (rule was a donk bet, now a normal bet)".to_string()
+        });
+    }
+    if meta.action_kind != desc.kind {
+        return Err(format!(
+            "Action kind changed (rule was {}, now {})",
+            meta.action_kind, desc.kind
+        ));
+    }
+    if !meta.all_in {
+        if let (Some(orig), Some(cur)) = (meta.pot_pct, desc.pot_pct) {
+            if !orig.is_finite() || !cur.is_finite() || (orig - cur).abs() > 0.25 {
+                return Err(format!(
+                    "Sizing percentage changed (rule was {}% pot, same chip amount is now {}% pot)",
+                    format_pct_num(orig),
+                    format_pct_num(cur)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_remove_path_on_draft(
+    builder: &TreeBuilder<'_>,
+    root: &DraftNode,
+    steps: &[LineStep],
+    meta: Option<&LineRemovalMeta>,
+) -> Result<(), String> {
+    if let Some(m) = meta {
+        if m.root_street != builder.root_street {
+            return Err(format!(
+                "Starting street changed (rule created for {}, current board is {})",
+                street_name(m.root_street),
+                street_name(builder.root_street)
+            ));
+        }
+    }
+    if steps.is_empty() {
+        return Err("line removal path cannot be empty".to_string());
+    }
+    let target = steps.last().unwrap();
+    validate_remove_target(target)?;
+
+    let mut cur = root;
+    for (k, step) in steps.iter().enumerate() {
+        while let DraftNode::Chance { child, .. } = cur {
+            cur = child.as_ref();
+        }
+        let DraftNode::Action {
+            st,
+            actions,
+            children,
+        } = cur
+        else {
+            return Err(format!(
+                "line ends before step {} ({})",
+                k + 1,
+                format_step_raw(step)
+            ));
+        };
+        let Some(idx) = actions.iter().position(|&a| step_matches_action(step, a)) else {
+            return Err(format!(
+                "action {} is not in the tree at step {}",
+                format_step_raw(step),
+                k + 1
+            ));
+        };
+        if k + 1 == steps.len() {
+            if actions.len() <= 1 {
+                return Err("cannot remove the last remaining action at a node".to_string());
+            }
+            if let Some(m) = meta {
+                let desc = builder.describe_action(st, actions[idx]);
+                validate_semantic_meta(builder.root_street, st, &desc, m)?;
+            }
+            return Ok(());
+        }
+        cur = &children[idx];
+    }
+    Ok(())
+}
+
+fn apply_remove_path(root: &mut DraftNode, steps: &[LineStep]) -> Result<(), String> {
+    if steps.is_empty() {
+        return Err("line removal path cannot be empty".to_string());
+    }
+    let target = steps.last().unwrap();
+    validate_remove_target(target)?;
+
+    let mut cur = root;
+    for (k, step) in steps.iter().enumerate() {
+        while let DraftNode::Chance { child, .. } = cur {
+            cur = child.as_mut();
+        }
+        let DraftNode::Action {
+            actions, children, ..
+        } = cur
+        else {
+            return Err(format!(
+                "line ends before step {} ({})",
+                k + 1,
+                format_step_raw(step)
+            ));
+        };
+        let Some(idx) = actions.iter().position(|&a| step_matches_action(step, a)) else {
+            return Err(format!(
+                "action {} is not in the tree at step {}",
+                format_step_raw(step),
+                k + 1
+            ));
+        };
+        if k + 1 == steps.len() {
+            if actions.len() <= 1 {
+                return Err("cannot remove the last remaining action at a node".to_string());
+            }
+            actions.remove(idx);
+            children.remove(idx);
+            return Ok(());
+        }
+        cur = &mut children[idx];
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight action-tree preview & validation (no board cards / no arenas)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinePreviewAction {
+    pub step: LineStep,
+    pub kind: String,
+    pub amount: f64,
+    pub pot_pct: Option<f64>,
+    pub all_in: bool,
+    pub is_donk: bool,
+    pub removable: bool,
+    pub removed: bool,
+    pub selected: bool,
+    pub terminal: bool,
+    pub short_label: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinePreviewColumn {
+    pub depth: usize,
+    pub street: u8,
+    pub player: u8,
+    pub pot: f64,
+    pub stack: f64,
+    pub facing: f64,
+    pub is_donk: bool,
+    pub node_path: Vec<LineStep>,
+    pub actions: Vec<LinePreviewAction>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineModificationInfo {
+    pub index: usize,
+    pub valid: bool,
+    pub error: Option<String>,
+    pub under_removed_ancestor: bool,
+    pub node_path: Vec<LineStep>,
+    pub action: LineStep,
+    pub street: Option<u8>,
+    pub player: Option<u8>,
+    pub line_label: String,
+    pub action_label: String,
+    pub short_action_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineRemovedItem {
+    pub index: usize,
+    pub action: LineStep,
+    pub label: String,
+    pub short_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModifiedNodeSummary {
+    pub node_path: Vec<LineStep>,
+    pub street: u8,
+    pub player: u8,
+    pub line_label: String,
+    pub removed: Vec<LineRemovedItem>,
+    pub remaining: Vec<String>,
+    pub under_removed_ancestor: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinePreviewResponse {
+    pub root_street: u8,
+    pub path: Vec<LineStep>,
+    pub current_line_label: String,
+    pub terminal_label: Option<String>,
+    pub columns: Vec<LinePreviewColumn>,
+    pub modifications: Vec<LineModificationInfo>,
+    pub modified_nodes: Vec<ModifiedNodeSummary>,
+    pub valid_count: usize,
+    pub invalid_count: usize,
+}
+
+enum StepOutcome {
+    Action(BuildState),
+    Fold,
+    Showdown,
+    AllInRunout,
+}
+
+struct ActionMeta {
+    kind: &'static str,
+    amount: f64,
+    pot_pct: Option<f64>,
+    all_in: bool,
+    is_donk: bool,
+    removable: bool,
+    short_label: String,
+    label: String,
+}
+
+fn street_name(street: u8) -> &'static str {
+    match street {
+        0 => "Flop",
+        1 => "Turn",
+        _ => "River",
+    }
+}
+
+fn player_name(player: u8) -> &'static str {
+    if player == OOP { "OOP" } else { "IP" }
+}
+
+fn format_pct_num(p: f64) -> String {
+    let r = p.round();
+    if (p - r).abs() < 0.05 {
+        format!("{}", r as i64)
+    } else {
+        format!("{:.1}", p)
+    }
+}
+
+fn trim_num_clean(x: f64) -> String {
+    if (x - x.round()).abs() < 1e-6 {
+        format!("{}", x.round() as i64)
+    } else {
+        let s = format!("{:.2}", x);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+impl<'a> TreeBuilder<'a> {
+    fn step_state(&self, st: &BuildState, action: Action) -> StepOutcome {
+        let me = st.to_act as usize;
+        let opp = 1 - me;
+        match action {
+            Action::Fold => StepOutcome::Fold,
+            Action::Check => {
+                if st.checked {
+                    let aggressor = if self.config.carry_aggressor_through_checks.unwrap_or(false) {
+                        st.last_aggressor
+                    } else {
+                        None
+                    };
+                    if st.street == 2 {
+                        StepOutcome::Showdown
+                    } else {
+                        StepOutcome::Action(BuildState {
+                            street: st.street + 1,
+                            to_act: OOP,
+                            put: st.put,
+                            street_bet: [0.0, 0.0],
+                            last_increment: 0.0,
+                            num_raises: 0,
+                            last_aggressor: aggressor,
+                            checked: false,
+                        })
+                    }
+                } else {
+                    StepOutcome::Action(BuildState {
+                        to_act: st.to_act ^ 1,
+                        checked: true,
+                        put: st.put,
+                        street_bet: st.street_bet,
+                        last_increment: st.last_increment,
+                        num_raises: st.num_raises,
+                        last_aggressor: st.last_aggressor,
+                        street: st.street,
+                    })
+                }
+            }
+            Action::Call(to) => {
+                let mut put = st.put;
+                put[me] += to - st.street_bet[me];
+                let stack_after =
+                    self.config.effective_stack - (put[me] - self.config.starting_pot / 2.0);
+                let opp_stack_after =
+                    self.config.effective_stack - (put[opp] - self.config.starting_pot / 2.0);
+                let allin = stack_after <= 1e-9 || opp_stack_after <= 1e-9;
+                if st.street == 2 {
+                    StepOutcome::Showdown
+                } else if allin {
+                    StepOutcome::AllInRunout
+                } else {
+                    StepOutcome::Action(BuildState {
+                        street: st.street + 1,
+                        to_act: OOP,
+                        put,
+                        street_bet: [0.0, 0.0],
+                        last_increment: 0.0,
+                        num_raises: 0,
+                        last_aggressor: Some(st.to_act ^ 1),
+                        checked: false,
+                    })
+                }
+            }
+            Action::Bet(to) | Action::Raise(to) => {
+                let mut put = st.put;
+                put[me] += to - st.street_bet[me];
+                let mut street_bet = st.street_bet;
+                street_bet[me] = to;
+                let increment = to - st.street_bet[opp].max(st.street_bet[me]);
+                StepOutcome::Action(BuildState {
+                    street: st.street,
+                    to_act: st.to_act ^ 1,
+                    put,
+                    street_bet,
+                    last_increment: increment.max(st.last_increment),
+                    num_raises: st.num_raises + matches!(action, Action::Raise(_)) as u8,
+                    last_aggressor: st.last_aggressor,
+                    checked: st.checked,
+                })
+            }
+        }
+    }
+
+    fn is_donk_state(&self, st: &BuildState) -> bool {
+        st.to_act == OOP
+            && st.street > self.root_street
+            && st.last_aggressor == Some(IP)
+    }
+
+    fn describe_action(&self, st: &BuildState, action: Action) -> ActionMeta {
+        let me = st.to_act as usize;
+        let opp = 1 - me;
+        let stack_me = self.config.effective_stack - (st.put[me] - self.config.starting_pot / 2.0);
+        let pot = st.put[0] + st.put[1];
+        let facing = (st.street_bet[opp] - st.street_bet[me]).max(0.0);
+        let max_to = st.street_bet[me] + stack_me;
+        let donking = self.is_donk_state(st) && facing <= 1e-9;
+
+        match action {
+            Action::Fold => ActionMeta {
+                kind: "fold",
+                amount: 0.0,
+                pot_pct: None,
+                all_in: false,
+                is_donk: false,
+                removable: false,
+                short_label: "F".to_string(),
+                label: "Fold".to_string(),
+            },
+            Action::Check => ActionMeta {
+                kind: "check",
+                amount: 0.0,
+                pot_pct: None,
+                all_in: false,
+                is_donk: false,
+                removable: false,
+                short_label: "X".to_string(),
+                label: "Check".to_string(),
+            },
+            Action::Call(to) => {
+                let all_in = to >= max_to - 1e-6;
+                ActionMeta {
+                    kind: "call",
+                    amount: to,
+                    pot_pct: None,
+                    all_in,
+                    is_donk: false,
+                    removable: false,
+                    short_label: "C".to_string(),
+                    label: if all_in {
+                        format!("Call All-in ({})", trim_num_clean(to))
+                    } else {
+                        "Call".to_string()
+                    },
+                }
+            }
+            Action::Bet(amt) => {
+                let all_in = amt >= max_to - 1e-6;
+                let pct = if pot > 1e-9 { Some(amt / pot * 100.0) } else { None };
+                let pct_str = pct.map(format_pct_num).unwrap_or_else(|| "?".to_string());
+                let short_label = if all_in {
+                    "All-in".to_string()
+                } else if donking {
+                    format!("D{pct_str}")
+                } else {
+                    format!("B{pct_str}")
+                };
+                let label = if all_in {
+                    format!("All-in ({})", trim_num_clean(amt))
+                } else if donking {
+                    format!("Donk {pct_str}% ({})", trim_num_clean(amt))
+                } else {
+                    format!("Bet {pct_str}% ({})", trim_num_clean(amt))
+                };
+                ActionMeta {
+                    kind: if donking { "donk" } else { "bet" },
+                    amount: amt,
+                    pot_pct: pct,
+                    all_in,
+                    is_donk: donking,
+                    removable: true,
+                    short_label,
+                    label,
+                }
+            }
+            Action::Raise(to) => {
+                let all_in = to >= max_to - 1e-6;
+                let pot_after_call = pot + facing;
+                let pct = if pot_after_call > 1e-9 {
+                    Some((to - st.street_bet[opp]) / pot_after_call * 100.0)
+                } else {
+                    None
+                };
+                let pct_str = pct.map(format_pct_num).unwrap_or_else(|| "?".to_string());
+                let short_label = if all_in {
+                    "All-in".to_string()
+                } else {
+                    format!("R{pct_str}")
+                };
+                let label = if all_in {
+                    format!("All-in ({})", trim_num_clean(to))
+                } else {
+                    format!("Raise {pct_str}% ({})", trim_num_clean(to))
+                };
+                ActionMeta {
+                    kind: "raise",
+                    amount: to,
+                    pot_pct: pct,
+                    all_in,
+                    is_donk: false,
+                    removable: true,
+                    short_label,
+                    label,
+                }
+            }
+        }
+    }
+
+    fn root_state(&self) -> BuildState {
+        let half = self.config.starting_pot / 2.0;
+        BuildState {
+            street: self.root_street,
+            to_act: OOP,
+            put: [half, half],
+            street_bet: [0.0, 0.0],
+            last_increment: 0.0,
+            num_raises: 0,
+            last_aggressor: None,
+            checked: false,
+        }
+    }
+}
+
+fn validate_tree_config_for_build(
+    config: &TreeConfig,
+    root_street: u8,
+    strictness: Strictness,
+) -> Result<(), String> {
+    if !(config.starting_pot > 0.0 && config.starting_pot.is_finite())
+        || !(config.effective_stack > 0.0 && config.effective_stack.is_finite())
+    {
+        return Err("pot and stacks must be positive finite numbers".to_string());
+    }
+    if root_street > 2 {
+        return Err(format!("invalid root street {root_street}"));
+    }
+    for (player, streets) in [("OOP", &config.oop), ("IP", &config.ip)] {
+        for (street, sizing) in streets.iter().enumerate() {
+            for (field, list) in [
+                ("bet", &sizing.bet),
+                ("raise", &sizing.raise),
+                ("donk", &sizing.donk),
+            ] {
+                for size in list.iter() {
+                    let v = match size {
+                        BetSize::PotPct(p) => *p,
+                        BetSize::PrevMult(m) => *m,
+                        BetSize::AllIn => continue,
+                    };
+                    if !v.is_finite() {
+                        let sn = ["flop", "turn", "river"][street];
+                        return Err(format!(
+                            "{sn} {player} {field}: size {v} is not a finite number"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if strictness == Strictness::Strict {
+        for (player, streets) in [("OOP", &config.oop), ("IP", &config.ip)] {
+            for street in root_street as usize..3 {
+                let sizing = &streets[street];
+                let donk_used = player == "OOP" && street > root_street as usize;
+                for (field, list, used) in [
+                    ("bet", &sizing.bet, true),
+                    ("donk", &sizing.donk, donk_used),
+                ] {
+                    if !used {
+                        continue;
+                    }
+                    for size in list {
+                        if let BetSize::PrevMult(m) = size {
+                            let sn = ["flop", "turn", "river"][street];
+                            return Err(format!(
+                                "{sn} {player} {field}: '{m}x' is a raise-only size — use % of pot or 'a'"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_street_tokens(segments: &[(u8, Vec<String>)], tail: Option<(u8, u8)>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (street, toks) in segments {
+        if !toks.is_empty() {
+            parts.push(format!("{} {}", street_name(*street), toks.join("-")));
+        }
+    }
+    if let Some((street, player)) = tail {
+        let ends_same_street = segments.last().is_some_and(|(s, _)| *s == street);
+        if ends_same_street {
+            parts.push(player_name(player).to_string());
+        } else {
+            parts.push(format!("{} {}", street_name(street), player_name(player)));
+        }
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    parts.join(" → ")
+}
+
+fn push_street_token(segments: &mut Vec<(u8, Vec<String>)>, street: u8, token: String) {
+    if let Some((last_s, toks)) = segments.last_mut() {
+        if *last_s == street {
+            toks.push(token);
+            return;
+        }
+    }
+    segments.push((street, vec![token]));
+}
+
+/// Lightweight, zero-arena action-tree preview and validation for Edit Lines.
+/// Never expands chance cards or allocates solver arenas.
+pub fn preview_line_tree(
+    config: &TreeConfig,
+    root_street: u8,
+    path: &[LineStep],
+    lines: &[LineOp],
+) -> Result<LinePreviewResponse, String> {
+    validate_tree_config_for_build(config, root_street, Strictness::Strict)?;
+    let builder = TreeBuilder {
+        config,
+        root_street,
+        board_mask: 0,
+        max_nodes: None,
+        nodes: Vec::new(),
+        children: Vec::new(),
+        actions: Vec::new(),
+        num_hands: [0, 0],
+        data_size: [0, 0],
+    };
+
+    // 1. Validate every LineOp against the unmodified tree in O(depth).
+    let mut modifications: Vec<LineModificationInfo> = Vec::with_capacity(lines.len());
+    let mut valid_full_paths: Vec<Vec<LineStep>> = Vec::new();
+    let mut valid_count = 0usize;
+    let mut invalid_count = 0usize;
+
+    for (index, op) in lines.iter().enumerate() {
+        match op {
+            LineOp::RemovePath(_) | LineOp::RemoveChecked { .. } => {
+                let (steps, semantic_meta) = match op {
+                    LineOp::RemovePath(s) => (s.as_slice(), None),
+                    LineOp::RemoveChecked { steps, meta } => (steps.as_slice(), Some(meta)),
+                    _ => unreachable!(),
+                };
+                if steps.is_empty() {
+                    invalid_count += 1;
+                    modifications.push(LineModificationInfo {
+                        index,
+                        valid: false,
+                        error: Some("Line removal path cannot be empty".to_string()),
+                        under_removed_ancestor: false,
+                        node_path: Vec::new(),
+                        action: LineStep::Check,
+                        street: None,
+                        player: None,
+                        line_label: "(empty)".to_string(),
+                        action_label: "—".to_string(),
+                        short_action_label: "—".to_string(),
+                    });
+                    continue;
+                }
+                let node_path = steps[..steps.len() - 1].to_vec();
+                let target = steps.last().unwrap().clone();
+                let root_street_err = semantic_meta.and_then(|m| {
+                    (m.root_street != root_street).then(|| {
+                        format!(
+                            "Starting street changed (rule created for {}, current board is {})",
+                            street_name(m.root_street),
+                            street_name(root_street)
+                        )
+                    })
+                });
+                let target_err = root_street_err.or_else(|| validate_remove_target(&target).err());
+
+                let mut st = builder.root_state();
+                let mut segments: Vec<(u8, Vec<String>)> = Vec::new();
+                let mut walk_err: Option<String> = target_err;
+                let mut target_street: Option<u8> = semantic_meta.map(|m| m.target_street);
+                let mut target_player: Option<u8> = semantic_meta.map(|m| m.player);
+                let mut action_label = format_step_raw(&target);
+                let mut short_action_label = match &target {
+                    LineStep::Bet(x) => format!("B{}", trim_num_clean(*x)),
+                    LineStep::Raise(x) => format!("R{}", trim_num_clean(*x)),
+                    _ => format_step_raw(&target),
+                };
+
+                if semantic_meta.is_none_or(|m| m.root_street == root_street) {
+                    for (k, step) in steps.iter().enumerate() {
+                        let legal = builder.legal_actions(&st);
+                        if k + 1 == steps.len() {
+                            target_street = Some(st.street);
+                            target_player = Some(st.to_act);
+                            if walk_err.is_none() {
+                                if let Some(&act) = legal.iter().find(|&&a| step_matches_action(step, a)) {
+                                    if legal.len() <= 1 {
+                                        walk_err = Some("Cannot remove the last remaining action at a node".to_string());
+                                    } else {
+                                        let desc = builder.describe_action(&st, act);
+                                        action_label = desc.label.clone();
+                                        short_action_label = desc.short_label.clone();
+                                        if let Some(m) = semantic_meta {
+                                            if let Err(sem_err) = validate_semantic_meta(root_street, &st, &desc, m) {
+                                                walk_err = Some(sem_err);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    walk_err = Some(format!(
+                                        "Action {} no longer exists at {} {}",
+                                        format_step_raw(step),
+                                        street_name(st.street),
+                                        player_name(st.to_act)
+                                    ));
+                                }
+                            }
+                            break;
+                        }
+                        if let Some(&act) = legal.iter().find(|&&a| step_matches_action(step, a)) {
+                            let desc = builder.describe_action(&st, act);
+                            push_street_token(&mut segments, st.street, desc.short_label);
+                            match builder.step_state(&st, act) {
+                                StepOutcome::Action(next_st) => st = next_st,
+                                _ => {
+                                    if walk_err.is_none() {
+                                        walk_err = Some(format!(
+                                            "Line ends before step {} ({})",
+                                            k + 2,
+                                            format_step_raw(&steps[k + 1])
+                                        ));
+                                    }
+                                    break;
+                                }
+                            }
+                        } else {
+                            if walk_err.is_none() {
+                                walk_err = Some(format!(
+                                    "Path step {} ({}) no longer exists at {} {}",
+                                    k + 1,
+                                    format_step_raw(step),
+                                    street_name(st.street),
+                                    player_name(st.to_act)
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                let line_label = format_street_tokens(
+                    &segments,
+                    match (target_street, target_player) {
+                        (Some(s), Some(p)) => Some((s, p)),
+                        _ => None,
+                    },
+                );
+
+                let valid = walk_err.is_none();
+                if valid {
+                    valid_count += 1;
+                    valid_full_paths.push(steps.to_vec());
+                } else {
+                    invalid_count += 1;
+                }
+
+                modifications.push(LineModificationInfo {
+                    index,
+                    valid,
+                    error: walk_err,
+                    under_removed_ancestor: false,
+                    node_path,
+                    action: target,
+                    street: target_street,
+                    player: target_player,
+                    line_label: if line_label.is_empty() {
+                        format!(
+                            "{} {}",
+                            street_name(semantic_meta.map_or(root_street, |m| m.root_street)),
+                            player_name(semantic_meta.map_or(OOP, |m| m.player))
+                        )
+                    } else {
+                        line_label
+                    },
+                    action_label,
+                    short_action_label,
+                });
+            }
+            LineOp::Add(_) | LineOp::Remove(_) => {
+                // Legacy line ops are preserved as-is; Edit Lines UI manages RemovePath/RemoveChecked rules.
+                valid_count += 1;
+            }
+        }
+    }
+
+    // Mark rules whose ancestor action is also removed.
+    for m in &mut modifications {
+        if !m.valid {
+            continue;
+        }
+        let mut full = m.node_path.clone();
+        full.push(m.action.clone());
+        m.under_removed_ancestor = valid_full_paths
+            .iter()
+            .any(|p| p.len() < full.len() && steps_equal(p, &full[..p.len()]));
+    }
+
+    let is_removed = |node_path: &[LineStep], step: &LineStep| -> bool {
+        let mut full = Vec::with_capacity(node_path.len() + 1);
+        full.extend_from_slice(node_path);
+        full.push(step.clone());
+        valid_full_paths.iter().any(|p| steps_equal(p, &full))
+    };
+
+    // 2. Group valid modifications by node_path.
+    let mut modified_nodes: Vec<ModifiedNodeSummary> = Vec::new();
+    for m in &modifications {
+        if !m.valid {
+            continue;
+        }
+        if let Some(group) = modified_nodes
+            .iter_mut()
+            .find(|g| steps_equal(&g.node_path, &m.node_path))
+        {
+            if !group.removed.iter().any(|r| step_eq(&r.action, &m.action)) {
+                group.removed.push(LineRemovedItem {
+                    index: m.index,
+                    action: m.action.clone(),
+                    label: m.action_label.clone(),
+                    short_label: m.short_action_label.clone(),
+                });
+            }
+            group.under_removed_ancestor |= m.under_removed_ancestor;
+        } else {
+            // Recompute remaining actions at this node.
+            let mut st = builder.root_state();
+            let mut ok = true;
+            for step in &m.node_path {
+                let legal = builder.legal_actions(&st);
+                if let Some(&act) = legal.iter().find(|&&a| step_matches_action(step, a)) {
+                    match builder.step_state(&st, act) {
+                        StepOutcome::Action(next) => st = next,
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            let remaining = if ok {
+                builder
+                    .legal_actions(&st)
+                    .into_iter()
+                    .filter(|&a| !is_removed(&m.node_path, &action_to_step(a)))
+                    .map(|a| builder.describe_action(&st, a).label)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            modified_nodes.push(ModifiedNodeSummary {
+                node_path: m.node_path.clone(),
+                street: m.street.unwrap_or(root_street),
+                player: m.player.unwrap_or(OOP),
+                line_label: m.line_label.clone(),
+                removed: vec![LineRemovedItem {
+                    index: m.index,
+                    action: m.action.clone(),
+                    label: m.action_label.clone(),
+                    short_label: m.short_action_label.clone(),
+                }],
+                remaining,
+                under_removed_ancestor: m.under_removed_ancestor,
+            });
+        }
+    }
+
+    // 3. Walk `path` from root to build column list (clamping cleanly if a step is missing or removed).
+    let mut columns: Vec<LinePreviewColumn> = Vec::new();
+    let mut effective_path: Vec<LineStep> = Vec::new();
+    let mut cur_segments: Vec<(u8, Vec<String>)> = Vec::new();
+    let mut terminal_label: Option<String> = None;
+    let mut st = builder.root_state();
+    let mut tail: Option<(u8, u8)> = Some((st.street, st.to_act));
+
+    for depth in 0..=path.len() {
+        let legal = builder.legal_actions(&st);
+        let me = st.to_act as usize;
+        let opp = 1 - me;
+        let stack_me = config.effective_stack - (st.put[me] - config.starting_pot / 2.0);
+        let pot = st.put[0] + st.put[1];
+        let facing = (st.street_bet[opp] - st.street_bet[me]).max(0.0);
+        let donking = builder.is_donk_state(&st) && facing <= 1e-9;
+
+        let requested = path.get(depth);
+        let chosen_idx = requested.and_then(|req_step| {
+            let idx = legal.iter().position(|&a| step_matches_action(req_step, a))?;
+            let act_step = action_to_step(legal[idx]);
+            if is_removed(&effective_path, &act_step) {
+                None
+            } else {
+                Some(idx)
+            }
+        });
+
+        let mut col_actions: Vec<LinePreviewAction> = Vec::with_capacity(legal.len());
+        for (i, &act) in legal.iter().enumerate() {
+            let step = action_to_step(act);
+            let meta = builder.describe_action(&st, act);
+            let removed = is_removed(&effective_path, &step);
+            let selected = chosen_idx == Some(i);
+            let terminal = !matches!(builder.step_state(&st, act), StepOutcome::Action(_));
+            col_actions.push(LinePreviewAction {
+                step,
+                kind: meta.kind.to_string(),
+                amount: meta.amount,
+                pot_pct: meta.pot_pct,
+                all_in: meta.all_in,
+                is_donk: meta.is_donk,
+                removable: meta.removable,
+                removed,
+                selected,
+                terminal,
+                short_label: meta.short_label,
+                label: meta.label,
+            });
+        }
+
+        columns.push(LinePreviewColumn {
+            depth,
+            street: st.street,
+            player: st.to_act,
+            pot,
+            stack: stack_me,
+            facing,
+            is_donk: donking,
+            node_path: effective_path.clone(),
+            actions: col_actions,
+        });
+
+        if let Some(idx) = chosen_idx {
+            let act = legal[idx];
+            let step = action_to_step(act);
+            let meta = builder.describe_action(&st, act);
+            effective_path.push(step);
+            push_street_token(&mut cur_segments, st.street, meta.short_label);
+            match builder.step_state(&st, act) {
+                StepOutcome::Action(next_st) => {
+                    st = next_st;
+                    tail = Some((st.street, st.to_act));
+                }
+                StepOutcome::Fold => {
+                    terminal_label = Some("Fold".to_string());
+                    tail = None;
+                    break;
+                }
+                StepOutcome::Showdown => {
+                    terminal_label = Some("Showdown".to_string());
+                    tail = None;
+                    break;
+                }
+                StepOutcome::AllInRunout => {
+                    terminal_label = Some("All-in Runout".to_string());
+                    tail = None;
+                    break;
+                }
+            }
+        } else {
+            tail = Some((st.street, st.to_act));
+            break;
+        }
+    }
+
+    let current_line_label = format_street_tokens(&cur_segments, tail);
+
+    Ok(LinePreviewResponse {
+        root_street,
+        path: effective_path,
+        current_line_label: if current_line_label.is_empty() {
+            format!("{} {}", street_name(root_street), player_name(OOP))
+        } else {
+            current_line_label
+        },
+        terminal_label,
+        columns,
+        modifications,
+        modified_nodes,
+        valid_count,
+        invalid_count,
+    })
 }
 
 #[cfg(test)]

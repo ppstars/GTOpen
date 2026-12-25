@@ -2,6 +2,16 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.48.0 - 2026-12-22
+
+- **Edit Lines for 2-player postflop trees.** Click **Edit Lines** under Bet sizing to walk the action tree and remove individual bet, raise, donk, or all-in sizes at exact lines without changing your global bet sizing or other lines. Removed branches are pruned from the real tree (lowering node counts, RAM, VRAM, and solve time), stay in Browse, Batch Solve, saved `.gto` files, and exported Setup configs, and are re-checked if you change global settings.
+- This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
+
+## 1.47.0 - 2026-12-22
+
+- **Postflop GPU Memory Analysis.** Building a 2-player postflop tree now opens a GPU Memory Analysis popup showing estimated VRAM needs, available GPU budget, auto-selected execution mode (Full Resident, Terminal Scratch, Turn/River Grouping, or CPU Fallback), grouped turn/river card breakdown, memory breakdown, and system RAM usage. Click **Details** beside the memory summary to reopen it anytime.
+- This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
+
 ## 1.46.0 - 2026-12-19
 
 - Preview and import heads-up PioSolver setups. Pasted ranges apply when you switch players, build a tree or start solving.

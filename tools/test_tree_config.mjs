@@ -33,6 +33,7 @@ import {
       { bet: '75 a', raise: '50', donk: '' },
     ],
     icm: { stacks: [1000, 1000, 500], payouts: [50, 30, 20] },
+    lines: [{ RemovePath: [{ kind: 'Check' }, { kind: 'Check' }, { kind: 'Bet', amount: 30 }] }],
   };
   const exported = exportTreeConfig(form);
   assert.equal(exported.schema, TREE_CONFIG_SCHEMA);
@@ -40,6 +41,7 @@ import {
   assert.deepEqual(exported.positions, ['BB', 'BTN']);
   assert.equal(exported.allin_threshold, 67);
   assert.equal(exported.max_raises, 4);
+  assert.deepEqual(exported.lines, form.lines);
 
   const json = JSON.stringify(exported, null, 2);
   const parsed = parseTreeConfig(json);
@@ -57,6 +59,7 @@ import {
   assert.equal(parsed.max_raises, 4);
   assert.equal(parsed.oop[1].donk, '33');
   assert.deepEqual(parsed.icm, form.icm);
+  assert.deepEqual(parsed.lines, form.lines);
   assert.equal(defaultTreeConfigFilename(exported), 'gtopen-BB-vs-BTN-Qs9d4c.json');
 }
 

@@ -2486,20 +2486,44 @@ pub fn estimate_vram(spot: &crate::game::Spot) -> u64 {
     spot.vram_estimate_bytes()
 }
 
-/// (free, total) device VRAM in MB for GPU 0, or None if it can't be queried
-/// (no device / driver). Caches the primary-context handle so repeated queries
-/// don't re-init the device; `mem_get_info` always reads live free memory.
-pub fn vram_info_mb() -> Option<(u64, u64)> {
+fn mem_ctx() -> Option<&'static Arc<CudaContext>> {
     static MEM_CTX: std::sync::OnceLock<Option<Arc<CudaContext>>> = std::sync::OnceLock::new();
     // Without a CUDA runtime on the machine cudarc panics while loading it;
     // that is "no device" here, not a crash of the caller.
-    let ctx = MEM_CTX
+    MEM_CTX
         .get_or_init(|| {
             std::panic::catch_unwind(|| CudaContext::new(0).ok())
                 .ok()
                 .flatten()
         })
-        .as_ref()?;
+        .as_ref()
+}
+
+/// Basic GPU 0 hardware information queried from CUDA.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct GpuDeviceInfo {
+    pub name: String,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// GPU 0 model name and live `(free_bytes, total_bytes)`, or `None` if unavailable.
+pub fn device_info() -> Option<GpuDeviceInfo> {
+    let ctx = mem_ctx()?;
+    let (free, total) = ctx.mem_get_info().ok()?;
+    let name = ctx.name().unwrap_or_else(|_| "NVIDIA GPU".to_string());
+    Some(GpuDeviceInfo {
+        name,
+        free_bytes: free as u64,
+        total_bytes: total as u64,
+    })
+}
+
+/// (free, total) device VRAM in MB for GPU 0, or None if it can't be queried
+/// (no device / driver). Caches the primary-context handle so repeated queries
+/// don't re-init the device; `mem_get_info` always reads live free memory.
+pub fn vram_info_mb() -> Option<(u64, u64)> {
+    let ctx = mem_ctx()?;
     let (free, total) = ctx.mem_get_info().ok()?;
     Some((free as u64 / 1_000_000, total as u64 / 1_000_000))
 }

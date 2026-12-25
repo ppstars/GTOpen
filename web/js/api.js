@@ -123,6 +123,8 @@ export const api = {
   version: () => req('GET', '/api/version'),
   /** Name the two players of the loaded two-player spot (labels only, no rebuild). */
   setPositions: positions => req('POST', '/api/spot/positions', { positions }),
+  /** Lightweight action-tree preview & validation for Edit Lines (zero arenas). */
+  linePreview: body => req('POST', '/api/spot/line_preview', body),
   node: path => req('POST', mw() ? '/api/mw/node' : '/api/node', { path }),
   exploit: (path, exploiter) => req('POST', mw() ? '/api/mw/exploit' : '/api/exploit', { path, exploiter }),
   /** Why a bet (action `target`) gains over the check, hand by hand; `groups`

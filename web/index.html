@@ -183,6 +183,11 @@
           <thead><tr><th></th><th>flop</th><th>turn</th><th>river</th></tr></thead>
           <tbody id="sizes-body"></tbody>
         </table>
+        <div class="edit-lines-bar only-2" id="edit-lines-bar">
+          <button id="btn-edit-lines" type="button" class="btn ghost sm" data-tip="Remove specific bet, raise, donk, or all-in sizes at exact lines without changing global bet sizings.">Edit Lines</button>
+          <span id="edit-lines-status" class="edit-lines-status dim"></span>
+          <button id="btn-edit-lines-clean" type="button" class="btn ghost xs danger hidden" data-tip="Remove line modifications that no longer match the current global settings.">Remove invalid</button>
+        </div>
       </section>
       </div>
 
@@ -210,7 +215,10 @@
               <span id="run-state" class="ctl-state" tabindex="0"></span>
               <button id="btn-browse" class="btn ghost xs hidden" data-tip="Open this tree in Browse. You can look around while it solves.">BROWSE →</button>
             </div>
-            <div id="mem-info" class="mono dim" tabindex="0" data-tip="RAM is the solver's own data in this computer's normal memory. The GPU memory figure is the most a solve could take on the GPU; the real fit is checked when the solve starts, and a spot that does not fit is solved on the CPU instead."></div>
+            <div class="mem-info-row">
+              <div id="mem-info" class="mono dim" tabindex="0" data-tip="RAM is the solver's own data in this computer's normal memory. The GPU memory figure is the most a solve could take on the GPU; the real fit is checked when the solve starts, and a spot that does not fit is solved on the CPU instead."></div>
+              <button id="btn-gpu-details" type="button" class="btn ghost xs hidden" data-tip="Open the GPU Memory Analysis breakdown for the current 2-player postflop tree.">Details</button>
+            </div>
           </div>
           <div class="solve-progress" id="panel-progress">
             <div class="bignum-row">
@@ -601,6 +609,7 @@
     </div>
   </div>
 </dialog>
+<aside id="gpu-mem-modal" class="gpu-modal hidden" role="dialog" aria-modal="false" aria-labelledby="gpu-mem-title"></aside>
 <div id="toast"></div>
 
 <script type="module" src="js/app.js"></script>
