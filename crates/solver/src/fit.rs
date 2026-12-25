@@ -461,6 +461,9 @@ impl Solver {
         freqs: &[f32],
         label: String,
     ) -> Result<u32, String> {
+        if self.has_compact_iso() {
+            self.expand_compact_iso();
+        }
         let canon = self.canonical_path(path);
         let walk = self.walk_path(&canon)?;
         let node = &self.spot.tree.nodes[walk.node_idx as usize];
@@ -505,6 +508,9 @@ impl Solver {
     /// carry the old solve's weight and trail the target for hundreds of
     /// iterations, however fast the bounty settles.
     pub(crate) fn reset_node_average(&mut self, idx: u32) {
+        if self.has_compact_iso() {
+            self.expand_compact_iso();
+        }
         let node = &self.spot.tree.nodes[idx as usize];
         let p = node.player as usize;
         let n = node.num_children as usize * self.spot.hands[p].len();
@@ -635,6 +641,9 @@ impl Solver {
     /// inside `record_lock_edit` to make it one undoable edit. Returns the
     /// labels locked.
     pub fn materialize_fits(&mut self) -> Result<Vec<String>, String> {
+        if self.has_compact_iso() {
+            self.expand_compact_iso();
+        }
         let fits = std::mem::take(&mut self.fits);
         let mut done = Vec::new();
         let mut items: Vec<(u32, FitConstraint)> = fits.into_iter().collect();

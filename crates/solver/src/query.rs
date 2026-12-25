@@ -952,6 +952,9 @@ impl Solver {
         mode: LockMode,
         label: String,
     ) -> Result<(), String> {
+        if self.has_compact_iso() {
+            self.expand_compact_iso();
+        }
         // lock the orbit representative: that's the branch the solver visits,
         // and the lock then applies to all isomorphic runouts at once
         let (canon, perm) = self.canonical_path_with_perm(path);
