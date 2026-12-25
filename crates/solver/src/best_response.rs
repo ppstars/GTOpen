@@ -6,7 +6,7 @@ use std::{collections::HashMap, sync::Mutex};
 use crate::{
     cfr::Solver,
     game::{fold_cfv, showdown_cfv, sweep_buckets, Dealt},
-    scratch::Buf,
+    scratch::{Buf, Scratch},
     tree::{KIND_ACTION, KIND_CHANCE, KIND_TERM_FOLD, KIND_TERM_SHOWDOWN, SENTINEL},
 };
 
@@ -613,6 +613,22 @@ impl Solver {
         rec: Option<&Recorder>,
         out: &mut [f32],
     ) {
+        let mut scratch = Scratch::new();
+        self.br_into_s(node_idx, p, reach_o, dealt, free, rec, out, &mut scratch);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn br_into_s(
+        &self,
+        node_idx: u32,
+        p: usize,
+        reach_o: &[f32],
+        dealt: Dealt,
+        free: bool,
+        rec: Option<&Recorder>,
+        out: &mut [f32],
+        scratch: &mut Scratch,
+    ) {
         // Exact for this read-only traversal: zero opponent reach gives zero CFVs.
         if reach_o.iter().all(|&r| r <= 0.0) {
             return;
@@ -662,7 +678,7 @@ impl Solver {
             KIND_ACTION => {
                 let na = node.num_children as usize;
                 if node.player as usize == p {
-                    let mut vals = Buf::for_overwrite(nh);
+                    let mut vals = scratch.take_overwrite(nh);
                     // A running fit is the lock it will become: its average
                     // strategy, fixed for the best responder.
                     let fitted = if !self.fits.is_empty() && self.fits.contains_key(&node_idx) {
@@ -678,7 +694,7 @@ impl Solver {
                         for a in 0..na {
                             let child = spot.tree.children[node.children_start as usize + a];
                             vals.fill(0.0);
-                            self.br_into(child, p, reach_o, dealt, free, rec, &mut vals);
+                            self.br_into_s(child, p, reach_o, dealt, free, rec, &mut vals, scratch);
                             let sig = &lock[a * nh..(a + 1) * nh];
                             for i in 0..nh {
                                 out[i] += sig[i] * vals[i];
@@ -689,7 +705,7 @@ impl Solver {
                         for a in 0..na {
                             let child = spot.tree.children[node.children_start as usize + a];
                             vals.fill(0.0);
-                            self.br_into(child, p, reach_o, dealt, free, rec, &mut vals);
+                            self.br_into_s(child, p, reach_o, dealt, free, rec, &mut vals, scratch);
                             if a == 0 {
                                 out.copy_from_slice(&vals);
                             } else {
@@ -709,13 +725,14 @@ impl Solver {
                                 .insert(node_idx, pk);
                         }
                     }
+                    scratch.put(vals);
                 } else {
                     let o_pl = 1 - p;
                     let nh_o = spot.hands[o_pl].len();
-                    let mut sigma = Buf::for_overwrite(na * nh_o);
+                    let mut sigma = scratch.take_overwrite(na * nh_o);
                     self.average_strategy_view(node_idx, node, &mut sigma, free);
-                    let mut reach_buf = Buf::for_overwrite(nh_o);
-                    let mut vals = Buf::for_overwrite(nh);
+                    let mut reach_buf = scratch.take_overwrite(nh_o);
+                    let mut vals = scratch.take_overwrite(nh);
                     for a in 0..na {
                         let sig = &sigma[a * nh_o..(a + 1) * nh_o];
                         for j in 0..nh_o {
@@ -723,11 +740,14 @@ impl Solver {
                         }
                         let child = spot.tree.children[node.children_start as usize + a];
                         vals.fill(0.0);
-                        self.br_into(child, p, &reach_buf, dealt, free, rec, &mut vals);
+                        self.br_into_s(child, p, &reach_buf, dealt, free, rec, &mut vals, scratch);
                         for i in 0..nh {
                             out[i] += vals[i];
                         }
                     }
+                    scratch.put(vals);
+                    scratch.put(reach_buf);
+                    scratch.put(sigma);
                 }
             }
             _ => unreachable!(),
@@ -766,6 +786,22 @@ impl Solver {
         free: bool,
         policy: Option<&ReplyPolicy>,
         out: &mut [f32],
+    ) {
+        let mut scratch = Scratch::new();
+        self.avg_into_s(node_idx, p, reach_o, dealt, free, policy, out, &mut scratch);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn avg_into_s(
+        &self,
+        node_idx: u32,
+        p: usize,
+        reach_o: &[f32],
+        dealt: Dealt,
+        free: bool,
+        policy: Option<&ReplyPolicy>,
+        out: &mut [f32],
+        scratch: &mut Scratch,
     ) {
         // Exact for this read-only traversal: zero opponent reach gives zero CFVs.
         if reach_o.iter().all(|&r| r <= 0.0) {
@@ -816,7 +852,7 @@ impl Solver {
             KIND_ACTION => {
                 let na = node.num_children as usize;
                 if node.player as usize == p {
-                    let mut vals = Buf::for_overwrite(nh);
+                    let mut vals = scratch.take_overwrite(nh);
                     if let Some(picked) = policy.and_then(|pol| pol.nodes.get(&node_idx)) {
                         // every hand takes its one written-down action; an
                         // action no hand takes is not walked
@@ -826,33 +862,36 @@ impl Solver {
                             }
                             let child = spot.tree.children[node.children_start as usize + a];
                             vals.fill(0.0);
-                            self.avg_into(child, p, reach_o, dealt, free, policy, &mut vals);
+                            self.avg_into_s(child, p, reach_o, dealt, free, policy, &mut vals, scratch);
                             for i in 0..nh {
                                 if picked[i] as usize == a {
                                     out[i] = vals[i];
                                 }
                             }
                         }
+                        scratch.put(vals);
                         return;
                     }
-                    let mut sigma = Buf::for_overwrite(na * nh);
+                    let mut sigma = scratch.take_overwrite(na * nh);
                     self.average_strategy_view(node_idx, node, &mut sigma, free);
                     for a in 0..na {
                         let child = spot.tree.children[node.children_start as usize + a];
                         vals.fill(0.0);
-                        self.avg_into(child, p, reach_o, dealt, free, policy, &mut vals);
+                        self.avg_into_s(child, p, reach_o, dealt, free, policy, &mut vals, scratch);
                         let sig = &sigma[a * nh..(a + 1) * nh];
                         for i in 0..nh {
                             out[i] += sig[i] * vals[i];
                         }
                     }
+                    scratch.put(sigma);
+                    scratch.put(vals);
                 } else {
                     let o_pl = 1 - p;
                     let nh_o = spot.hands[o_pl].len();
-                    let mut sigma = Buf::for_overwrite(na * nh_o);
+                    let mut sigma = scratch.take_overwrite(na * nh_o);
                     self.average_strategy_view(node_idx, node, &mut sigma, free);
-                    let mut reach_buf = Buf::for_overwrite(nh_o);
-                    let mut vals = Buf::for_overwrite(nh);
+                    let mut reach_buf = scratch.take_overwrite(nh_o);
+                    let mut vals = scratch.take_overwrite(nh);
                     for a in 0..na {
                         let sig = &sigma[a * nh_o..(a + 1) * nh_o];
                         for j in 0..nh_o {
@@ -860,11 +899,14 @@ impl Solver {
                         }
                         let child = spot.tree.children[node.children_start as usize + a];
                         vals.fill(0.0);
-                        self.avg_into(child, p, &reach_buf, dealt, free, policy, &mut vals);
+                        self.avg_into_s(child, p, &reach_buf, dealt, free, policy, &mut vals, scratch);
                         for i in 0..nh {
                             out[i] += vals[i];
                         }
                     }
+                    scratch.put(vals);
+                    scratch.put(reach_buf);
+                    scratch.put(sigma);
                 }
             }
             _ => unreachable!(),
@@ -911,31 +953,36 @@ impl Solver {
         if denom <= 0.0 {
             return f64::NAN;
         }
-        let mut br = [0f64; 2];
-        for p in 0..2 {
+        let eval_br = |p: usize| -> f64 {
             let cfv = self.traverse_br(0, p, &spot.weights[1 - p], Dealt::default());
-            br[p] = spot.weights[p]
+            spot.weights[p]
                 .iter()
                 .zip(cfv.iter())
                 .map(|(&w, &v)| w as f64 * v as f64)
                 .sum::<f64>()
-                / denom;
-        }
+                / denom
+        };
         if spot.tree.config.general_sum() {
             // With rake the game is not zero-sum: compare against actual EVs.
-            let mut v = [0f64; 2];
-            for p in 0..2 {
+            // Run all four independent read-only traversals in parallel to keep
+            // every core busy across flop action/chance barriers.
+            let eval_avg = |p: usize| -> f64 {
                 let cfv = self.traverse_avg(0, p, &spot.weights[1 - p], Dealt::default());
-                v[p] = spot.weights[p]
+                spot.weights[p]
                     .iter()
                     .zip(cfv.iter())
                     .map(|(&w, &val)| w as f64 * val as f64)
                     .sum::<f64>()
-                    / denom;
-            }
-            ((br[0] - v[0]) + (br[1] - v[1])) / 2.0
+                    / denom
+            };
+            let ((br0, br1), (v0, v1)) = rayon::join(
+                || rayon::join(|| eval_br(0), || eval_br(1)),
+                || rayon::join(|| eval_avg(0), || eval_avg(1)),
+            );
+            ((br0 - v0) + (br1 - v1)) / 2.0
         } else {
-            (br[0] + br[1]) / 2.0
+            let (br0, br1) = rayon::join(|| eval_br(0), || eval_br(1));
+            (br0 + br1) / 2.0
         }
     }
 
