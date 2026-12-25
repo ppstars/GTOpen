@@ -117,6 +117,166 @@ impl Discounts {
     }
 }
 
+/// Canonical-only arena mapping for suit-isomorphic trees.
+/// Omits arena storage for mirrored twin branches (and forced `na == 1` nodes),
+/// keeping `Spot::tree.nodes` unchanged so downstream modules remain compatible.
+pub struct CompactIso {
+    /// Compact arena offset per `node_idx` (`u64::MAX` for twin / non-canonical nodes).
+    pub node_off: Vec<u64>,
+    /// Compact element counts per player.
+    pub data_size: [u64; 2],
+    /// For twin action nodes: `(canonical_node_idx, suit_perm_idx)` mapping canonical -> twin.
+    /// `(u32::MAX, 0)` for canonical / non-action nodes.
+    pub canon_of: Vec<(u32, u8)>,
+}
+
+impl CompactIso {
+    pub fn build(spot: &Spot) -> CompactIso {
+        let num_nodes = spot.tree.nodes.len();
+        let mut iso = CompactIso {
+            node_off: vec![u64::MAX; num_nodes],
+            data_size: [0u64; 2],
+            canon_of: vec![(u32::MAX, 0u8); num_nodes],
+        };
+        iso.walk_canon(spot, 0, Dealt::default());
+        // Resolve any nested twin chains (e.g. turn twin whose canonical child
+        // itself contains a river twin) so canon_of always points to a canonical node.
+        let perms = &spot.suit_perms;
+        let find_perm = |pm: [u8; 4]| -> u8 {
+            perms
+                .iter()
+                .position(|&q| q == pm)
+                .expect("composed suit permutation missing") as u8
+        };
+        for idx in 0..num_nodes {
+            let (mut c, mut k) = iso.canon_of[idx];
+            if c == u32::MAX {
+                continue;
+            }
+            let mut hops = 0;
+            while iso.canon_of[c as usize].0 != u32::MAX && hops < 4 {
+                let (c2, k2) = iso.canon_of[c as usize];
+                let p_outer = perms[k as usize];
+                let p_inner = perms[k2 as usize];
+                let composed = [
+                    p_outer[p_inner[0] as usize],
+                    p_outer[p_inner[1] as usize],
+                    p_outer[p_inner[2] as usize],
+                    p_outer[p_inner[3] as usize],
+                ];
+                c = c2;
+                k = find_perm(composed);
+                hops += 1;
+            }
+            iso.canon_of[idx] = (c, k);
+        }
+        iso
+    }
+
+    fn walk_canon(&mut self, spot: &Spot, node_idx: u32, dealt: Dealt) {
+        let node = &spot.tree.nodes[node_idx as usize];
+        match node.kind {
+            KIND_ACTION => {
+                let na = node.num_children as usize;
+                let p = node.player as usize;
+                if na > 1 {
+                    let off = self.data_size[p];
+                    self.node_off[node_idx as usize] = off;
+                    self.data_size[p] = off + (na as u64) * (spot.hands[p].len() as u64);
+                } else {
+                    // Single-action nodes are skipped unconditionally in CFR and return 1.0.
+                    self.node_off[node_idx as usize] = 0;
+                }
+                for a in 0..na {
+                    let child = spot.tree.children[node.children_start as usize + a];
+                    self.walk_canon(spot, child, dealt);
+                }
+            }
+            KIND_CHANCE => {
+                let (valid_arr, valid_len) = spot.perms_fixing_buf(&dealt);
+                let valid = &valid_arr[..valid_len];
+                let base = node.children_start as usize;
+                let mut cards = [0u8; 52];
+                let mut ncards = 0usize;
+                for c in 0..52u8 {
+                    if spot.tree.children[base + c as usize] != SENTINEL && !dealt.contains(c) {
+                        cards[ncards] = c;
+                        ncards += 1;
+                    }
+                }
+                let mut reps = [0u8; 52];
+                let mut k_reps = [0u8; 52];
+                for &c in &cards[..ncards] {
+                    let mut rep = c;
+                    let mut k_rep = 0u8;
+                    for &k in valid {
+                        let pc = crate::cards::permute_card(c, &spot.suit_perms[k]);
+                        if pc < rep {
+                            rep = pc;
+                            k_rep = k as u8;
+                        }
+                    }
+                    reps[c as usize] = rep;
+                    k_reps[c as usize] = k_rep;
+                }
+                // Traverse canonical representatives first.
+                for &c in &cards[..ncards] {
+                    if reps[c as usize] == c {
+                        let child = spot.tree.children[base + c as usize];
+                        self.walk_canon(spot, child, dealt.push(c));
+                    }
+                }
+                // Map mirrored twins to their canonical subtree + permutation.
+                for &c in &cards[..ncards] {
+                    let rep = reps[c as usize];
+                    if rep != c {
+                        let src = spot.tree.children[base + rep as usize];
+                        let dst = spot.tree.children[base + c as usize];
+                        self.mark_twin(spot, src, dst, k_reps[c as usize]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mark_twin(&mut self, spot: &Spot, src_idx: u32, dst_idx: u32, k: u8) {
+        let src = &spot.tree.nodes[src_idx as usize];
+        let dst = &spot.tree.nodes[dst_idx as usize];
+        debug_assert_eq!(src.kind, dst.kind);
+        match src.kind {
+            KIND_ACTION => {
+                self.canon_of[dst_idx as usize] = (src_idx, k);
+                for a in 0..src.num_children as usize {
+                    let s = spot.tree.children[src.children_start as usize + a];
+                    let d = spot.tree.children[dst.children_start as usize + a];
+                    self.mark_twin(spot, s, d, k);
+                }
+            }
+            KIND_CHANCE => {
+                let pm = &spot.suit_perms[k as usize];
+                let mut inv = [0u8; 4];
+                for i in 0..4 {
+                    inv[pm[i] as usize] = i as u8;
+                }
+                for c in 0..52u8 {
+                    let d = spot.tree.children[dst.children_start as usize + c as usize];
+                    if d == SENTINEL {
+                        continue;
+                    }
+                    let sc = crate::cards::permute_card(c, pm);
+                    let s = spot.tree.children[src.children_start as usize + sc as usize];
+                    if s != SENTINEL {
+                        self.mark_twin(spot, s, d, k);
+                    }
+                }
+                let _ = inv;
+            }
+            _ => {}
+        }
+    }
+}
+
 pub struct Solver {
     pub spot: Arc<Spot>,
     /// Arena storage mode (f32 or 16-bit compressed with per-node scaling).
@@ -168,6 +328,8 @@ pub struct Solver {
     pub(crate) regrets_ahead: u32,
     /// Exploit suit symmetries by traversing one chance branch per orbit.
     pub use_isomorphism: bool,
+    /// Optional canonical-only arena mapping (omits mirrored twin storage).
+    pub(crate) compact_iso: Option<Arc<CompactIso>>,
     /// Non-representative branches hold stale data until symmetrize() runs.
     sym_dirty: bool,
     /// True when loaded from a Small Save (river action arenas omitted; rivers
@@ -263,7 +425,15 @@ impl Solver {
 
     pub fn with_storage(spot: Arc<Spot>, storage: Storage) -> Solver {
         let num_nodes = spot.tree.nodes.len();
-        let ds = spot.tree.data_size;
+        let compact_iso = if spot.suit_perms.len() > 1 {
+            Some(Arc::new(CompactIso::build(&spot)))
+        } else {
+            None
+        };
+        let ds = match &compact_iso {
+            Some(iso) => iso.data_size,
+            None => spot.tree.data_size,
+        };
         let signed = |len: u64| match storage {
             Storage::F32 => Store::f32(len),
             Storage::Compressed => Store::i16(len, num_nodes),
@@ -293,12 +463,84 @@ impl Solver {
             carried: false,
             regrets_ahead: 0,
             use_isomorphism: true,
+            compact_iso,
             sym_dirty: false,
             is_small_save: false,
             turn_leaf_evs: None,
             river_cache: Arc::new(crate::river_solve::RiverCache::new()),
             #[cfg(test)]
             traversal_visits: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn data_off(&self, node_idx: u32, node: &Node) -> u64 {
+        match &self.compact_iso {
+            Some(iso) => iso.node_off[node_idx as usize],
+            None => node.data_offset,
+        }
+    }
+
+    /// True while this solver holds a canonical-only compact arena.
+    pub fn has_compact_iso(&self) -> bool {
+        self.compact_iso.is_some()
+    }
+
+    /// Expand a canonical-only compact arena back to the full tree arena
+    /// layout (copying canonical nodes to `node.data_offset` and symmetrizing
+    /// twin branches). Ensures 100% compatibility with saves, GPU, and locks.
+    pub fn expand_compact_iso(&mut self) {
+        let Some(iso) = self.compact_iso.take() else {
+            return;
+        };
+        let num_nodes = self.spot.tree.nodes.len();
+        let ds = self.spot.tree.data_size;
+        let signed = |len: u64| match self.storage {
+            Storage::F32 => Store::f32(len),
+            Storage::Compressed => Store::i16(len, num_nodes),
+        };
+        let unsigned = |len: u64| match self.storage {
+            Storage::F32 => Store::f32(len),
+            Storage::Compressed => Store::u16(len, num_nodes),
+        };
+        let new_regrets = [signed(ds[0]), signed(ds[1])];
+        let new_strat = [unsigned(ds[0]), unsigned(ds[1])];
+        let mut new_preds = self.preds.as_ref().map(|_| Box::new([signed(ds[0]), signed(ds[1])]));
+        let mut buf = Vec::new();
+        for idx in 0..num_nodes {
+            let src_off = iso.node_off[idx];
+            if src_off == u64::MAX {
+                continue;
+            }
+            let node = &self.spot.tree.nodes[idx];
+            if node.kind != KIND_ACTION {
+                continue;
+            }
+            let na = node.num_children as usize;
+            if na <= 1 {
+                continue;
+            }
+            let p = node.player as usize;
+            let n = na * self.spot.hands[p].len();
+            buf.resize(n, 0.0);
+            unsafe {
+                self.regrets[p].read_f32(idx as u32, src_off, n, &mut buf);
+                new_regrets[p].write_f32(idx as u32, node.data_offset, n, &buf);
+                self.strat[p].read_f32(idx as u32, src_off, n, &mut buf);
+                new_strat[p].write_f32(idx as u32, node.data_offset, n, &buf);
+                if let (Some(old_p), Some(new_p)) = (&self.preds, &mut new_preds) {
+                    old_p[p].read_f32(idx as u32, src_off, n, &mut buf);
+                    new_p[p].write_f32(idx as u32, node.data_offset, n, &buf);
+                }
+            }
+        }
+        self.regrets = new_regrets;
+        self.strat = new_strat;
+        self.preds = new_preds;
+        self.sym_dirty = true;
+        if self.use_isomorphism && self.spot.suit_perms.len() > 1 {
+            self.symmetrize_node(0, Dealt::default());
+            self.sym_dirty = false;
         }
     }
 
@@ -338,6 +580,7 @@ impl Solver {
             carried: self.carried,
             regrets_ahead: self.regrets_ahead,
             use_isomorphism: self.use_isomorphism,
+            compact_iso: self.compact_iso.clone(),
             sym_dirty: self.sym_dirty,
             is_small_save: self.is_small_save,
             turn_leaf_evs: self.turn_leaf_evs.clone(),
@@ -417,7 +660,10 @@ impl Solver {
             return;
         }
         let num_nodes = self.spot.tree.nodes.len();
-        let ds = self.spot.tree.data_size;
+        let ds = match &self.compact_iso {
+            Some(iso) => iso.data_size,
+            None => self.spot.tree.data_size,
+        };
         let mk = |len: u64| match self.storage {
             Storage::F32 => Store::f32(len),
             Storage::Compressed => Store::i16(len, num_nodes),
@@ -426,6 +672,15 @@ impl Solver {
     }
 
     pub fn iterate(&mut self) {
+        if self.compact_iso.is_some()
+            && (!self.use_isomorphism
+                || !self.fits.is_empty()
+                || self.trust.is_some()
+                || self.free_arenas.is_some()
+                || !self.locks.is_empty())
+        {
+            self.expand_compact_iso();
+        }
         if self.algo == Algorithm::PcfrPlus && self.preds.is_none() {
             self.ensure_preds();
         }
@@ -575,7 +830,7 @@ impl Solver {
         let nh = self.spot.hands[p].len();
         let na = node.num_children as usize;
         let n = na * nh;
-        let off = node.data_offset;
+        let off = self.data_off(node_idx, node);
         let (regrets, _, preds) = self.arenas(p, free);
         let preds = if self.algo == Algorithm::PcfrPlus {
             preds
@@ -639,7 +894,7 @@ impl Solver {
         let nh = self.spot.hands[p].len();
         let na = node.num_children as usize;
         let n = na * nh;
-        let off = node.data_offset;
+        let off = self.data_off(node_idx, node);
         let (regret_store, strat_store, preds) = self.arenas(p, free);
         let preds = if self.algo == Algorithm::PcfrPlus {
             preds
@@ -1501,7 +1756,32 @@ impl Solver {
             return;
         }
         let p = node.player as usize;
-        self.strategy_from(self.arenas(p, free).1, node, sigma);
+        if let Some(iso) = &self.compact_iso {
+            let (canon_idx, perm_k) = iso.canon_of[node_idx as usize];
+            if canon_idx != u32::MAX {
+                let canon_node = &self.spot.tree.nodes[canon_idx as usize];
+                let na = node.num_children as usize;
+                let nh = self.spot.hands[p].len();
+                let mut tmp = vec![0.0f32; na * nh];
+                self.strategy_from_at(
+                    self.arenas(p, free).1,
+                    iso.node_off[canon_idx as usize],
+                    canon_node,
+                    &mut tmp,
+                );
+                let tbl = &self.spot.hand_perm[p][perm_k as usize];
+                for a in 0..na {
+                    let sb = &tmp[a * nh..(a + 1) * nh];
+                    let db = &mut sigma[a * nh..(a + 1) * nh];
+                    for i in 0..nh {
+                        db[i] = sb[tbl[i] as usize];
+                    }
+                }
+                return;
+            }
+        }
+        let off = self.data_off(node_idx, node);
+        self.strategy_from_at(self.arenas(p, free).1, off, node, sigma);
     }
 
     /// Average strategy from the accumulated strategy arena, IGNORING any lock
@@ -1513,6 +1793,10 @@ impl Solver {
 
     /// Normalized cumulative strategy of `node` from the strategy arena `store`.
     fn strategy_from(&self, store: &Store, node: &Node, sigma: &mut [f32]) {
+        self.strategy_from_at(store, node.data_offset, node, sigma);
+    }
+
+    fn strategy_from_at(&self, store: &Store, off: u64, node: &Node, sigma: &mut [f32]) {
         let p = node.player as usize;
         let nh = self.spot.hands[p].len();
         let na = node.num_children as usize;
@@ -1522,7 +1806,7 @@ impl Solver {
         }
         match store {
             Store::F32(b) => {
-                let strat = unsafe { b.slice(node.data_offset, na * nh) };
+                let strat = unsafe { b.slice(off, na * nh) };
                 for i in 0..nh {
                     let mut sum = 0f64;
                     for a in 0..na {
@@ -1542,7 +1826,7 @@ impl Solver {
             }
             // Normalization cancels the scale: average directly on quants.
             Store::U16 { q, .. } => {
-                let qs = unsafe { q.slice(node.data_offset, na * nh) };
+                let qs = unsafe { q.slice(off, na * nh) };
                 for i in 0..nh {
                     let mut sum = 0u32;
                     for a in 0..na {
@@ -1592,6 +1876,10 @@ impl Solver {
     /// isomorphic siblings (suit-permuted), so queries and saves see a fully
     /// populated tree. Cheap no-op when nothing changed or no symmetry exists.
     pub fn ensure_symmetric(&mut self) {
+        if self.compact_iso.is_some() {
+            self.expand_compact_iso();
+            return;
+        }
         if !self.sym_dirty || !self.use_isomorphism || self.spot.suit_perms.len() < 2 {
             self.sym_dirty = false;
             return;

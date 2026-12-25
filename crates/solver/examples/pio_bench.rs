@@ -472,11 +472,12 @@ fn main() -> Result<(), String> {
         spot.hands[1].len()
     );
     println!(
-        "  tree: nodes={} action_nodes={} tree_bytes={:.2} MB arena_bytes={:.2} MB lines={}",
+        "  tree: nodes={} action_nodes={} tree_bytes={:.2} MB arena_bytes={:.2} MB compact_iso={} lines={}",
         spot.tree.nodes.len(),
         spot.num_action_nodes(),
         spot.tree.bytes() as f64 / 1e6,
         solver.arena_bytes() as f64 / 1e6,
+        solver.has_compact_iso(),
         line_ops.len()
     );
 
@@ -540,7 +541,9 @@ fn main() -> Result<(), String> {
     let solve_secs = t_solve.elapsed().as_secs_f64();
 
     // Final exact evaluation using the same average strategy
-    solver.ensure_symmetric();
+    if !solver.has_compact_iso() {
+        solver.ensure_symmetric();
+    }
     let half_pot = pot / 2.0;
     let denom = solver.pair_weight_sum();
     let mut ev_net = [0f64; 2];
