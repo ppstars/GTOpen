@@ -301,13 +301,14 @@ struct CliArgs {
     check_every: u32,
     dump_tree: Option<String>,
     out_json: Option<String>,
+    export_cfr: Option<String>,
     profile: bool,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        return Err("usage: pio_bench <script.txt> [--threads N] [--storage f32|i16] [--algo dcfr|cfr+|pcfr+] [--iso 0|1] [--target-chips X] [--max-iters N] [--check-every N] [--dump-tree PATH] [--out PATH] [--profile]".into());
+        return Err("usage: pio_bench <script.txt> [--threads N] [--storage f32|i16] [--algo dcfr|cfr+|pcfr+] [--iso 0|1] [--target-chips X] [--max-iters N] [--check-every N] [--dump-tree PATH] [--out PATH] [--export-cfr PATH] [--profile]".into());
     }
     let script = args[1].clone();
     let default_threads = std::thread::available_parallelism()
@@ -322,6 +323,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut check_every = 10u32;
     let mut dump_tree = None;
     let mut out_json = None;
+    let mut export_cfr = None;
     let mut profile = false;
 
     let mut i = 2;
@@ -367,6 +369,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--dump-tree" => dump_tree = Some(next(&mut i)?),
             "--out" => out_json = Some(next(&mut i)?),
+            "--export-cfr" => export_cfr = Some(next(&mut i)?),
             "--profile" => profile = true,
             other => return Err(format!("unknown arg: {other}")),
         }
@@ -384,6 +387,7 @@ fn parse_args() -> Result<CliArgs, String> {
         check_every,
         dump_tree,
         out_json,
+        export_cfr,
         profile,
     })
 }
@@ -628,6 +632,20 @@ fn main() -> Result<(), String> {
             .map(|x| format!("{:.4}", x))
             .collect::<Vec<_>>()
     );
+
+    if let Some(ref cfr_path) = args.export_cfr {
+        let tc = Instant::now();
+        let bytes = solver::pio_cfr::save_pio_cfr(
+            &solver,
+            cfr_path,
+            solver::pio_cfr::CfrSaveMode::Full,
+            |_| {},
+        )?;
+        println!(
+            "exported cfr -> {cfr_path}: {bytes} bytes in {:.3}s",
+            tc.elapsed().as_secs_f64()
+        );
+    }
 
     if let Some(ref out_path) = args.out_json {
         let summary = serde_json::json!({
