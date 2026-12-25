@@ -801,32 +801,22 @@ pub fn showdown_cfv(
         return;
     }
 
-    let mut t_all = 0f64;
-    let mut s_all = [0f64; 52];
-    for &(_, j) in opps {
-        unsafe {
-            let r_f32 = *reach_opp.get_unchecked(j as usize);
-            if r_f32 != 0.0 {
-                let r = r_f32 as f64;
-                let h = hands_opp.get_unchecked(j as usize);
-                t_all += r;
-                *s_all.get_unchecked_mut(h.c1 as usize) += r;
-                *s_all.get_unchecked_mut(h.c2 as usize) += r;
-            }
-        }
-    }
-    if t_all == 0.0 {
+    // 2-pass raked path (eliminates the separate t_all/s_all pre-pass and
+    // zero-fill of a 10.6 KiB [f64; 1326] array):
+    //   win*lo + lose*hi + tie*(valid - lo - hi)
+    //     = (win - tie)*lo + (lose - tie)*hi + tie*valid
+    // Pass 1 (ascending) stores `lo` sequentially in `lower[k]` and drains the
+    // tail of `opps` to obtain `t_all`/`s_all` for free.
+    let n_mine = mine.len();
+    if n_mine == 0 || n_opps == 0 {
         return;
     }
-
-    // Pass 1 (ascending): strictly weaker opponent reach for each of my hands.
-    // Keep both sweeps in f64 until the tie mass and payoff are complete.
-    let mut lower = [0f64; NUM_COMBOS];
+    let mut lower = [std::mem::MaybeUninit::<f64>::uninit(); NUM_COMBOS];
+    let mut t_all = 0f64;
+    let mut s_all = [0f64; 52];
     {
-        let mut t = 0f64;
-        let mut s = [0f64; 52];
         let mut j = 0usize;
-        for &(stren, i) in mine {
+        for (k, &(stren, i)) in mine.iter().enumerate() {
             unsafe {
                 while j < n_opps && opps.get_unchecked(j).0 < stren {
                     let jj = opps.get_unchecked(j).1 as usize;
@@ -834,25 +824,47 @@ pub fn showdown_cfv(
                     if r_f32 != 0.0 {
                         let r = r_f32 as f64;
                         let h = hands_opp.get_unchecked(jj);
-                        t += r;
-                        *s.get_unchecked_mut(h.c1 as usize) += r;
-                        *s.get_unchecked_mut(h.c2 as usize) += r;
+                        t_all += r;
+                        *s_all.get_unchecked_mut(h.c1 as usize) += r;
+                        *s_all.get_unchecked_mut(h.c2 as usize) += r;
                     }
                     j += 1;
                 }
                 let h = hands_me.get_unchecked(i as usize);
-                *lower.get_unchecked_mut(i as usize) =
-                    t - *s.get_unchecked(h.c1 as usize) - *s.get_unchecked(h.c2 as usize);
+                let lo =
+                    t_all - *s_all.get_unchecked(h.c1 as usize) - *s_all.get_unchecked(h.c2 as usize);
+                lower.get_unchecked_mut(k).write(lo);
             }
         }
+        // Drain remaining opponents to complete t_all / s_all in one pass.
+        while j < n_opps {
+            unsafe {
+                let jj = opps.get_unchecked(j).1 as usize;
+                let r_f32 = *reach_opp.get_unchecked(jj);
+                if r_f32 != 0.0 {
+                    let r = r_f32 as f64;
+                    let h = hands_opp.get_unchecked(jj);
+                    t_all += r;
+                    *s_all.get_unchecked_mut(h.c1 as usize) += r;
+                    *s_all.get_unchecked_mut(h.c2 as usize) += r;
+                }
+            }
+            j += 1;
+        }
+    }
+    if t_all == 0.0 {
+        return;
     }
 
     // Pass 2 (descending): strictly stronger opponent reach, then finalize.
+    let tie_f = tie as f64;
+    let win_m_tie = win as f64 - tie_f;
+    let lose_m_tie = lose as f64 - tie_f;
     {
         let mut t = 0f64;
         let mut s = [0f64; 52];
         let mut j = n_opps;
-        for &(stren, i) in mine.iter().rev() {
+        for (k, &(stren, i)) in mine.iter().enumerate().rev() {
             unsafe {
                 while j > 0 && opps.get_unchecked(j - 1).0 > stren {
                     j -= 1;
@@ -879,10 +891,9 @@ pub fn showdown_cfv(
                     - *s_all.get_unchecked(h.c1 as usize)
                     - *s_all.get_unchecked(h.c2 as usize)
                     + same_r as f64;
-                let lo = *lower.get_unchecked(i as usize);
-                let ti = valid - lo - higher;
+                let lo = lower.get_unchecked(k).assume_init();
                 *out.get_unchecked_mut(i as usize) =
-                    (win as f64 * lo + lose as f64 * higher + tie as f64 * ti) as f32;
+                    (win_m_tie * lo + lose_m_tie * higher + tie_f * valid) as f32;
             }
         }
     }
