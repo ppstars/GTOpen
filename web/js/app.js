@@ -23,6 +23,7 @@ import { initShare, SHARE_LEVEL } from './share.js';
 import { cleanPositions, tabLabel, withPositions } from './positions.js';
 import { startTab, DEFAULT_TAB, TAB_STORE } from './start_tab.js';
 import { exportTreeConfig, parseTreeConfig, defaultTreeConfigFilename } from './tree_config.js';
+import { initSetupConfigs } from './setup_configs.js';
 import {
   subsetSizes, parseFlopList, formatBytes, formatDuration, formatEta, defaultOutputDir, buildBatchRequest,
 } from './batch_solve.js';
@@ -34,7 +35,7 @@ import {
   removeInvalidModifications, cloneLines,
 } from './edit_lines.js';
 import {
-  DEFAULT_KEEP, computeMenuStats, rootStreetFromBoard, stageLabel, formatSecs, formatSimplifySummary,
+  DEFAULT_KEEP, computeMenuStats, rootStreetFromBoard, stageLabel, formatSecs, formatSimplifySummary, normalizeSimplifyConfig, formatGpuNoteZh,
 } from './simplify.js';
 
 const $ = id => document.getElementById(id);
@@ -640,21 +641,21 @@ function collectSizes(who) {
 // ---- memory / GPU-eligibility readout -------------------------------------
 function gpuPlanText(info) {
   if (info.gpu_available === undefined) return ''; // server too old to report it
-  if (!info.gpu_available) return 'no GPU in use: solves on the CPU';
+  if (!info.gpu_available) return '未使用 GPU：将由 CPU 求解';
   const budget = (info.gpu_cap_mb / 1000).toFixed(1);
-  if (!info.vram_mb) return `${budget} GB of GPU memory free`;
-  if (info.vram_mb <= info.gpu_cap_mb) return `fits the GPU (${budget} GB free)`;
+  if (!info.vram_mb) return `可用显存 ${budget} GB`;
+  if (info.vram_mb <= info.gpu_cap_mb) return `显存充足，可直接使用 GPU（可用 ${budget} GB）`;
   // a spot too big to fit whole can also run on the GPU a part at a time
   if (info.gpu_min_mb > 0) {
     return info.gpu_min_mb <= info.gpu_cap_mb
-      ? `fits the GPU a part at a time (${budget} GB free)`
-      : `too big for the GPU (${budget} GB free): solves on the CPU`;
+      ? `显存支持 GPU 分组流式求解（可用 ${budget} GB）`
+      : `树过大，超出显存上限（可用 ${budget} GB）：将由 CPU 求解`;
   }
-  return `may not fit the GPU (${budget} GB free): checked when the solve starts`;
+  return `可能超出显存上限（可用 ${budget} GB）：启动求解时自动检测`;
 }
 function memSummary(info) {
-  const ram = info.arena_mb < 5 ? 'RAM under 0.01 GB' : `RAM about ${(info.arena_mb / 1000).toFixed(2)} GB`;
-  const vram = info.vram_mb ? ` · GPU memory up to about ${(info.vram_mb / 1000).toFixed(2)} GB` : '';
+  const ram = info.arena_mb < 5 ? '内存低于 0.01 GB' : `内存约 ${(info.arena_mb / 1000).toFixed(2)} GB`;
+  const vram = info.vram_mb ? ` · 显存峰值约 ${(info.vram_mb / 1000).toFixed(2)} GB` : '';
   const plan = gpuPlanText(info);
   return `${ram}${vram}${plan ? ' · ' + plan : ''}`;
 }
@@ -662,9 +663,9 @@ function memSummary(info) {
 // has actually started this session; until then the estimate line carries the plan.
 function computeText(st) {
   if (!st.tree) return '';
-  if (st.gpu) return st.state === 'running' ? '⚡ computing on GPU' : '⚡ solved on GPU';
-  if (st.gpu_note) return `△ ${st.gpu_note}`;
-  if (st.state === 'running') return st.tree.gpu_available ? 'starting GPU…' : 'computing on CPU';
+  if (st.gpu) return st.state === 'running' ? '⚡ 正在使用 GPU 求解' : '⚡ 已由 GPU 求解完成';
+  if (st.gpu_note) return `△ ${formatGpuNoteZh(st.gpu_note)}`;
+  if (st.state === 'running') return st.tree.gpu_available ? '正在启动 GPU…' : '正在使用 CPU 求解';
   return ''; // built/loaded, not solved: the estimate line already covers it
 }
 
@@ -673,7 +674,7 @@ function computeText(st) {
 function detailLine(info, st) {
   const compute = computeText(st);
   const hands = info.hands ? info.hands.join('/') : `${info.hands_oop}/${info.hands_ip}`;
-  return `${info.action_nodes.toLocaleString()} decisions · hands ${hands} · ` +
+  return `${info.action_nodes.toLocaleString()} 个决策点 · 手牌组合 ${hands} · ` +
     `${memSummary(info)}${compute ? ` · ${compute}` : ''}`;
 }
 
@@ -886,6 +887,8 @@ let lineValSeq = 0;
 let lastLineValKey = '';
 function scheduleLineValidation({ force = false } = {}) {
   if (setupPlayers === 3 || state.customLines.length === 0) {
+    clearTimeout(lineValTimer);
+    ++lineValSeq;
     state.customLinesValidation = null;
     lastLineValKey = '';
     syncEditLinesUi();
@@ -1178,7 +1181,7 @@ function syncRunState() {
 /** SOLVE/RE-SOLVE/REBUILD & SOLVE, and the controls that only apply mid-run. */
 function syncSolveActions() {
   const st = state.status;
-  const running = st?.state === 'running';
+  const running = st?.state === 'running' || simplifyState.running;
   const done = !!st && st.iteration > 0 && (st.state === 'done' || st.state === 'stopped');
   const label = state.drift ? 'REBUILD & SOLVE' : done ? 'RE-SOLVE' : 'SOLVE';
   for (const id of ['btn-solve', 'btn-solve-top']) {
@@ -1195,7 +1198,7 @@ function syncSolveActions() {
   for (const id of ['btn-stop', 'btn-stop-top']) $(id).classList.toggle('hidden', !running);
   // STOP answers at once: both buttons say "stopping" from the click until
   // the solve has ended (it finishes its iteration and measures one last time)
-  const stopping = running && state.stopping;
+  const stopping = running && (state.stopping || simplifyState.stopping);
   for (const id of ['btn-stop', 'btn-stop-top']) {
     $(id).disabled = !running || stopping;
     $(id).classList.toggle('busy', stopping);
@@ -1393,15 +1396,16 @@ $('btn-stop').addEventListener('click', async () => {
   if (simplifyState.running) {
     if (simplifyState.stopping) return;
     simplifyState.stopping = true;
-    $('status-text').textContent = 'stopping simplification…';
-    try { await api.simplifyStop(); } catch (e) { simplifyState.stopping = false; reportError(e); }
+    syncSolveActions();
+    $('status-text').textContent = '正在停止简化…';
+    try { await api.simplifyStop(); } catch (e) { simplifyState.stopping = false; syncSolveActions(); reportError(e); }
     pollSimplifyStatus();
     return;
   }
   if (state.stopping) return;
   state.stopping = true;
   refreshSession(); // the buttons and the status lines say "stopping" at once
-  $('status-text').textContent = $('status-text').textContent.replace(/^running/, 'stopping');
+  $('status-text').textContent = $('status-text').textContent.replace(/^求解中/, '正在停止');
   // the request returns when the solve has ended, so show that end right away
   try { await api.stop(); } catch (e) { state.stopping = false; reportError(e, () => api.stop()); }
   pollStatus();
@@ -1476,11 +1480,20 @@ async function pollStatus(epoch = statusPollEpoch) {
   state.status = st;
   if (st.state !== 'running') state.stopping = false;
   const pill = $('status-pill');
-  pill.className = '';
-  if (st.state === 'running') pill.classList.add('running');
-  else if (st.state === 'done') pill.classList.add('done');
-  else if (st.state === 'ready') pill.classList.add('ready');
-  $('status-text').textContent = (state.stopping ? 'stopping' : st.state) + (st.state === 'running' ? ` · iter ${st.iteration}` : '');
+  if (!simplifyState.running || st.state === 'running') {
+    const stateZh = {
+      running: '求解中',
+      done: '已完成',
+      stopped: '已停止',
+      ready: '已就绪',
+      idle: '空闲',
+    };
+    pill.className = '';
+    if (st.state === 'running') pill.classList.add('running');
+    else if (st.state === 'done') pill.classList.add('done');
+    else if (st.state === 'ready') pill.classList.add('ready');
+    $('status-text').textContent = (state.stopping ? '正在停止' : (stateZh[st.state] || st.state)) + (st.state === 'running' ? ` · 第 ${st.iteration} 轮` : '');
+  }
   // a My Hands check works the solver too (it solves each hand's flop): say
   // so here, on every tab, with the way to its progress and its STOP
   const hands = st.state === 'running' ? '' : handsBusy();
@@ -1934,16 +1947,67 @@ function downloadTreeConfigJson(cfg) {
   return a.download;
 }
 
-async function applyImportedTreeConfig(text, sourceLabel = 'config') {
-  const cfg = parseTreeConfig(text);
+async function captureSetupConfig() {
+  await rangesReady;
+  if (!await commitRange()) throw Error('Check the hand range before saving.');
+  const form = readCurrentSetupFormForConfig();
+  form.icm = postflopIcm.request(); // Reject invalid payouts instead of silently dropping them.
+  const config = exportTreeConfig(form);
+  parseTreeConfig(config);
+  const target = +$('run-target').value;
+  const timeout = +$('run-timeout').value;
+  if (!(target > 0 && timeout > 0)) throw Error('Enter a positive solve target and timeout.');
+  config.setup_options = { target, timeout };
+  if (form.players === 2) {
+    config.setup_options.simplify = currentSimplifyRequest();
+  } else {
+    config.setup_options.engine = $('run-engine').value;
+    config.setup_options.algorithm = $('run-algo').value;
+  }
+  return config;
+}
+
+async function applyStoredSetup(raw) {
+  const cfg = parseTreeConfig(raw);
+  const opts = raw.setup_options;
+  await rangesReady;
+  // Validate all ranges before replacing any part of the form.
+  const texts = cfg.players === 3 ? cfg.ranges : [cfg.range_oop, cfg.range_ip];
+  const weights = await Promise.all(texts.map(async text => text.trim()
+    ? Float32Array.from((await api.parseRange(text)).weights) : new Float32Array(1326)));
+  const first = cfg.players === 3 ? THREE_SLOT : 0;
+  commitRange.discard();
+  weights.forEach((w, i) => { editor.ranges[first + i] = w; });
   // Clear board explicitly when imported config has no board
   if (!cfg.board) {
     state.board = [];
     renderBoardInput();
     renderDeckPicker();
   }
-  await applySpotToSetup(cfg, { ranges: true });
+  await applySpotToSetup(cfg, { ranges: false });
+  selectRangeTab(first);
+  editor.errorEl.hidden = true;
+  if (opts) {
+    if (Number.isFinite(opts.target) && opts.target > 0) $('run-target').value = opts.target;
+    if (Number.isFinite(opts.timeout) && opts.timeout > 0) $('run-timeout').value = opts.timeout;
+    if (cfg.players === 2) {
+      const simp = normalizeSimplifyConfig(opts.simplify);
+      simplifyState.target = simp?.target ?? 'off';
+      simplifyState.keep = simp?.keep ?? [...DEFAULT_KEEP];
+      syncSimplifyUi();
+    } else {
+      if (['auto', 'cpu', 'gpu'].includes(opts.engine)) $('run-engine').value = opts.engine;
+      if (['dcfr', 'cfr+', 'pcfr+'].includes(opts.algorithm)) $('run-algo').value = opts.algorithm;
+    }
+    refreshSession();
+  }
   clearError();
+}
+
+initSetupConfigs({ api, serverLevel, capture: captureSetupConfig, apply: applyStoredSetup, toast });
+
+async function applyImportedTreeConfig(text, sourceLabel = 'config') {
+  await applyStoredSetup(JSON.parse(text));
   toast(`Imported ${sourceLabel}`);
 }
 
@@ -2402,8 +2466,8 @@ function syncSimplifyUi() {
   const countEl = $('simplify-count');
   if (countEl) {
     countEl.textContent = stats.total === 1
-      ? '1 candidate menu · Solves directly without RBR'
-      : `${stats.total} candidate menus · One menu across all runouts`;
+      ? '1 套候选菜单 · 直接求解（无需 RBR 筛选）'
+      : `${stats.total} 套候选菜单 · 跨牌面统一选一套`;
   }
 }
 
@@ -2411,7 +2475,7 @@ document.querySelectorAll('#simplify-target-seg .seg-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     const val = btn.dataset.simplifyTarget;
     if (val !== 'off' && !serverSimplifies) {
-      toast('Restart GTOpen to enable automatic simplification', true);
+      toast('请重启 GTOpen 以启用自动尺度简化', true);
       return;
     }
     simplifyState.target = val;
@@ -2451,14 +2515,14 @@ function renderSimplifyStatus(st) {
     }
     return;
   }
-  const cand = st.candidate_total ? ` · candidate ${st.candidate_index || 0}/${st.candidate_total}` : '';
+  const cand = st.candidate_total ? ` · 候选 ${st.candidate_index || 0}/${st.candidate_total}` : '';
   const acc = st.current_exploit_pct > 0 ? ` · ${st.current_exploit_pct.toFixed(2)}% pot` : '';
-  const eta = st.eta_secs != null && st.eta_secs > 0 ? ` · ~${formatSecs(st.eta_secs)} left` : '';
+  const eta = st.eta_secs != null && st.eta_secs > 0 ? ` · 预计剩余 ${formatSecs(st.eta_secs)}` : '';
   const eng = st.engine ? ` · ${st.engine.toUpperCase()}` : '';
   titleEl.textContent = `${stageLabel(st.stage)}${st.position ? ` · ${st.position}` : ''}`;
   metaEl.textContent = `${st.board || ''}${cand}${acc}${eng} · ${formatSecs(st.elapsed_secs)}${eta}`.replace(/^\s*·\s*/, '');
   rowsEl.innerHTML = st.error ? `<div class="simplify-warn">${st.error}</div>` : '';
-  noteEl.textContent = st.gpu_note || '';
+  noteEl.textContent = formatGpuNoteZh(st.gpu_note || '');
 }
 
 async function pollSimplifyStatus() {
@@ -2469,19 +2533,22 @@ async function pollSimplifyStatus() {
     simplifyState.running = !!st?.running;
     if (!simplifyState.running) simplifyState.stopping = false;
     renderSimplifyStatus(st);
-    $('btn-solve')?.classList.toggle('hidden', simplifyState.running);
-    $('btn-stop')?.classList.toggle('hidden', !simplifyState.running);
+    syncSolveActions();
     if (simplifyState.running) {
-      $('status-text').textContent = `${stageLabel(st.stage)} · ${st.position || ''}`;
+      const pill = $('status-pill');
+      pill.className = 'running';
+      $('status-text').textContent = simplifyState.stopping
+        ? '正在停止简化…'
+        : `${stageLabel(st.stage)}${st.position ? ` · ${st.position}` : ''}`;
       simplifyState.pollTimer = setTimeout(pollSimplifyStatus, 450);
     } else if (st?.stage === 'done') {
       simplifyState.activePruned = true;
       await pollStatus();
-      toast(`Simplified ${st.position}: ${st.selected?.display || ''}`);
+      toast(`简化完成 ${st.position}：${st.selected?.display || ''}`);
     } else if (st?.stage === 'error') {
-      reportError(new Error(st.error || 'Simplification failed'));
+      reportError(new Error(st.error || '自动尺度简化失败'));
     } else if (st?.stage === 'stopped') {
-      toast('Simplification stopped');
+      toast('已停止自动尺度简化');
     }
   } catch { /* ignore transient poll errors */ }
 }
@@ -2501,8 +2568,17 @@ async function startSimplifySolve() {
         return;
       }
       const overridable = pre.report.issues.filter(i => i.overridable);
-      const msg = overridable.map(i => `• ${i.message}`).join('\n')
-        + '\n\nApply these temporary settings for this simplification run only? (Your Setup inputs will not be modified.)';
+      const issueText = i => {
+        if (i.kind === 'add_allin_off') {
+          return '简化过程中会单独保留合法全下，但当前 Setup 中未开启全局「Add all-in」。';
+        }
+        if (i.kind === 'donk_enabled') {
+          return '简化过程中会临时关闭 OOP 的 Donk 下注（保留 Probe），但当前 Setup 中已配置 OOP Donk 尺度。';
+        }
+        return i.message;
+      };
+      const msg = overridable.map(i => `• ${issueText(i)}`).join('\n')
+        + '\n\n是否仅对本次简化临时应用以上设置？（不会修改你原本的 Setup 配置）';
       if (!confirm(msg)) return;
       simp = currentSimplifyRequest({
         allow_temp_add_allin: overridable.some(i => i.kind === 'add_allin_off'),
@@ -2514,6 +2590,18 @@ async function startSimplifySolve() {
         return;
       }
     }
+    const rs = rootStreetFromBoard(spot.board);
+    const localStats = computeMenuStats(collectSizes(simp.target), simp.keep, rs);
+    const serverCount = pre.report.candidate_count;
+    const serverKeep = pre.report.effective_keep || [];
+    const keepDiff = serverKeep.some((v, i) => v !== localStats.effectiveKeep[i]);
+    if (serverCount !== localStats.total || keepDiff) {
+      const msg = `服务端预检结果与本地预览不一致：\n`
+        + `• 本地预览：${localStats.total} 套菜单（保留 ${localStats.effectiveKeep.join('/')}）\n`
+        + `• 服务端实际：${serverCount} 套菜单（保留 ${serverKeep.join('/')}）\n\n`
+        + `是否按服务端的实际预检结果继续？`;
+      if (!confirm(msg)) return;
+    }
     clearError();
     simplifyState.activePruned = false;
     await api.simplifyStart({
@@ -2523,7 +2611,8 @@ async function startSimplifySolve() {
       max_seconds: maxSeconds,
     });
     simplifyState.running = true;
-    toast(`Simplifying ${simp.target.toUpperCase()} (${pre.report.candidate_count} menus)…`);
+    syncSolveActions();
+    toast(`开始自动尺度简化 ${simp.target.toUpperCase()}（共 ${pre.report.candidate_count} 套候选）…`);
     pollSimplifyStatus();
   } catch (e) {
     reportError(e);

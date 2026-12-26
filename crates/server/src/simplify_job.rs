@@ -26,8 +26,9 @@ use solver::{
     simplify::{
         active_bet_streets, audit_pruned_tree, build_menu_masks, build_pruned_spot,
         default_keep, derive_effective_config, enumerate_menus, extract_candidate_bets,
-        format_pct_short, pick_top_k_indices, pick_winner_index, preflight_simplify,
-        CandidateMenu, PrecisionSchedule, PreflightReport, SimplifyConfig, SimplifyTarget,
+        format_pct_exact, intervals_overlap, pick_top_k_indices, pick_winner_index,
+        preflight_simplify, CandidateMenu, PrecisionSchedule, PreflightReport, SimplifyConfig,
+        SimplifyTarget,
     },
     tree::{BetSize, LineOp},
 };
@@ -35,7 +36,7 @@ use solver::{
 #[cfg(feature = "gpu")]
 use crate::gpu_enabled;
 use crate::{
-    bad_request, clean_positions, install_session, lock_unpoisoned, mem_cap_mb,
+    bad_request, clean_positions, install_session_if_gen, lock_unpoisoned, mem_cap_mb,
     node_budget, old_arena_credit_mb, storage_from_env, tree_info, ApiError, AppState,
     HistoryPoint, Session, SizesRequest, SpotRequest, StatusInfo, TreeInfo,
 };
@@ -147,6 +148,22 @@ pub struct SimplifyCandidateScore {
     pub display: String,
     pub rbr_ev: Option<f64>,
     pub compare_ev: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_exploit_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_br_self: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_br_opp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_gain_self: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_gain_opp: Option<f64>,
+    /// Populated ONLY for zero-rake games (`zero_sum_bounds`). Always `None` when raked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_lower_ev: Option<f64>,
+    /// Populated ONLY for zero-rake games (`zero_sum_bounds`). Always `None` when raked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_upper_ev: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -169,6 +186,38 @@ pub struct SimplifyStatus {
     pub elapsed_secs: f64,
     pub eta_secs: Option<f64>,
     pub final_exploit_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting_pot: Option<f64>,
+    /// Rake percent from the spot setup (e.g. `5.0` for 5%).
+    #[serde(default)]
+    pub rake_pct: f64,
+    /// Rake cap in chips (`0.0` = uncapped).
+    #[serde(default)]
+    pub rake_cap: f64,
+    /// True when `rake_pct > 0.0` (general-sum game; constant-sum bounds are omitted).
+    #[serde(default)]
+    pub is_raked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_ev: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_exploit_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_ev: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_br_self: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_br_opp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_gain_self: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_gain_opp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_lower_ev: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_upper_ev: Option<f64>,
+    /// Populated ONLY for zero-rake comparisons of >= 2 menus. Always `None` when raked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_indistinguishable: Option<bool>,
     pub selected: Option<SimplifyMenuSummary>,
     pub shortlisted: Vec<SimplifyCandidateScore>,
     pub timing: SimplifyTiming,
@@ -211,8 +260,8 @@ pub struct SimplifyStartRequest {
 pub(crate) fn format_bet_sizes_field(bets: &[BetSize]) -> String {
     bets.iter()
         .map(|b| match b {
-            BetSize::PotPct(p) => format_pct_short(*p),
-            BetSize::PrevMult(m) => format!("{}x", format_pct_short(*m)),
+            BetSize::PotPct(p) => format_pct_exact(*p),
+            BetSize::PrevMult(m) => format!("{}x", format_pct_exact(*m)),
             BetSize::AllIn => "a".to_string(),
         })
         .collect::<Vec<_>>()
@@ -264,6 +313,8 @@ pub(crate) struct SimplifySolveOutcome {
     pub gpu_note: String,
     pub stopped: bool,
     pub timed_out: bool,
+    pub reached_target: bool,
+    pub sync_error: Option<String>,
     pub transfer_secs: f64,
 }
 
@@ -299,6 +350,8 @@ pub(crate) fn solve_for_simplify(
                 gpu_note: String::new(),
                 stopped: false,
                 timed_out: false,
+                reached_target: true,
+                sync_error: None,
                 transfer_secs: 0.0,
             };
         }
@@ -379,8 +432,10 @@ pub(crate) fn solve_for_simplify(
                             exploit_pct: last_pct,
                             engine: "gpu",
                             gpu_note: format!("GPU sync error: {err}"),
-                            stopped: true,
+                            stopped: false,
                             timed_out: false,
+                            reached_target: false,
+                            sync_error: Some(format!("GPU sync error: {err}")),
                             transfer_secs,
                         };
                     }
@@ -391,6 +446,8 @@ pub(crate) fn solve_for_simplify(
                         gpu_note: groups_note,
                         stopped,
                         timed_out,
+                        reached_target: !stopped && !timed_out && last_pct.is_finite() && last_pct <= target_pct,
+                        sync_error: None,
                         transfer_secs,
                     };
                 }
@@ -437,6 +494,8 @@ pub(crate) fn solve_for_simplify(
         gpu_note,
         stopped,
         timed_out,
+        reached_target: !stopped && !timed_out && last_pct.is_finite() && last_pct <= target_pct,
+        sync_error: None,
         transfer_secs: 0.0,
     }
 }
@@ -626,6 +685,7 @@ pub async fn start(
     let target_resp = s_cfg.target;
     let max_iters = req.max_iterations.unwrap_or(2000).max(1);
     let max_seconds = req.max_seconds;
+    let start_session_gen = state.session_gen.load(Ordering::SeqCst);
     let app_state = state.clone();
     std::thread::spawn(move || {
         run_single_simplify_worker(
@@ -637,6 +697,7 @@ pub async fn start(
             user_final_pct,
             max_iters,
             max_seconds,
+            start_session_gen,
         );
     });
 
@@ -713,6 +774,7 @@ fn run_single_simplify_worker(
     user_final_pct: f64,
     max_iters: u32,
     max_seconds: Option<f64>,
+    start_session_gen: u64,
 ) {
     let status = state.simplify.status.clone();
     let started_at = state.simplify.started_at.clone();
@@ -791,6 +853,10 @@ fn run_single_simplify_worker(
     // Track winning solver in memory (no temp disk needed for single-spot).
     let mut final_solver: Option<(Solver, CandidateMenu, Vec<LineOp>, f64, String, String)> = None;
     let mut shortlisted: Vec<SimplifyCandidateScore> = Vec::new();
+    let mut full_ev: Option<f64> = None;
+    let mut full_exploit_pct: Option<f64> = None;
+    let is_raked = eff_cfg.tree.general_sum();
+    let mut compare_indistinguishable: Option<bool> = None;
     let mut full_masks_by_menu: Vec<Vec<u64>> = Vec::with_capacity(menus.len());
     for m in &menus {
         match build_menu_masks(&full_spot, target, m) {
@@ -841,6 +907,10 @@ fn run_single_simplify_worker(
         );
         timing.full_secs += t_full.elapsed().as_secs_f64();
         timing.transfer_secs += out.transfer_secs;
+        if let Some(err) = out.sync_error {
+            fail_single(&status, format!("Full screening GPU sync failed: {err}"));
+            return;
+        }
         if out.stopped {
             let mut st = lock_unpoisoned(&status);
             st.stage = "stopped".to_string();
@@ -856,6 +926,21 @@ fn run_single_simplify_worker(
                 ),
             );
             return;
+        }
+        if !out.reached_target {
+            fail_single(
+                &status,
+                format!(
+                    "Full screening did not reach {:.2}% pot target (stopped at {:.2}% pot, it {})",
+                    full_target, out.exploit_pct, out.iterations
+                ),
+            );
+            return;
+        }
+        let fev = full_solver.avg_root_ev(target_idx);
+        if fev.is_finite() {
+            full_ev = Some(fev);
+            full_exploit_pct = Some(out.exploit_pct);
         }
 
         // Stage 2: CPU RBR across all candidate menus.
@@ -877,6 +962,13 @@ fn run_single_simplify_worker(
                 return;
             }
             let ev = full_solver.rbr_ev(target_idx, masks);
+            if !ev.is_finite() {
+                fail_single(
+                    &status,
+                    format!("RBR produced non-finite value for menu {}", menus[idx].display),
+                );
+                return;
+            }
             rbr_scores.push(ev);
             let mut st = lock_unpoisoned(&status);
             st.candidate_index = idx + 1;
@@ -896,7 +988,7 @@ fn run_single_simplify_worker(
                 menu_id: menus[ti].id.clone(),
                 display: menus[ti].display.clone(),
                 rbr_ev: Some(rbr_scores[ti]),
-                compare_ev: None,
+                ..Default::default()
             });
         }
         {
@@ -986,6 +1078,13 @@ fn run_single_simplify_worker(
                 },
             );
             timing.transfer_secs += out.transfer_secs;
+            if let Some(err) = out.sync_error {
+                fail_single(
+                    &status,
+                    format!("candidate {} GPU sync failed: {err}", menu.display),
+                );
+                return;
+            }
             if out.stopped {
                 let mut st = lock_unpoisoned(&status);
                 st.stage = "stopped".to_string();
@@ -1003,17 +1102,59 @@ fn run_single_simplify_worker(
                 );
                 return;
             }
-            let ev = cand_solver.avg_root_ev(target_idx);
+            if !out.reached_target {
+                fail_single(
+                    &status,
+                    format!(
+                        "candidate {} did not reach {:.2}% pot target (reached {:.2}% pot, it {})",
+                        menu.display, cmp_target, out.exploit_pct, out.iterations
+                    ),
+                );
+                return;
+            }
+            let diag = cand_solver.root_eval_diagnostics(target_idx);
+            let ev = diag.avg_ev_self;
+            let (lo, hi) = match diag.zero_sum_bounds {
+                Some((l, h)) if !is_raked => (Some(l), Some(h)),
+                _ => (None, None),
+            };
+            let pot_c = cand_solver.spot.tree.config.starting_pot;
+            let exact_ex_pct = if diag.exploit_chips.is_finite() && pot_c > 0.0 {
+                diag.exploit_chips / pot_c * 100.0
+            } else {
+                out.exploit_pct
+            };
+            if !ev.is_finite() || !diag.br_ev_self.is_finite() || !diag.br_ev_opp.is_finite() {
+                fail_single(
+                    &status,
+                    format!("candidate {} produced non-finite EV/BR diagnostics", menu.display),
+                );
+                return;
+            }
             cmp_evs.push(ev);
             cmp_menus.push(menu.clone());
             if let Some(s) = shortlisted.iter_mut().find(|s| s.menu_id == menu.id) {
                 s.compare_ev = Some(ev);
+                s.compare_exploit_pct = Some(exact_ex_pct);
+                s.compare_br_self = Some(diag.br_ev_self);
+                s.compare_br_opp = Some(diag.br_ev_opp);
+                s.compare_gain_self = Some(diag.gain_self);
+                s.compare_gain_opp = Some(diag.gain_opp);
+                s.compare_lower_ev = lo;
+                s.compare_upper_ev = hi;
             } else {
                 shortlisted.push(SimplifyCandidateScore {
                     menu_id: menu.id.clone(),
                     display: menu.display.clone(),
                     rbr_ev: None,
                     compare_ev: Some(ev),
+                    compare_exploit_pct: Some(exact_ex_pct),
+                    compare_br_self: Some(diag.br_ev_self),
+                    compare_br_opp: Some(diag.br_ev_opp),
+                    compare_gain_self: Some(diag.gain_self),
+                    compare_gain_opp: Some(diag.gain_opp),
+                    compare_lower_ev: lo,
+                    compare_upper_ev: hi,
                 });
             }
 
@@ -1053,7 +1194,23 @@ fn run_single_simplify_worker(
             }
         }
         timing.compare_secs += t_cmp.elapsed().as_secs_f64();
-        let _ = pick_winner_index(&cmp_evs, &cmp_menus);
+        let winner_ci = pick_winner_index(&cmp_evs, &cmp_menus).unwrap_or(0);
+        let winner_id = &cmp_menus[winner_ci].id;
+        if !is_raked {
+            if let Some(w_row) = shortlisted.iter().find(|s| &s.menu_id == winner_id) {
+                if let (Some(wlo), Some(whi)) = (w_row.compare_lower_ev, w_row.compare_upper_ev) {
+                    compare_indistinguishable = Some(shortlisted.iter().any(|other| {
+                        &other.menu_id != winner_id
+                            && other
+                                .compare_lower_ev
+                                .zip(other.compare_upper_ev)
+                                .is_some_and(|(olo, ohi)| intervals_overlap((wlo, whi), (olo, ohi)))
+                    }));
+                }
+            }
+        } else {
+            compare_indistinguishable = None;
+        }
         if let Some((_, _, s, m, pl, pct, eng, note)) = best {
             final_solver = Some((s, m, pl, pct, eng, note));
         }
@@ -1109,6 +1266,13 @@ fn run_single_simplify_worker(
     if out.exploit_pct.is_finite() {
         last_pct = out.exploit_pct;
     }
+    if let Some(err) = out.sync_error {
+        fail_single(
+            &status,
+            format!("winner {} GPU sync failed: {err}", winner_menu.display),
+        );
+        return;
+    }
     if out.stopped {
         let mut st = lock_unpoisoned(&status);
         st.stage = "stopped".to_string();
@@ -1126,15 +1290,57 @@ fn run_single_simplify_worker(
         );
         return;
     }
+    if !out.reached_target {
+        fail_single(
+            &status,
+            format!(
+                "winner {} did not reach final target {:.4}% pot (stopped at {:.4}% pot, it {})",
+                winner_menu.display, user_final_pct, last_pct, out.iterations
+            ),
+        );
+        return;
+    }
 
-    // Build final TreeInfo and pruned SpotRequest, then atomically install session!
+    // Build final TreeInfo and pruned SpotRequest, then verify final diagnostics & accuracy.
     let arena_mb = winner_solver.arena_bytes() as f64 / 1e6;
     let input = GpuAnalysisInput::from_solver(&winner_solver);
     let info: TreeInfo = tree_info(&winner_solver.spot, arena_mb, &input);
     let pruned_req =
         spot_request_from_pruned(&original_req, &winner_solver.spot.config, &projected_lines, target);
+    let final_diag = winner_solver.root_eval_diagnostics(target_idx);
     let pot = winner_solver.spot.tree.config.starting_pot;
-    let exploit_chips = last_pct * pot / 100.0;
+    if !final_diag.avg_ev_self.is_finite()
+        || !final_diag.br_ev_self.is_finite()
+        || !final_diag.br_ev_opp.is_finite()
+        || !final_diag.exploit_chips.is_finite()
+        || pot <= 0.0
+    {
+        fail_single(
+            &status,
+            format!(
+                "winner {} produced non-finite final diagnostics",
+                winner_menu.display
+            ),
+        );
+        return;
+    }
+    let exploit_chips = final_diag.exploit_chips;
+    last_pct = exploit_chips / pot * 100.0;
+    if last_pct > user_final_pct + 1e-9 {
+        fail_single(
+            &status,
+            format!(
+                "winner {} exported accuracy {:.4}% pot exceeds final target {:.4}% pot (it {})",
+                winner_menu.display, last_pct, user_final_pct, winner_solver.iteration
+            ),
+        );
+        return;
+    }
+    let final_ev = final_diag.avg_ev_self;
+    let (final_lo, final_hi) = match final_diag.zero_sum_bounds {
+        Some((l, h)) if !is_raked => (Some(l), Some(h)),
+        _ => (None, None),
+    };
     let final_iter = winner_solver.iteration;
     let used_gpu = last_eng == "gpu";
 
@@ -1171,7 +1377,15 @@ fn run_single_simplify_worker(
         spot_request: Some(pruned_req),
         ..Default::default()
     };
-    install_session(&state, session, app_status);
+    if let Err(cur_gen) = install_session_if_gen(&state, start_session_gen, session, app_status) {
+        fail_single(
+            &status,
+            format!(
+                "session changed while simplifying (started at gen {start_session_gen}, now {cur_gen}); newer session preserved"
+            ),
+        );
+        return;
+    }
 
     let mut st = lock_unpoisoned(&status);
     st.running = false;
@@ -1180,6 +1394,20 @@ fn run_single_simplify_worker(
     st.board_done = 1;
     st.elapsed_secs = timing.total_secs;
     st.final_exploit_pct = Some(last_pct);
+    st.starting_pot = Some(pot);
+    st.rake_pct = original_req.rake_pct;
+    st.rake_cap = original_req.rake_cap;
+    st.is_raked = is_raked;
+    st.full_ev = full_ev;
+    st.full_exploit_pct = full_exploit_pct;
+    st.final_ev = final_ev.is_finite().then_some(final_ev);
+    st.final_br_self = final_diag.br_ev_self.is_finite().then_some(final_diag.br_ev_self);
+    st.final_br_opp = final_diag.br_ev_opp.is_finite().then_some(final_diag.br_ev_opp);
+    st.final_gain_self = final_diag.gain_self.is_finite().then_some(final_diag.gain_self);
+    st.final_gain_opp = final_diag.gain_opp.is_finite().then_some(final_diag.gain_opp);
+    st.final_lower_ev = final_lo;
+    st.final_upper_ev = final_hi;
+    st.compare_indistinguishable = compare_indistinguishable;
     st.engine = last_eng;
     st.gpu_note = last_note;
     st.selected = Some(summary);

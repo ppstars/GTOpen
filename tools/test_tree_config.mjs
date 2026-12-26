@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { weightsToText } from '../web/js/cards.js';
 import {
   TREE_CONFIG_SCHEMA,
   exportTreeConfig,
@@ -119,5 +121,25 @@ assert.throws(() => parseTreeConfig('{}'), /starting_pot/);
 assert.throws(() => parseTreeConfig('{"starting_pot":50,"effective_stack":-1}'), /effective_stack/);
 assert.throws(() => parseTreeConfig('{"starting_pot":50,"effective_stack":100,"board":"AsK"}'), /Invalid board/);
 assert.throws(() => parseTreeConfig('{"players":4,"starting_pot":50}'), /Unsupported players/);
+
+// TT7 is a normal editable setup. Its tree must be generated from the sizing fields.
+{
+  const preset = JSON.parse(readFileSync(new URL('../web/presets/tt7.json', import.meta.url), 'utf8'));
+  const cfg = parseTreeConfig(preset);
+  assert.deepEqual(exportTreeConfig(cfg), preset);
+  assert.equal(cfg.lines, undefined);
+  assert.deepEqual([cfg.board, cfg.starting_pot, cfg.effective_stack, cfg.rake_pct, cfg.rake_cap],
+    ['TsTh7s', 55, 975, 5, 50]);
+  assert.deepEqual(cfg.oop.map(s => s.bet), ['30', '30 60 150', '30 60 150 a']);
+  assert.deepEqual(cfg.ip.map(s => s.bet), ['30', '50 70 150', '70 150 a']);
+  assert.deepEqual(cfg.oop.map(s => s.donk), ['', '33', '33 a']);
+  for (const player of [cfg.oop, cfg.ip]) assert.deepEqual(player.map(s => s.raise), ['66', '66', '66 a']);
+  assert.equal(cfg.add_allin, false);
+  assert.equal(cfg.allin_threshold, 67);
+  const weight = Math.fround(0.690000057);
+  const combos = new Float32Array(1326);
+  combos[0] = weight;
+  assert.equal(Math.fround(Number(weightsToText(combos).split(':')[1])), weight);
+}
 
 console.log('tree_config tests passed');

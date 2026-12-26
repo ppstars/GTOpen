@@ -4,6 +4,13 @@ The two-player and three-player endpoints, player models after the flop and posi
 
 ## Two players
 
+Setup → Saved Configs stores two- and three-player form snapshots under
+`saves/configs/setup-*.json` on the server (level 43). The file uses the Setup
+JSON schema with optional `setup_options` for solve controls. Keep one-run
+Simplify override approvals out of restored settings. Loading fills the form
+and leaves the solver session alone. Check with `cargo test -p server setup_configs`,
+`node tools/test_tree_config.mjs` and a save/reload in an isolated working directory.
+
 `/api/spot` (build; refuses over-budget trees), `/api/solve`, `/api/status`,
 `/api/node` (per-hand strategy/EV/EQ; `valid` = blocker-adjusted opponent mass —
 weight range aggregates by reach×valid or EV_OOP+EV_IP≠pot), `/api/exploit`

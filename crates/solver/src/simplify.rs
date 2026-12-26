@@ -153,8 +153,35 @@ pub struct CandidateMenu {
     pub bets: [Vec<BetSize>; 3],
 }
 
+/// Availability of betting opportunities for the target player on one street.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreetBetStatus {
+    /// At least one non-allin, non-donk bet decision node exists.
+    NormalBets,
+    /// Only legal all-in bets exist (no non-allin bet decision node).
+    AllInOnly,
+    /// No non-donk bet decision node exists on this street.
+    NoBetOpportunity,
+}
+
 impl CandidateMenu {
     pub fn from_bets(bets: [Vec<f64>; 3], root_street: u8, active_streets: [bool; 3]) -> Self {
+        let status = active_streets.map(|a| {
+            if a {
+                StreetBetStatus::NormalBets
+            } else {
+                StreetBetStatus::NoBetOpportunity
+            }
+        });
+        Self::from_bets_with_status(bets, root_street, status)
+    }
+
+    pub fn from_bets_with_status(
+        bets: [Vec<f64>; 3],
+        root_street: u8,
+        street_status: [StreetBetStatus; 3],
+    ) -> Self {
         let mut clean_bets: [Vec<BetSize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         let mut sort_key = Vec::with_capacity(3);
         let mut id_parts = Vec::new();
@@ -164,30 +191,33 @@ impl CandidateMenu {
         for s in 0..3 {
             let mut vals = bets[s].clone();
             vals.sort_by(f64::total_cmp);
-            vals.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
-            let keys: Vec<u64> = vals.iter().map(|v| (v * 1000.0).round() as u64).collect();
+            vals.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+            // For positive finite f64, IEEE-754 bit representation preserves strict monotonic order.
+            let keys: Vec<u64> = vals.iter().map(|v| v.to_bits()).collect();
             sort_key.push(keys);
             clean_bets[s] = vals.iter().map(|&v| BetSize::PotPct(v)).collect();
 
             if s >= root_street as usize {
                 let joined = if vals.is_empty() {
-                    if active_streets[s] {
-                        "none".to_string()
-                    } else {
-                        "na".to_string()
+                    match street_status[s] {
+                        StreetBetStatus::NormalBets | StreetBetStatus::AllInOnly => {
+                            "allin".to_string()
+                        }
+                        StreetBetStatus::NoBetOpportunity => "na".to_string(),
                     }
                 } else {
                     vals.iter()
-                        .map(|&v| format_pct_short(v))
+                        .map(|&v| format_pct_exact(v))
                         .collect::<Vec<_>>()
                         .join("+")
                 };
                 id_parts.push(format!("s{s}:{joined}"));
                 let disp_val = if vals.is_empty() {
-                    if active_streets[s] {
-                        "AI".to_string()
-                    } else {
-                        "—".to_string()
+                    match street_status[s] {
+                        StreetBetStatus::NormalBets | StreetBetStatus::AllInOnly => {
+                            "AI".to_string()
+                        }
+                        StreetBetStatus::NoBetOpportunity => "—".to_string(),
                     }
                 } else {
                     joined
@@ -240,6 +270,9 @@ pub struct PreflightReport {
     pub target: SimplifyTarget,
     pub root_street: u8,
     pub active_streets: [bool; 3],
+    pub street_status: [StreetBetStatus; 3],
+    pub rake_pct: f64,
+    pub rake_cap: f64,
     pub available_sizes: [Vec<f64>; 3],
     pub effective_keep: [usize; 3],
     pub candidate_count: usize,
@@ -249,14 +282,28 @@ pub struct PreflightReport {
     pub issues: Vec<PreflightIssue>,
 }
 
-/// Helper to format a bet percentage without noisy trailing `.0`.
-pub fn format_pct_short(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-6 {
+/// Format a bet percentage with exact round-trip precision (no rounding collision).
+pub fn format_pct_exact(v: f64) -> String {
+    if v.is_finite() && (v - v.round()).abs() < 1e-12 && v.abs() < (i64::MAX as f64 / 2.0) {
         format!("{}", v.round() as i64)
     } else {
-        let s = format!("{v:.2}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+        format!("{v}")
     }
+}
+
+/// Helper to format a bet percentage without noisy trailing `.0`.
+pub fn format_pct_short(v: f64) -> String {
+    format_pct_exact(v)
+}
+
+/// True when two closed intervals `[lo, hi]` overlap.
+pub fn intervals_overlap(a: (f64, f64), b: (f64, f64)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+/// Interval for `EV(a) - EV(b)` given bounds `a = [la, ua]`, `b = [lb, ub]`.
+pub fn ev_diff_interval(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 - b.1, a.1 - b.0)
 }
 
 /// Extract deduplicated, ascending non-allin `PotPct` bet sizes for one player across 3 streets.
@@ -276,7 +323,7 @@ pub fn extract_candidate_bets(config: &SpotConfig, target: SimplifyTarget) -> [V
             })
             .collect();
         vals.sort_by(f64::total_cmp);
-        vals.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        vals.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
         out[s] = vals;
     }
     out
@@ -307,10 +354,11 @@ pub fn has_configured_donk(config: &SpotConfig, root_street: u8) -> bool {
     ((rs + 1)..3).any(|s| !config.tree.oop[s].donk.is_empty())
 }
 
-/// Check which streets have at least one active non-donk bet decision node for `target`
-/// in the given `Spot` tree.
-pub fn active_bet_streets(spot: &Spot, target: SimplifyTarget) -> [bool; 3] {
-    let mut active = [false; 3];
+/// Classify each street's non-donk bet opportunities for `target` in `spot`.
+/// Distinguishes `NormalBets`, `AllInOnly`, and `NoBetOpportunity`.
+pub fn street_bet_status(spot: &Spot, target: SimplifyTarget) -> [StreetBetStatus; 3] {
+    let mut has_normal = [false; 3];
+    let mut has_allin = [false; 3];
     let target_u8 = target.index() as u8;
     let carry_agg = spot
         .tree
@@ -328,13 +376,13 @@ pub fn active_bet_streets(spot: &Spot, target: SimplifyTarget) -> [bool; 3] {
         root_street: u8,
         carry_agg: bool,
         half: f64,
-        active: &mut [bool; 3],
+        has_normal: &mut [bool; 3],
+        has_allin: &mut [bool; 3],
     ) {
         let node = &spot.tree.nodes[node_idx as usize];
         match node.kind {
             KIND_TERM_FOLD | KIND_TERM_SHOWDOWN => {}
             KIND_CHANCE => {
-                // Only inspect the first valid child slot; tree shape is identical across cards.
                 let cs = node.children_start as usize;
                 for c in 0..node.num_children as usize {
                     let child = spot.tree.children[cs + c];
@@ -347,7 +395,10 @@ pub fn active_bet_streets(spot: &Spot, target: SimplifyTarget) -> [bool; 3] {
                             next_aggressor: st.next_aggressor,
                             checked: false,
                         };
-                        dfs(spot, child, next_st, target_u8, root_street, carry_agg, half, active);
+                        dfs(
+                            spot, child, next_st, target_u8, root_street, carry_agg, half,
+                            has_normal, has_allin,
+                        );
                         break;
                     }
                 }
@@ -369,8 +420,10 @@ pub fn active_bet_streets(spot: &Spot, target: SimplifyTarget) -> [bool; 3] {
                     for a in 0..na {
                         if let Action::Bet(amt) = spot.tree.actions[a_start + a] {
                             let is_allin = amt >= stack_me - 1e-6;
-                            if !is_allin {
-                                active[node.street as usize] = true;
+                            if is_allin {
+                                has_allin[node.street as usize] = true;
+                            } else {
+                                has_normal[node.street as usize] = true;
                             }
                         }
                     }
@@ -380,7 +433,10 @@ pub fn active_bet_streets(spot: &Spot, target: SimplifyTarget) -> [bool; 3] {
                     let action = spot.tree.actions[a_start + a];
                     let child = spot.tree.children[cs + a];
                     let next_st = advance_walk_state(st, me, action, carry_agg);
-                    dfs(spot, child, next_st, target_u8, root_street, carry_agg, half, active);
+                    dfs(
+                        spot, child, next_st, target_u8, root_street, carry_agg, half,
+                        has_normal, has_allin,
+                    );
                 }
             }
             _ => {}
@@ -395,8 +451,34 @@ pub fn active_bet_streets(spot: &Spot, target: SimplifyTarget) -> [bool; 3] {
         next_aggressor: None,
         checked: false,
     };
-    dfs(spot, 0, init, target_u8, root_street, carry_agg, half, &mut active);
-    active
+    dfs(
+        spot,
+        0,
+        init,
+        target_u8,
+        root_street,
+        carry_agg,
+        half,
+        &mut has_normal,
+        &mut has_allin,
+    );
+    let mut out = [StreetBetStatus::NoBetOpportunity; 3];
+    for s in 0..3 {
+        out[s] = if has_normal[s] {
+            StreetBetStatus::NormalBets
+        } else if has_allin[s] {
+            StreetBetStatus::AllInOnly
+        } else {
+            StreetBetStatus::NoBetOpportunity
+        };
+    }
+    out
+}
+
+/// Check which streets have at least one active non-donk bet decision node for `target`
+/// in the given `Spot` tree.
+pub fn active_bet_streets(spot: &Spot, target: SimplifyTarget) -> [bool; 3] {
+    street_bet_status(spot, target).map(|s| s == StreetBetStatus::NormalBets)
 }
 
 #[derive(Clone, Copy)]
@@ -538,11 +620,28 @@ pub fn preflight_simplify(
     let board_len = parse_cards(&original.board).map(|b| b.len()).unwrap_or(3);
     let root_street = board_len.saturating_sub(3).min(2) as u8;
 
-    if original.tree.rake_pct != 0.0 || original.tree.rake_cap != 0.0 {
+    if !original.tree.rake_pct.is_finite()
+        || original.tree.rake_pct < 0.0
+        || original.tree.rake_pct >= 1.0
+    {
         issues.push(PreflightIssue {
             kind: "rake".to_string(),
-            path: None,
-            message: "Simplification v1 requires zero rake (0% / 0 cap). Set rake to 0 or switch Simplify to Off.".to_string(),
+            path: Some("Tree Rake %".to_string()),
+            message: format!(
+                "Invalid rake fraction {} (must be finite and in [0, 1), e.g. 0.05 = 5%).",
+                original.tree.rake_pct
+            ),
+            overridable: false,
+        });
+    }
+    if !original.tree.rake_cap.is_finite() || original.tree.rake_cap < 0.0 {
+        issues.push(PreflightIssue {
+            kind: "rake".to_string(),
+            path: Some("Tree Rake Cap".to_string()),
+            message: format!(
+                "Invalid rake cap {} (must be finite and >= 0; 0 means uncapped).",
+                original.tree.rake_cap
+            ),
             overridable: false,
         });
     }
@@ -590,33 +689,76 @@ pub fn preflight_simplify(
         });
     }
 
-    let available_sizes = extract_candidate_bets(original, cfg.target);
-    let active_streets = if let Some(spot) = full_spot {
-        active_bet_streets(spot, cfg.target)
-    } else {
-        let mut a = [false; 3];
-        for s in root_street as usize..3 {
-            a[s] = !available_sizes[s].is_empty();
-        }
-        a
+    // Reject unsupported or invalid bet size entries in the target's Bet lists without dropping them.
+    let target_streets = match cfg.target {
+        SimplifyTarget::Oop => &original.tree.oop,
+        SimplifyTarget::Ip => &original.tree.ip,
     };
+    let street_names = ["Flop", "Turn", "River"];
+    for s in root_street as usize..3 {
+        for b in &target_streets[s].bet {
+            match b {
+                BetSize::PotPct(p) if p.is_finite() && *p > 0.0 => {}
+                BetSize::AllIn => {
+                    // Explicit all-in token is legal in Setup; handled separately from normal bet menu.
+                }
+                BetSize::PrevMult(m) => {
+                    issues.push(PreflightIssue {
+                        kind: "invalid_bet_size".to_string(),
+                        path: Some(format!("{} {} Bet", cfg.target.label(), street_names[s])),
+                        message: format!(
+                            "Unsupported bet size multiple ({m}x) in {} {} Bet. Use positive pot percentages only.",
+                            cfg.target.label(),
+                            street_names[s]
+                        ),
+                        overridable: false,
+                    });
+                }
+                BetSize::PotPct(p) => {
+                    issues.push(PreflightIssue {
+                        kind: "invalid_bet_size".to_string(),
+                        path: Some(format!("{} {} Bet", cfg.target.label(), street_names[s])),
+                        message: format!(
+                            "Invalid bet size ({p}) in {} {} Bet. Must be a positive finite pot percentage.",
+                            cfg.target.label(),
+                            street_names[s]
+                        ),
+                        overridable: false,
+                    });
+                }
+            }
+        }
+    }
+
+    let available_sizes = extract_candidate_bets(original, cfg.target);
+    let street_status = if let Some(spot) = full_spot {
+        street_bet_status(spot, cfg.target)
+    } else {
+        let mut st = [StreetBetStatus::NoBetOpportunity; 3];
+        for s in root_street as usize..3 {
+            st[s] = if !available_sizes[s].is_empty() {
+                StreetBetStatus::NormalBets
+            } else if original.tree.add_allin || cfg.allow_temp_add_allin {
+                StreetBetStatus::AllInOnly
+            } else {
+                StreetBetStatus::NoBetOpportunity
+            };
+        }
+        st
+    };
+    let active_streets = street_status.map(|s| s == StreetBetStatus::NormalBets);
 
     let (menus, effective_keep) = enumerate_menus(original, cfg, root_street, active_streets);
 
-    // Check Edit Lines compatibility when we have a Full spot and non-empty lines.
+    // Check Edit Lines compatibility across ALL candidate menus (no 36-menu truncation).
     if !lines.is_empty() {
         let eff_cfg = derive_effective_config(original, cfg, root_street);
-        let check_menus: &[CandidateMenu] = if menus.len() > 36 {
-            &menus[..36]
-        } else {
-            &menus
-        };
-        for m in check_menus {
+        for m in &menus {
             if let Err(err) = project_lines_for_pruned(&eff_cfg, cfg.target, m, lines, root_street) {
                 issues.push(PreflightIssue {
                     kind: "line_conflict".to_string(),
                     path: Some(m.display.clone()),
-                    message: err,
+                    message: format!("Board {}: {err}", eff_cfg.board),
                     overridable: false,
                 });
                 break;
@@ -633,6 +775,9 @@ pub fn preflight_simplify(
         target: cfg.target,
         root_street,
         active_streets,
+        street_status,
+        rake_pct: original.tree.rake_pct,
+        rake_cap: original.tree.rake_cap,
         available_sizes,
         effective_keep,
         candidate_count: menus.len(),
@@ -1461,6 +1606,7 @@ mod tests {
     fn preflight_flags_rake_icm_donk_allin_without_mutating() {
         let mut cfg = make_ref_config("Ad8c3s");
         cfg.tree.rake_pct = 0.05;
+        cfg.tree.rake_cap = 50.0;
         cfg.tree.add_allin = false;
         cfg.tree.oop[1].donk = parse_sizes("33").unwrap();
         let s_cfg = SimplifyConfig {
@@ -1471,11 +1617,131 @@ mod tests {
         };
         let rep = preflight_simplify(&cfg, &[], &s_cfg, Algorithm::Dcfr, false, false, false, 0.5, None);
         assert!(!rep.ok);
-        assert!(rep.issues.iter().any(|i| i.kind == "rake" && !i.overridable));
+        // Valid positive rake is NOW ALLOWED in V2.
+        assert!(!rep.issues.iter().any(|i| i.kind == "rake"));
+        assert_eq!(rep.rake_pct, 0.05);
+        assert_eq!(rep.rake_cap, 50.0);
         assert!(rep.issues.iter().any(|i| i.kind == "add_allin_off" && i.overridable));
         assert!(rep.issues.iter().any(|i| i.kind == "donk_enabled" && i.overridable));
         assert!(!cfg.tree.add_allin);
         assert!(!cfg.tree.oop[1].donk.is_empty());
+    }
+
+    #[test]
+    fn raked_preflight_allows_valid_rake_and_rejects_invalid_rake() {
+        let s_cfg = SimplifyConfig {
+            target: SimplifyTarget::Ip,
+            keep: [1, 1, 2],
+            allow_temp_add_allin: false,
+            allow_temp_no_donk: false,
+        };
+        for (pct, cap) in [(0.0, 0.0), (0.05, 50.0), (0.05, 0.0), (0.0, 50.0)] {
+            let mut cfg = make_ref_config("Ad8c3s");
+            cfg.tree.rake_pct = pct;
+            cfg.tree.rake_cap = cap;
+            let rep = preflight_simplify(&cfg, &[], &s_cfg, Algorithm::Dcfr, false, false, false, 0.5, None);
+            assert!(rep.ok, "valid rake ({pct}, {cap}) rejected: {:?}", rep.issues);
+            assert_eq!(rep.rake_pct, pct);
+            assert_eq!(rep.rake_cap, cap);
+        }
+        for (pct, cap) in [(-0.05, 0.0), (1.0, 0.0), (5.0, 50.0), (f64::NAN, 0.0), (0.05, -1.0)] {
+            let mut cfg = make_ref_config("Ad8c3s");
+            cfg.tree.rake_pct = pct;
+            cfg.tree.rake_cap = cap;
+            let rep = preflight_simplify(&cfg, &[], &s_cfg, Algorithm::Dcfr, false, false, false, 0.5, None);
+            assert!(!rep.ok, "invalid rake ({pct}, {cap}) should be rejected");
+            assert!(rep.issues.iter().any(|i| i.kind == "rake" && !i.overridable));
+        }
+    }
+
+    #[test]
+    fn raked_tiny_river_payoffs_and_rbr_match_independent_calculation() {
+        let cases = [
+            (0.0, 0.0, false),
+            (0.05, 50.0, true),
+            (0.05, 1.0, true),
+            (0.05, 0.0, true),
+            (0.0, 50.0, false),
+        ];
+        for (rake_pct, rake_cap, expect_general_sum) in cases {
+            let mut cfg = make_ref_config("AcKd7s5h2c");
+            cfg.tree.rake_pct = rake_pct;
+            cfg.tree.rake_cap = rake_cap;
+            cfg.tree.oop[2].bet = parse_sizes("50 100").unwrap();
+            cfg.tree.ip[2].bet = parse_sizes("50 100").unwrap();
+            let full_spot = Arc::new(Spot::new(cfg.clone()).unwrap());
+            assert_eq!(full_spot.tree.config.general_sum(), expect_general_sum);
+
+            // Verify hand-calculated showdown payoff for check-check (pot=20) vs bet50-call (pot=40).
+            let check_rake = if rake_cap > 0.0 {
+                (20.0 * rake_pct).min(rake_cap)
+            } else {
+                20.0 * rake_pct
+            };
+            let b50_rake = if rake_cap > 0.0 {
+                (40.0 * rake_pct).min(rake_cap)
+            } else {
+                40.0 * rake_pct
+            };
+            let root = &full_spot.tree.nodes[0];
+            let a_start = root.actions_start as usize;
+            let cs = root.children_start as usize;
+            let mut check_sd = None;
+            let mut b50_sd = None;
+            for a in 0..root.num_children as usize {
+                match full_spot.tree.actions[a_start + a] {
+                    Action::Check => {
+                        let ip_node = &full_spot.tree.nodes[full_spot.tree.children[cs + a] as usize];
+                        let ip_cs = ip_node.children_start as usize;
+                        let ip_as = ip_node.actions_start as usize;
+                        for ia in 0..ip_node.num_children as usize {
+                            if matches!(full_spot.tree.actions[ip_as + ia], Action::Check) {
+                                check_sd = Some(&full_spot.tree.nodes[full_spot.tree.children[ip_cs + ia] as usize]);
+                            }
+                        }
+                    }
+                    Action::Bet(amt) if (amt - 10.0).abs() < 1e-5 => {
+                        let ip_node = &full_spot.tree.nodes[full_spot.tree.children[cs + a] as usize];
+                        let ip_cs = ip_node.children_start as usize;
+                        let ip_as = ip_node.actions_start as usize;
+                        for ia in 0..ip_node.num_children as usize {
+                            if matches!(full_spot.tree.actions[ip_as + ia], Action::Call(_)) {
+                                b50_sd = Some(&full_spot.tree.nodes[full_spot.tree.children[ip_cs + ia] as usize]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let c_node = check_sd.expect("check-check showdown");
+            let b_node = b50_sd.expect("bet50-call showdown");
+            assert!((c_node.t_win - (10.0 - check_rake)).abs() < 1e-6);
+            assert!((c_node.t_lose - (-10.0)).abs() < 1e-6);
+            assert!((b_node.t_win - (20.0 - b50_rake)).abs() < 1e-6);
+            assert!((b_node.t_lose - (-20.0)).abs() < 1e-6);
+
+            let mut solver = Solver::new(full_spot.clone());
+            for _ in 0..10 {
+                solver.iterate();
+            }
+            let diag = solver.root_eval_diagnostics(1);
+            if expect_general_sum {
+                assert!(diag.zero_sum_bounds.is_none(), "raked game must NEVER emit zero_sum_bounds");
+                assert!((diag.exploit_chips - (diag.gain_self + diag.gain_opp) / 2.0).abs() < 1e-9);
+            } else {
+                assert!(diag.zero_sum_bounds.is_some(), "zero-rake game must emit zero_sum_bounds");
+            }
+
+            // Pruned tree preserves exact rake config through build and save/load.
+            let menu = CandidateMenu::from_bets([vec![], vec![], vec![50.0]], 2, [false, false, true]);
+            let (pruned, _) = build_pruned_spot(&cfg, SimplifyTarget::Ip, &menu, &[], None).unwrap();
+            assert_eq!(pruned.config.tree.rake_pct, rake_pct);
+            assert_eq!(pruned.config.tree.rake_cap, rake_cap);
+            let masks = build_menu_masks(&full_spot, SimplifyTarget::Ip, &menu).unwrap();
+            audit_pruned_tree(&full_spot, &pruned, SimplifyTarget::Ip, &masks).unwrap();
+            let rbr = solver.rbr_ev(1, &masks);
+            assert!(rbr <= diag.br_ev_self + 1e-6);
+        }
     }
 
     #[test]
@@ -1498,5 +1764,362 @@ mod tests {
         assert_eq!(loaded.spot.config.tree.oop[2].bet, parse_sizes("50 75 100 150").unwrap());
         loaded.iterate();
         assert_eq!(loaded.iteration, 6);
+    }
+
+    #[test]
+    fn close_bet_sizes_33_331_and_33_332_preserved_without_collision() {
+        let mut cfg = make_ref_config("AcKd7s5h2c");
+        cfg.tree.ip[2].bet = parse_sizes("33.332 33.331 33.331").unwrap();
+        let s_cfg = SimplifyConfig {
+            target: SimplifyTarget::Ip,
+            keep: [1, 1, 1],
+            allow_temp_add_allin: false,
+            allow_temp_no_donk: false,
+        };
+        let (menus, eff_keep) = enumerate_menus(&cfg, &s_cfg, 2, [false, false, true]);
+        assert_eq!(eff_keep, [0, 0, 1]);
+        assert_eq!(menus.len(), 2, "expected 2 distinct menus for 33.331 vs 33.332, got {:?}", menus);
+        assert_ne!(menus[0].id, menus[1].id);
+        assert_ne!(menus[0].sort_key, menus[1].sort_key);
+        assert_ne!(menus[0].display, menus[1].display);
+        assert_eq!(menus[0].street_sizes_pct()[2], vec![33.331]);
+        assert_eq!(menus[1].street_sizes_pct()[2], vec![33.332]);
+
+        // Reordered input yields identical canonical menus.
+        cfg.tree.ip[2].bet = parse_sizes("33.331 33.332").unwrap();
+        let (menus_reordered, _) = enumerate_menus(&cfg, &s_cfg, 2, [false, false, true]);
+        assert_eq!(menus, menus_reordered);
+    }
+
+    #[test]
+    fn preflight_edit_lines_checks_beyond_36_menus() {
+        let mut cfg = make_ref_config("Ad8c3s");
+        // 3 * 4 * C(4,2) = 72 menus (> 36).
+        // Index >= 36 starts at Flop 75 (Flop 25 = 0..24, Flop 50 = 24..48, Flop 75 = 48..72).
+        cfg.tree.oop[0].bet = parse_sizes("25 50 75").unwrap();
+        cfg.tree.oop[1].bet = parse_sizes("33 50 75 100").unwrap();
+        cfg.tree.oop[2].bet = parse_sizes("33 50 75 100").unwrap();
+        cfg.tree.add_allin = false;
+        let s_cfg = SimplifyConfig {
+            target: SimplifyTarget::Oop,
+            keep: [1, 1, 2],
+            allow_temp_add_allin: false,
+            allow_temp_no_donk: false,
+        };
+        let (menus, _) = enumerate_menus(&cfg, &s_cfg, 0, [true, true, true]);
+        assert_eq!(menus.len(), 72);
+        assert!(menus[48].display.starts_with("F75_"));
+
+        // Pot = 20, OOP Flop bet 75% = 15.0. Removing Check + Bet(15.0) empties root under F75_*
+        // while leaving F25_* and F50_* intact (since Bet(15.0) does not exist there).
+        let lines = vec![
+            LineOp::RemoveChecked {
+                steps: vec![LineStep::Check],
+                meta: LineRemovalMeta {
+                    root_street: 0,
+                    target_street: 0,
+                    player: 0,
+                    action_kind: "check".to_string(),
+                    pot_pct: None,
+                    all_in: false,
+                    is_donk: false,
+                },
+            },
+            LineOp::RemoveChecked {
+                steps: vec![LineStep::Bet(15.0)],
+                meta: LineRemovalMeta {
+                    root_street: 0,
+                    target_street: 0,
+                    player: 0,
+                    action_kind: "bet".to_string(),
+                    pot_pct: Some(75.0),
+                    all_in: false,
+                    is_donk: false,
+                },
+            },
+        ];
+        // Allow temp add_allin = false so only F75_* has Check + Bet(15.0) = all actions.
+        let mut s_cfg_check = s_cfg.clone();
+        s_cfg_check.allow_temp_add_allin = false;
+        let eff_cfg = derive_effective_config(&cfg, &s_cfg_check, 0);
+        let full_spot = Spot::new(eff_cfg).unwrap();
+        let rep = preflight_simplify(
+            &cfg,
+            &lines,
+            &s_cfg_check,
+            Algorithm::Dcfr,
+            false,
+            false,
+            false,
+            0.5,
+            Some(&full_spot),
+        );
+        let conflict = rep
+            .issues
+            .iter()
+            .find(|i| i.kind == "line_conflict")
+            .expect("expected line_conflict beyond menu index 36");
+        assert!(
+            conflict.message.contains("Ad8c3s"),
+            "conflict should name board: {}",
+            conflict.message
+        );
+        assert!(
+            conflict.path.as_deref().unwrap_or("").starts_with("F75_"),
+            "conflict should point to F75_* menu: {:?}",
+            conflict
+        );
+
+        // Removing only Bet(15.0) (keeping Check) is NOT a conflict on F75_*, and naturally vanishes on F25_*/F50_*.
+        let benign = vec![lines[1].clone()];
+        let rep_ok = preflight_simplify(
+            &cfg,
+            &benign,
+            &s_cfg_check,
+            Algorithm::Dcfr,
+            false,
+            false,
+            false,
+            0.5,
+            Some(&full_spot),
+        );
+        assert!(
+            !rep_ok.issues.iter().any(|i| i.kind == "line_conflict"),
+            "benign pruned edit should not be flagged: {:?}",
+            rep_ok.issues
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_unsupported_bet_types_without_dropping() {
+        let mut cfg = make_ref_config("Ad8c3s");
+        cfg.tree.ip[0].bet.push(BetSize::PrevMult(2.5));
+        cfg.tree.ip[0].raise = vec![BetSize::PrevMult(2.5)]; // raises allow PrevMult
+        let s_cfg = SimplifyConfig {
+            target: SimplifyTarget::Ip,
+            keep: [1, 1, 2],
+            allow_temp_add_allin: false,
+            allow_temp_no_donk: false,
+        };
+        let rep = preflight_simplify(&cfg, &[], &s_cfg, Algorithm::Dcfr, false, false, false, 0.5, None);
+        assert!(!rep.ok);
+        let bad = rep
+            .issues
+            .iter()
+            .find(|i| i.kind == "invalid_bet_size" && !i.overridable)
+            .expect("expected blocking invalid_bet_size issue");
+        assert!(
+            bad.path.as_deref().unwrap_or("").contains("IP")
+                && bad.path.as_deref().unwrap_or("").contains("Flop"),
+            "unexpected issue path: {:?}",
+            bad
+        );
+    }
+
+    #[test]
+    fn street_bet_status_distinguishes_allin_only_and_no_bet() {
+        let mut cfg = make_ref_config("AcKd7s5h2c");
+        // Stack = 60, pot = 20, add_allin = true, allin_threshold = 0.85 (allin >= 51).
+        // River bet = 300% (60 chips) -> only all-in exists on river.
+        cfg.tree.ip[2].bet = parse_sizes("300").unwrap();
+        let spot = Spot::new(cfg.clone()).unwrap();
+        let status = street_bet_status(&spot, SimplifyTarget::Ip);
+        assert_eq!(status[0], StreetBetStatus::NoBetOpportunity);
+        assert_eq!(status[1], StreetBetStatus::NoBetOpportunity);
+        assert_eq!(status[2], StreetBetStatus::AllInOnly);
+    }
+
+    #[test]
+    fn independent_bruteforce_rbr_matches_solver_for_zero_and_raked_modes() {
+        // Standalone recursive evaluator: does NOT call rbr_ev, traverse_br_masked, or build_menu_masks.
+        fn standalone_rbr_cfv(
+            solver: &Solver,
+            node_idx: u32,
+            target_p: usize,
+            opp_reach: &[f64],
+            allowed_bet_amt: Option<f64>,
+            rake_pct: f64,
+            rake_cap: f64,
+        ) -> Vec<f64> {
+            let spot = &*solver.spot;
+            let node = &spot.tree.nodes[node_idx as usize];
+            let nh_p = spot.hands[target_p].len();
+            let nh_o = spot.hands[1 - target_p].len();
+            let mut out = vec![0.0f64; nh_p];
+            match node.kind {
+                KIND_TERM_FOLD => {
+                    let put_loser = if node.player as usize == target_p {
+                        node.put[target_p]
+                    } else {
+                        node.put[1 - target_p]
+                    };
+                    let pot = 2.0 * put_loser;
+                    let rake = if rake_cap > 0.0 {
+                        (pot * rake_pct).min(rake_cap)
+                    } else {
+                        pot * rake_pct
+                    };
+                    let payoff = if node.player as usize == target_p {
+                        -put_loser
+                    } else {
+                        put_loser - rake
+                    };
+                    for i in 0..nh_p {
+                        let mi = spot.hands[target_p][i].mask;
+                        let mut s = 0.0;
+                        for j in 0..nh_o {
+                            if (mi & spot.hands[1 - target_p][j].mask) == 0 {
+                                s += opp_reach[j] * payoff;
+                            }
+                        }
+                        out[i] = s;
+                    }
+                }
+                KIND_TERM_SHOWDOWN => {
+                    let put_each = node.put[0];
+                    let pot = 2.0 * put_each;
+                    let rake = if rake_cap > 0.0 {
+                        (pot * rake_pct).min(rake_cap)
+                    } else {
+                        pot * rake_pct
+                    };
+                    let river_eval = spot.river.get(&Default::default());
+                    let mut rank_p = vec![0u32; nh_p];
+                    let mut rank_o = vec![0u32; nh_o];
+                    for &(st, idx) in &river_eval.sorted[target_p] {
+                        rank_p[idx as usize] = st;
+                    }
+                    for &(st, idx) in &river_eval.sorted[1 - target_p] {
+                        rank_o[idx as usize] = st;
+                    }
+                    for i in 0..nh_p {
+                        let hi = &spot.hands[target_p][i];
+                        let ri = rank_p[i];
+                        let mut s = 0.0;
+                        for j in 0..nh_o {
+                            let hj = &spot.hands[1 - target_p][j];
+                            if (hi.mask & hj.mask) != 0 {
+                                continue;
+                            }
+                            let rj = rank_o[j];
+                            let pay = if ri > rj {
+                                put_each - rake
+                            } else if ri < rj {
+                                -put_each
+                            } else {
+                                -rake / 2.0
+                            };
+                            s += opp_reach[j] * pay;
+                        }
+                        out[i] = s;
+                    }
+                }
+                KIND_ACTION => {
+                    let na = node.num_children as usize;
+                    let a_start = node.actions_start as usize;
+                    let cs = node.children_start as usize;
+                    if node.player as usize == target_p {
+                        let mut first = true;
+                        for a in 0..na {
+                            let act = spot.tree.actions[a_start + a];
+                            let allowed = match act {
+                                Action::Bet(amt) => {
+                                    let is_allin = amt >= spot.tree.config.effective_stack - 1e-6;
+                                    is_allin
+                                        || allowed_bet_amt
+                                            .is_none_or(|t| (amt - t).abs() < 1e-5)
+                                }
+                                _ => true,
+                            };
+                            if !allowed {
+                                continue;
+                            }
+                            let vals = standalone_rbr_cfv(
+                                solver,
+                                spot.tree.children[cs + a],
+                                target_p,
+                                opp_reach,
+                                allowed_bet_amt,
+                                rake_pct,
+                                rake_cap,
+                            );
+                            if first {
+                                out = vals;
+                                first = false;
+                            } else {
+                                for i in 0..nh_p {
+                                    if vals[i] > out[i] {
+                                        out[i] = vals[i];
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let mut sigma = vec![0.0f32; na * nh_o];
+                        solver.average_strategy_view(node_idx, node, &mut sigma, false);
+                        for a in 0..na {
+                            let mut next_reach = vec![0.0f64; nh_o];
+                            for j in 0..nh_o {
+                                next_reach[j] = opp_reach[j] * sigma[a * nh_o + j] as f64;
+                            }
+                            let vals = standalone_rbr_cfv(
+                                solver,
+                                spot.tree.children[cs + a],
+                                target_p,
+                                &next_reach,
+                                allowed_bet_amt,
+                                rake_pct,
+                                rake_cap,
+                            );
+                            for i in 0..nh_p {
+                                out[i] += vals[i];
+                            }
+                        }
+                    }
+                }
+                _ => unreachable!("tiny river has no chance nodes"),
+            }
+            out
+        }
+
+        for (rake_pct, rake_cap) in [(0.0, 0.0), (0.05, 1.0), (0.05, 0.0)] {
+            let mut cfg = make_ref_config("AcKd7s5h2c");
+            cfg.tree.rake_pct = rake_pct;
+            cfg.tree.rake_cap = rake_cap;
+            cfg.tree.oop[2].bet = parse_sizes("50 100").unwrap();
+            cfg.tree.ip[2].bet = parse_sizes("50 100").unwrap();
+            let spot = Arc::new(Spot::new(cfg).unwrap());
+            let mut solver = Solver::new(spot.clone());
+            for _ in 0..12 {
+                solver.iterate();
+            }
+            for target in [SimplifyTarget::Oop, SimplifyTarget::Ip] {
+                let p = target.index();
+                let opp_w: Vec<f64> = spot.weights[1 - p].iter().map(|&w| w as f64).collect();
+                let mut denom = 0.0;
+                for i in 0..spot.hands[p].len() {
+                    for j in 0..spot.hands[1 - p].len() {
+                        if (spot.hands[p][i].mask & spot.hands[1 - p][j].mask) == 0 {
+                            denom += spot.weights[p][i] as f64 * spot.weights[1 - p][j] as f64;
+                        }
+                    }
+                }
+                let menu = CandidateMenu::from_bets([vec![], vec![], vec![50.0]], 2, [false, false, true]);
+                let masks = build_menu_masks(&spot, target, &menu).unwrap();
+                let prod_rbr = solver.rbr_ev(p, &masks);
+                let cfv = standalone_rbr_cfv(&solver, 0, p, &opp_w, Some(10.0), rake_pct, rake_cap);
+                let indep_rbr: f64 = spot.weights[p]
+                    .iter()
+                    .zip(cfv.iter())
+                    .map(|(&w, &v)| w as f64 * v)
+                    .sum::<f64>()
+                    / denom;
+                assert!(
+                    (prod_rbr - indep_rbr).abs() < 1e-4,
+                    "rake=({rake_pct},{rake_cap}) target={}: prod={prod_rbr:.6} indep={indep_rbr:.6}",
+                    target.label()
+                );
+            }
+        }
     }
 }

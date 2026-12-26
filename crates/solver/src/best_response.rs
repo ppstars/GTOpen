@@ -10,6 +10,25 @@ use crate::{
     tree::{KIND_ACTION, KIND_CHANCE, KIND_TERM_FOLD, KIND_TERM_SHOWDOWN, SENTINEL},
 };
 
+/// Root evaluation diagnostics separating zero-sum constant-sum bounds from
+/// general-sum (raked/ICM) best-response deviation gains.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RootEvalDiagnostics {
+    pub avg_ev_self: f64,
+    pub avg_ev_opp: f64,
+    pub br_ev_self: f64,
+    pub br_ev_opp: f64,
+    /// `br_ev_self - avg_ev_self` (best-response gain in chips).
+    pub gain_self: f64,
+    /// `br_ev_opp - avg_ev_opp` (best-response gain in chips).
+    pub gain_opp: f64,
+    /// Average BR gain `(gain_self + gain_opp) / 2.0` (matches `exploitability()`).
+    pub exploit_chips: f64,
+    /// Exact constant-sum `[lower, upper]` EV interval for `self`, populated ONLY
+    /// for zero-sum games (zero rake & no ICM). Always `None` for raked/general-sum games.
+    pub zero_sum_bounds: Option<(f64, f64)>,
+}
+
 /// A best reply written down: for each of the player's decision nodes the
 /// best-response traversal visited, the action every hand takes there. Fixed
 /// like this, the reply's value is linear in the opponent's reach again, so
@@ -325,6 +344,101 @@ impl Solver {
             .map(|(&w, &v)| w as f64 * v as f64)
             .sum::<f64>()
             / denom
+    }
+
+    /// Compute root EV, both players' BR EVs, deviation gains, and (only when
+    /// zero-sum) the constant-sum EV interval `[ -br_opp, br_self ]`.
+    ///
+    /// Never uses constant-sum bounds or opponent-negation when `general_sum()` is true.
+    pub fn root_eval_diagnostics(&self, p: usize) -> RootEvalDiagnostics {
+        let spot = &*self.spot;
+        let denom = self.pair_weight_sum();
+        if denom <= 0.0 {
+            return RootEvalDiagnostics {
+                avg_ev_self: f64::NAN,
+                avg_ev_opp: f64::NAN,
+                br_ev_self: f64::NAN,
+                br_ev_opp: f64::NAN,
+                gain_self: f64::NAN,
+                gain_opp: f64::NAN,
+                exploit_chips: f64::NAN,
+                zero_sum_bounds: None,
+            };
+        }
+        let opp = 1 - p;
+        let eval_pair = |pl: usize| -> (f64, f64) {
+            if spot.tree.config.general_sum() && self.locks.is_empty() && self.fits.is_empty() {
+                let nh = spot.hands[pl].len();
+                let mut br = vec![0.0f32; nh];
+                let mut avg = vec![0.0f32; nh];
+                let mut scratch = Scratch::new();
+                self.br_and_avg_into_s(
+                    0,
+                    pl,
+                    &spot.weights[1 - pl],
+                    Dealt::default(),
+                    &mut br,
+                    &mut avg,
+                    &mut scratch,
+                );
+                let br_ev = spot.weights[pl]
+                    .iter()
+                    .zip(br.iter())
+                    .map(|(&w, &v)| w as f64 * v as f64)
+                    .sum::<f64>()
+                    / denom;
+                let avg_ev = spot.weights[pl]
+                    .iter()
+                    .zip(avg.iter())
+                    .map(|(&w, &v)| w as f64 * v as f64)
+                    .sum::<f64>()
+                    / denom;
+                (br_ev, avg_ev)
+            } else {
+                let br_cfv = self.traverse_br(0, pl, &spot.weights[1 - pl], Dealt::default());
+                let br_ev = spot.weights[pl]
+                    .iter()
+                    .zip(br_cfv.iter())
+                    .map(|(&w, &v)| w as f64 * v as f64)
+                    .sum::<f64>()
+                    / denom;
+                let avg_cfv = self.traverse_avg(0, pl, &spot.weights[1 - pl], Dealt::default());
+                let avg_ev = spot.weights[pl]
+                    .iter()
+                    .zip(avg_cfv.iter())
+                    .map(|(&w, &v)| w as f64 * v as f64)
+                    .sum::<f64>()
+                    / denom;
+                (br_ev, avg_ev)
+            }
+        };
+        let ((br_self, avg_self), (br_opp, avg_opp)) =
+            rayon::join(|| eval_pair(p), || eval_pair(opp));
+        let gain_self = br_self - avg_self;
+        let gain_opp = br_opp - avg_opp;
+        if spot.tree.config.general_sum() {
+            RootEvalDiagnostics {
+                avg_ev_self: avg_self,
+                avg_ev_opp: avg_opp,
+                br_ev_self: br_self,
+                br_ev_opp: br_opp,
+                gain_self,
+                gain_opp,
+                exploit_chips: (gain_self + gain_opp) / 2.0,
+                zero_sum_bounds: None,
+            }
+        } else {
+            RootEvalDiagnostics {
+                avg_ev_self: avg_self,
+                avg_ev_opp: avg_opp,
+                br_ev_self: br_self,
+                br_ev_opp: br_opp,
+                gain_self,
+                gain_opp,
+                exploit_chips: (br_self + br_opp) / 2.0,
+                zero_sum_bounds: Some((-br_opp, br_self)),
+            }
+        }
     }
 
     /// `traverse_reply` turned round: what each of the hands `hands` of `p`

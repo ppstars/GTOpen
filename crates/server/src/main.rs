@@ -39,6 +39,7 @@ mod practice;
 mod rangelab;
 mod report_queue;
 mod save_dispatch;
+mod setup_configs;
 mod share;
 mod simplify_job;
 mod sweep;
@@ -167,6 +168,8 @@ struct AppState {
     batch: batch_solve::BatchState,
     /// Single-sided automatic bet sizing simplification (`/api/simplify/*`).
     simplify: simplify_job::SimplifyState,
+    /// Monotonic generation incremented whenever the postflop session is replaced or dropped.
+    session_gen: std::sync::atomic::AtomicU64,
 }
 
 /// A report's per-board line summaries (see solver::report), in memory.
@@ -765,19 +768,25 @@ fn default_max_raises() -> u8 {
     10
 }
 
-pub(crate) fn convert_sizing(streets: &[SizesRequest]) -> Result<[StreetSizing; 3], String> {
+pub(crate) fn convert_sizing_for(player: &str, streets: &[SizesRequest]) -> Result<[StreetSizing; 3], String> {
     if streets.len() != 3 {
-        return Err("need sizing for exactly 3 streets".to_string());
+        return Err(format!("{player}: need sizing for exactly 3 streets"));
     }
+    let names = ["Flop", "Turn", "River"];
     let mut out: [StreetSizing; 3] = Default::default();
     for (i, s) in streets.iter().enumerate() {
+        let st = names[i];
         out[i] = StreetSizing {
-            bet: parse_sizes(&s.bet)?,
-            raise: parse_sizes(&s.raise)?,
-            donk: parse_sizes(&s.donk)?,
+            bet: parse_sizes(&s.bet).map_err(|e| format!("{player} {st} Bet: {e}"))?,
+            raise: parse_sizes(&s.raise).map_err(|e| format!("{player} {st} Raise: {e}"))?,
+            donk: parse_sizes(&s.donk).map_err(|e| format!("{player} {st} Donk: {e}"))?,
         };
     }
     Ok(out)
+}
+
+pub(crate) fn convert_sizing(streets: &[SizesRequest]) -> Result<[StreetSizing; 3], String> {
+    convert_sizing_for("Sizing", streets)
 }
 
 impl SpotRequest {
@@ -791,8 +800,8 @@ impl SpotRequest {
                 effective_stack: self.effective_stack,
                 rake_pct: self.rake_pct / 100.0,
                 rake_cap: self.rake_cap,
-                oop: convert_sizing(&self.oop)?,
-                ip: convert_sizing(&self.ip)?,
+                oop: convert_sizing_for("OOP", &self.oop)?,
+                ip: convert_sizing_for("IP", &self.ip)?,
                 allin_threshold: self.allin_threshold / 100.0,
                 add_allin: self.add_allin,
                 max_raises: self.max_raises,
@@ -1158,6 +1167,12 @@ async fn build_spot(
     State(state): State<Arc<AppState>>,
     Json(mut req): Json<SpotRequest>,
 ) -> Result<Json<TreeInfo>, ApiError> {
+    if state.simplify.running() {
+        return Err((
+            StatusCode::CONFLICT,
+            "a simplification solve is currently running".to_string(),
+        ));
+    }
     req.positions = clean_positions(req.positions.take());
     let config = req.to_spot_config().map_err(bad_request)?;
 
@@ -2110,8 +2125,36 @@ fn install_session(state: &Arc<AppState>, session: Session, status: StatusInfo) 
     }
     *guard = Some(session);
     *lock_unpoisoned(&state.status) = status;
+    state.session_gen.fetch_add(1, Ordering::SeqCst);
     // WHY's private copy belonged to the solve that is gone
     state.why.forget_aside();
+}
+
+/// Atomically install `session` only if `state.session_gen` still equals `expected_gen`.
+/// Prevents a late background simplify worker from overwriting a newer session.
+pub(crate) fn install_session_if_gen(
+    state: &Arc<AppState>,
+    expected_gen: u64,
+    session: Session,
+    status: StatusInfo,
+) -> Result<(), u64> {
+    let mut guard = lock_unpoisoned(&state.session);
+    let cur = state.session_gen.load(Ordering::SeqCst);
+    if cur != expected_gen {
+        return Err(cur);
+    }
+    if let Some(old) = guard.as_mut() {
+        state.discard_solve.store(true, Ordering::Relaxed);
+        old.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = old.worker.take() {
+            let _ = handle.join();
+        }
+    }
+    *guard = Some(session);
+    *lock_unpoisoned(&state.status) = status;
+    state.session_gen.fetch_add(1, Ordering::SeqCst);
+    state.why.forget_aside();
+    Ok(())
 }
 
 /// Stop the running solve and wait for its end. With `drop_session` the
@@ -2127,6 +2170,7 @@ fn stop_current(state: &Arc<AppState>, drop_session: bool) -> Option<Session> {
             let _ = handle.join();
         }
         if drop_session {
+            state.session_gen.fetch_add(1, Ordering::SeqCst);
             let old = guard.take();
             let mut status = state.status.lock().unwrap();
             *status = StatusInfo {
@@ -7028,6 +7072,12 @@ async fn load_solve(
     State(state): State<Arc<AppState>>,
     Json(req): Json<LoadRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if state.simplify.running() {
+        return Err((
+            StatusCode::CONFLICT,
+            "a simplification solve is currently running".to_string(),
+        ));
+    }
     if lock_unpoisoned(&state.save_status).state == "saving" {
         return Err((
             StatusCode::CONFLICT,
@@ -7374,6 +7424,7 @@ async fn main() {
         load_status: Arc::new(Mutex::new(save_dispatch::LoadStatus::idle())),
         batch: Default::default(),
         simplify: Default::default(),
+        session_gen: std::sync::atomic::AtomicU64::new(0),
     });
     share::start(state.clone());
 
@@ -7393,6 +7444,9 @@ async fn main() {
 
     let app = Router::new()
         .route("/api/version", get(version::get_version))
+        .route("/api/setup-configs", get(setup_configs::list).post(setup_configs::save))
+        .route("/api/setup-configs/load", post(setup_configs::load))
+        .route("/api/setup-configs/delete", post(setup_configs::delete))
         .route("/api/spot", post(build_spot))
         .route("/api/spot/line_preview", post(line_preview))
         .route("/api/spot/positions", post(set_positions))

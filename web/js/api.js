@@ -100,6 +100,10 @@ function mwStatus(st) {
 }
 
 export const api = {
+  listSetupConfigs: () => req('GET', '/api/setup-configs'),
+  saveSetupConfig: (name, config, overwrite = false) => req('POST', '/api/setup-configs', { name, config, overwrite }),
+  loadSetupConfig: name => req('POST', '/api/setup-configs/load', { name }),
+  deleteSetupConfig: name => req('POST', '/api/setup-configs/delete', { name }),
   /** Which kind of spot the server holds right now (asked once, on page load). */
   async detectSpot() {
     try {

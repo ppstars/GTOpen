@@ -382,6 +382,14 @@ dialog::backdrop {
   flex-wrap: wrap;
 }
 #cfg-copy-status { font-size: 11px; }
+#saved-configs { width: min(540px, calc(100vw - 32px)); }
+#save-setup-form, .setup-config-row { display: flex; gap: 8px; align-items: center; }
+#setup-config-name, .setup-config-row span { min-width: 0; flex: 1; }
+#setup-config-list { max-height: 46vh; overflow-y: auto; }
+.setup-config-row { padding: 10px 0; border-top: 1px solid var(--line); }
+.setup-config-row span { overflow-wrap: anywhere; font-size: 13px; }
+#setup-config-message:empty { display: none; }
+#setup-config-message[data-error] { color: var(--danger, #e05252); }
 #panel-batch { grid-column: 1 / -1; }
 .batch-grid { display: grid; gap: 12px; }
 .batch-form { display: grid; gap: 10px; }

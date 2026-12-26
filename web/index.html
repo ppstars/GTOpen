@@ -100,6 +100,7 @@
     <div class="setup-heading">
       <div><h1>Setup/Solve Postflop</h1></div>
       <div class="cfg-actions">
+        <button id="btn-saved-configs" type="button" class="btn sm" data-tip="Save the current setup by name or load one from this computer.">Saved Configs</button>
         <button id="btn-export-cfg" type="button" class="btn ghost sm" data-tip="Save this Setup form (ranges, board, pot, stack, rake, sizings, ICM) to a .json file at any time.">Export Config JSON</button>
         <button id="btn-import-cfg" type="button" class="btn ghost sm" data-tip="Load a saved Setup .json config file into this form.">Import Config JSON</button>
         <button id="btn-cfg-text" type="button" class="btn ghost sm" data-tip="Copy or paste the Setup config as JSON text directly.">Copy / Paste JSON</button>
@@ -627,6 +628,21 @@
     </div>
   </main>
 </div>
+<dialog id="saved-configs" class="cfg-dialog" aria-labelledby="saved-configs-title">
+  <div class="cfg-dialog-head">
+    <h1 id="saved-configs-title">Saved Configs</h1>
+    <button type="button" class="btn ghost sm" id="saved-configs-close" aria-label="Close">✕</button>
+  </div>
+  <p class="dim cfg-dialog-hint">Save the current setup without solving. Loading replaces the form, including Edit Lines.</p>
+  <form id="save-setup-form">
+    <input id="setup-config-name" type="text" aria-label="Config name" placeholder="Name this setup" autocomplete="off" maxlength="60" required autofocus>
+    <button class="btn primary" type="submit">Save current</button>
+  </form>
+  <div id="setup-config-message" role="status" class="cfg-dialog-hint"></div>
+  <div id="setup-config-list" aria-label="Saved setups"></div>
+  <p class="dim cfg-dialog-hint">JSON files are stored in <code>saves/configs/</code> on the computer running GTOpen.</p>
+</dialog>
+
 <dialog id="cfg-json-dialog" class="cfg-dialog" closedby="any" aria-labelledby="cfg-json-title">
   <div class="cfg-dialog-head">
     <h1 id="cfg-json-title">Setup Config JSON</h1>

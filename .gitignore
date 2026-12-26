@@ -47,3 +47,6 @@ __pycache__/
 /datagen_leafcheck_*/
 # Leaf-net harness data, price cache, snapshots and runs (tools/leafnet).
 /leafnet_work/
+
+# TT7 CPU benchmark outputs, frozen derived scripts, logs, and Pio saves (never committed).
+/bench_tt7/

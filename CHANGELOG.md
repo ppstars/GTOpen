@@ -2,6 +2,27 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.74.1 - 2026-12-27
+
+- Load TT7 from Saved Configs alongside your own setups.
+
+## 1.74.0 - 2026-12-27
+
+- Save named postflop setups and load them again from Saved Configs, including edited lines, simplification choices and solve targets.
+- Restart GTOpen to enable the new configuration library.
+
+## 1.73.2 - 2026-12-26
+
+- Load TT7 in Setup to start with T♠ T♥ 7♠, both ranges, pot 55, stack 975 and 5% rake capped at 50. Edit the sizes before building the tree.
+
+## 1.73.1 - 2026-12-26
+
+- Single-sided automatic bet sizing now supports both zero-rake and raked postflop games (preserving exact rake percentage and cap through screening, comparison, refinement, saving, and reloading). Constant-sum EV bounds and overlap warnings are reported only for zero-rake spots; raked spots report post-rake EV estimates and each player's best-response gain.
+- Preserves exact decimal precision for close sizes (such as `33.331` and `33.332`), rejects unsupported multiple tokens in Bet fields with clear street/side errors, and checks Edit Lines conflicts across all candidate menus instead of only the first 36.
+- Simplification results now report the recommended menu, rake settings, shortlisted comparison EV and accuracy, and the estimated Full vs Simplified EV gap when available.
+- Batch simplification manifests are now schema-versioned (including rake rate and cap) to prevent resuming an older incompatible menu ID or rake format.
+- This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
+
 ## 1.73.0 - 2026-12-26
 
 - Faster postflop CPU solving on two-player spots: reuses per-thread scratch memory, parallelizes flop actions and exploitability checks, fuses raked best-response/average evaluation into one pass, uses a two-pass raked showdown sweep, skips single-action nodes, and fuses regret matching for two- and three-action nodes.

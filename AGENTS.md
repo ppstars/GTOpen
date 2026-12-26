@@ -1,5 +1,7 @@
 # AGENTS.md — working with GTOpen as a coding/analysis agent
 
+For this Windows fork, read [GTOpen-Local-Changes.md](GTOpen-Local-Changes.md) if present before comparing with upstream or resuming work. It maps local features, uncommitted changes and verification records. Check the current Git state against that snapshot.
+
 GTOpen is a from-scratch NLHE solver: Rust workspace (`crates/solver` = CFR
 engine + multiway Preflop Lab; `crates/server` = HTTP API that also serves the
 `web/` UI). Read `README.md` for the architecture. This page holds what every

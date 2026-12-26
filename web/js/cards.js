@@ -79,7 +79,10 @@ export function weightsToText(weights) {
 }
 
 function trimW(w) {
-  return parseFloat(w.toFixed(3)).toString();
+  // Keep short labels when possible, but don't change an imported f32 on rebuild.
+  const rounded = Number(w.toFixed(3));
+  return Math.fround(rounded) === Math.fround(w)
+    ? String(rounded) : String(Number(w.toPrecision(9)));
 }
 
 export function comboName(c1, c2) {
