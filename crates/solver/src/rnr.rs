@@ -114,6 +114,9 @@ impl Solver {
                 return Err(format!("trust must be between 0 and 1, got {t}"));
             }
         }
+        if trust.is_some() && self.has_compact_iso() {
+            self.expand_compact_iso();
+        }
         let changed = self.trust.unwrap_or(1.0) != trust.unwrap_or(1.0);
         self.trust = trust;
         // not gated on `iteration`: while a GPU solve runs, this solver's
@@ -155,6 +158,9 @@ impl Solver {
     }
 
     fn clear_unlocked_averages(&mut self) {
+        if self.has_compact_iso() {
+            self.expand_compact_iso();
+        }
         let kept: Vec<(u32, usize, Vec<f32>)> = self
             .locks
             .keys()
@@ -183,6 +189,9 @@ impl Solver {
     /// Give the free villain his own arenas while the dial is on (copies of
     /// the villain's main arenas when it turns on); drop them when it is off.
     pub(crate) fn sync_free_arenas(&mut self, rnr: Option<Trust>) {
+        if rnr.is_some() && self.has_compact_iso() {
+            self.expand_compact_iso();
+        }
         match rnr {
             Some(r)
                 if self

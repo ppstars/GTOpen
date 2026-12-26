@@ -1613,6 +1613,9 @@ impl Solver {
         if pf_aggressor.is_some_and(|p| p > 1) {
             return Err("aggressor must be 0 (OOP) or 1 (IP)".into());
         }
+        if self.has_compact_iso() {
+            self.expand_compact_iso();
+        }
         stats.validate()?;
         if self.iteration == 0 {
             return Err("solve the spot first — the profile distorts the solved strategy".into());

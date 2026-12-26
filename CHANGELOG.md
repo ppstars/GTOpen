@@ -2,6 +2,13 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.73.0 - 2026-12-26
+
+- Faster postflop CPU solving on two-player spots: reuses per-thread scratch memory, parallelizes flop actions and exploitability checks, fuses raked best-response/average evaluation into one pass, uses a two-pass raked showdown sweep, skips single-action nodes, fuses regret matching for two- and three-action nodes, and switches DCFR strategy averaging to the power-of-4-reset schedule.
+- Smaller memory footprint on paired and monotone boards: stores only unique suit-isomorphic branches in the solver arenas (cutting TT7 arena memory by nearly half while resolving mirrored branches on demand).
+- Full TT7 CPU benchmark (`Ts Th 7s`, 418 lines, 16 threads, GPU off) solves from scratch to `0.391%` pot in `540.75s` (11.43 GB arenas, 370 iterations), `189.25s` faster than the `730s` target.
+- This version needs GTOpen restarted (it rebuilds itself): the header shows "restart GTOpen" until then.
+
 ## 1.72.0 - 2026-12-26
 
 - Merged upstream GTOpen master through 1.71.1 (EV fixes, suit isomorphism improvements, large-tree small-number GPU mode and first pass, warm-start, convergence improvements, three-player updates, exact preflop equity, ICM/bounty models, Practice, My Hands, WHY, Reports, and Preflop Lab) with all local fork features.
