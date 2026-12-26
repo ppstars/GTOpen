@@ -2409,7 +2409,7 @@ pub fn load_pio_cfr_with_progress<F: FnMut(CfrLoadProgress)>(
         Spot::new(spot_cfg)?
     };
 
-    let mut solver = Solver::with_storage(Arc::new(spot), storage);
+    let mut solver = Solver::with_storage_uncompacted(Arc::new(spot), storage);
     solver.iteration = iteration.max(1);
     solver.positions = positions;
 

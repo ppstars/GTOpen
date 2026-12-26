@@ -424,12 +424,26 @@ impl Solver {
     }
 
     pub fn with_storage(spot: Arc<Spot>, storage: Storage) -> Solver {
-        let num_nodes = spot.tree.nodes.len();
         let compact_iso = if spot.suit_perms.len() > 1 {
             Some(Arc::new(CompactIso::build(&spot)))
         } else {
             None
         };
+        Self::with_storage_impl(spot, storage, compact_iso)
+    }
+
+    /// Construct a solver with full uncompacted tree arenas (`node.data_offset`).
+    /// Used by save/load paths that populate arenas directly by full-tree offsets.
+    pub fn with_storage_uncompacted(spot: Arc<Spot>, storage: Storage) -> Solver {
+        Self::with_storage_impl(spot, storage, None)
+    }
+
+    fn with_storage_impl(
+        spot: Arc<Spot>,
+        storage: Storage,
+        compact_iso: Option<Arc<CompactIso>>,
+    ) -> Solver {
+        let num_nodes = spot.tree.nodes.len();
         let ds = match &compact_iso {
             Some(iso) => iso.data_size,
             None => spot.tree.data_size,
@@ -484,6 +498,75 @@ impl Solver {
     /// True while this solver holds a canonical-only compact arena.
     pub fn has_compact_iso(&self) -> bool {
         self.compact_iso.is_some()
+    }
+
+    /// Resolve a node to `(storage_node_idx, storage_offset, optional_perm_k)`.
+    /// Returns `None` for forced single-action nodes (`na <= 1`), which carry no
+    /// storage slice in `CompactIso` mode.
+    #[inline]
+    pub(crate) fn resolve_store_node(
+        &self,
+        node_idx: u32,
+        node: &Node,
+    ) -> Option<(u32, u64, Option<usize>)> {
+        if node.num_children <= 1 && self.compact_iso.is_some() {
+            return None;
+        }
+        match &self.compact_iso {
+            Some(iso) => {
+                let (canon_idx, perm_k) = iso.canon_of[node_idx as usize];
+                if canon_idx != u32::MAX {
+                    let canon_off = iso.node_off[canon_idx as usize];
+                    if canon_off == u64::MAX {
+                        None
+                    } else {
+                        Some((canon_idx, canon_off, Some(perm_k as usize)))
+                    }
+                } else {
+                    let off = iso.node_off[node_idx as usize];
+                    if off == u64::MAX {
+                        None
+                    } else {
+                        Some((node_idx, off, None))
+                    }
+                }
+            }
+            None => Some((node_idx, node.data_offset, None)),
+        }
+    }
+
+    /// Safely decode one action node's slice from `store` into `out` (`na * nh`),
+    /// resolving `CompactIso` canonical offsets and twin permutations.
+    pub(crate) fn read_node_f32(
+        &self,
+        store: &Store,
+        node_idx: u32,
+        node: &Node,
+        out: &mut [f32],
+    ) {
+        let Some((src_idx, src_off, perm_k)) = self.resolve_store_node(node_idx, node) else {
+            out.fill(0.0);
+            return;
+        };
+        let n = out.len();
+        match perm_k {
+            None => unsafe { store.read_f32(src_idx, src_off, n, out) },
+            Some(k) => {
+                let p = node.player as usize;
+                let na = node.num_children as usize;
+                let nh = self.spot.hands[p].len();
+                let mut tmp = vec![0.0f32; n];
+                unsafe { store.read_f32(src_idx, src_off, n, &mut tmp) };
+                let tbl = &self.spot.hand_perm[p][k];
+                for a in 0..na {
+                    let sb = &tmp[a * nh..(a + 1) * nh];
+                    let db = &mut out[a * nh..(a + 1) * nh];
+                    for i in 0..nh {
+                        db[i] = sb[tbl[i] as usize];
+                    }
+                }
+            }
+        }
     }
 
     /// Expand a canonical-only compact arena back to the full tree arena

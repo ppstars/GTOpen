@@ -622,9 +622,7 @@ impl Solver {
             if node.kind == KIND_ACTION && node.player as usize == p {
                 let n = node.num_children as usize * nh;
                 let off = node.data_offset as usize;
-                unsafe {
-                    store.read_f32(idx as u32, node.data_offset, n, &mut buf[off..off + n]);
-                }
+                self.read_node_f32(store, idx as u32, node, &mut buf[off..off + n]);
             }
         }
         buf
@@ -780,62 +778,113 @@ impl Solver {
 
             let mut tmp_i16: Vec<i16> = Vec::new();
             let mut tmp_u16: Vec<u16> = Vec::new();
+            let mut tmp_f32: Vec<f32> = Vec::new();
 
             for (done_idx, &node_idx) in action_nodes.iter().enumerate() {
                 let node = &spot.tree.nodes[node_idx as usize];
                 let p = node.player as usize;
-                let n = node.num_children as usize * spot.hands[p].len();
-                let off = node.data_offset;
+                let nh = spot.hands[p].len();
+                let n = node.num_children as usize * nh;
 
                 enc.write_all(&node_idx.to_le_bytes())
                     .map_err(|e| e.to_string())?;
 
-                // Regrets: write native i16 + scale directly, or quantize f32 on-the-fly.
-                match &self.regrets[p] {
-                    Store::I16 { q, scale } => {
-                        let sc = unsafe { scale.read_at(node_idx as usize) };
-                        let qs = unsafe { q.slice(off, n) };
-                        enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                match self.resolve_store_node(node_idx, node) {
+                    None => {
+                        // Forced single-action node skipped under CompactIso.
+                        tmp_i16.resize(n, 0);
+                        tmp_i16[..n].fill(0);
+                        enc.write_all(&0.0f32.to_le_bytes())
+                            .map_err(|e| e.to_string())?;
                         let bytes: &[u8] = unsafe {
-                            std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
+                            std::slice::from_raw_parts(tmp_i16.as_ptr() as *const u8, n * 2)
+                        };
+                        enc.write_all(bytes).map_err(|e| e.to_string())?;
+                        tmp_u16.resize(n, 0);
+                        tmp_u16[..n].fill(0);
+                        enc.write_all(&0.0f32.to_le_bytes())
+                            .map_err(|e| e.to_string())?;
+                        let bytes: &[u8] = unsafe {
+                            std::slice::from_raw_parts(tmp_u16.as_ptr() as *const u8, n * 2)
                         };
                         enc.write_all(bytes).map_err(|e| e.to_string())?;
                     }
-                    Store::F32(b) => {
+                    Some((src_idx, off, None)) => {
+                        // Regrets: write native i16 + scale directly, or quantize f32 on-the-fly.
+                        match &self.regrets[p] {
+                            Store::I16 { q, scale } => {
+                                let sc = unsafe { scale.read_at(src_idx as usize) };
+                                let qs = unsafe { q.slice(off, n) };
+                                enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                                let bytes: &[u8] = unsafe {
+                                    std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
+                                };
+                                enc.write_all(bytes).map_err(|e| e.to_string())?;
+                            }
+                            Store::F32(b) => {
+                                tmp_i16.resize(n, 0);
+                                let src = unsafe { b.slice(off, n) };
+                                let sc = encode_i16(src, &mut tmp_i16);
+                                enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                                let bytes: &[u8] = unsafe {
+                                    std::slice::from_raw_parts(
+                                        tmp_i16.as_ptr() as *const u8,
+                                        n * 2,
+                                    )
+                                };
+                                enc.write_all(bytes).map_err(|e| e.to_string())?;
+                            }
+                            Store::U16 { .. } => unreachable!("regrets store cannot be U16"),
+                        }
+
+                        // Strategy sums: write native u16 + scale directly, or quantize f32 on-the-fly.
+                        match &self.strat[p] {
+                            Store::U16 { q, scale } => {
+                                let sc = unsafe { scale.read_at(src_idx as usize) };
+                                let qs = unsafe { q.slice(off, n) };
+                                enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                                let bytes: &[u8] = unsafe {
+                                    std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
+                                };
+                                enc.write_all(bytes).map_err(|e| e.to_string())?;
+                            }
+                            Store::F32(b) => {
+                                tmp_u16.resize(n, 0);
+                                let src = unsafe { b.slice(off, n) };
+                                let sc = encode_u16(src, &mut tmp_u16);
+                                enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                                let bytes: &[u8] = unsafe {
+                                    std::slice::from_raw_parts(
+                                        tmp_u16.as_ptr() as *const u8,
+                                        n * 2,
+                                    )
+                                };
+                                enc.write_all(bytes).map_err(|e| e.to_string())?;
+                            }
+                            Store::I16 { .. } => unreachable!("strat store cannot be I16"),
+                        }
+                    }
+                    Some((_, _, Some(_))) => {
+                        // Mirrored twin node in CompactIso mode: decode + permute on demand.
+                        tmp_f32.resize(n, 0.0);
+                        self.read_node_f32(&self.regrets[p], node_idx, node, &mut tmp_f32[..n]);
                         tmp_i16.resize(n, 0);
-                        let src = unsafe { b.slice(off, n) };
-                        let sc = encode_i16(src, &mut tmp_i16);
+                        let sc = encode_i16(&tmp_f32[..n], &mut tmp_i16);
                         enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
                         let bytes: &[u8] = unsafe {
                             std::slice::from_raw_parts(tmp_i16.as_ptr() as *const u8, n * 2)
                         };
                         enc.write_all(bytes).map_err(|e| e.to_string())?;
-                    }
-                    Store::U16 { .. } => unreachable!("regrets store cannot be U16"),
-                }
 
-                // Strategy sums: write native u16 + scale directly, or quantize f32 on-the-fly.
-                match &self.strat[p] {
-                    Store::U16 { q, scale } => {
-                        let sc = unsafe { scale.read_at(node_idx as usize) };
-                        let qs = unsafe { q.slice(off, n) };
-                        enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
-                        let bytes: &[u8] = unsafe {
-                            std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
-                        };
-                        enc.write_all(bytes).map_err(|e| e.to_string())?;
-                    }
-                    Store::F32(b) => {
+                        self.read_node_f32(&self.strat[p], node_idx, node, &mut tmp_f32[..n]);
                         tmp_u16.resize(n, 0);
-                        let src = unsafe { b.slice(off, n) };
-                        let sc = encode_u16(src, &mut tmp_u16);
+                        let sc = encode_u16(&tmp_f32[..n], &mut tmp_u16);
                         enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
                         let bytes: &[u8] = unsafe {
                             std::slice::from_raw_parts(tmp_u16.as_ptr() as *const u8, n * 2)
                         };
                         enc.write_all(bytes).map_err(|e| e.to_string())?;
                     }
-                    Store::I16 { .. } => unreachable!("strat store cannot be I16"),
                 }
 
                 let done = (done_idx + 1) as u64;
@@ -1327,7 +1376,7 @@ impl Solver {
         // Refuse malformed lock entries here, while no state depends on them:
         // installed unchecked they would panic at the first query instead.
         validate_locks(&spot, &header.locks).map_err(|e| format!("bad lock section: {e}"))?;
-        let mut solver = Solver::with_storage(Arc::new(spot), storage);
+        let mut solver = Solver::with_storage_uncompacted(Arc::new(spot), storage);
         solver.iteration = header.iteration;
         // A save without these fields predates them and was solved with the
         // engine defaults, so leave today's defaults in place. An unknown
@@ -1472,7 +1521,7 @@ impl Solver {
         };
         validate_locks(&spot, &header.locks).map_err(|e| format!("bad lock section: {e}"))?;
 
-        let mut solver = Solver::with_storage(Arc::new(spot), storage);
+        let mut solver = Solver::with_storage_uncompacted(Arc::new(spot), storage);
         solver.iteration = header.iteration;
         if let Some(tag) = &header.algo {
             solver.algo = Algorithm::parse(tag).map_err(|e| format!("bad v4 header: {e}"))?;
