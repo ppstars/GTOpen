@@ -2443,6 +2443,9 @@ impl GpuSolver {
     /// or `solver.iteration` (half the PCIe traffic; used when falling back
     /// after an in-place lock update or for regret-only warm-start handoffs).
     pub fn sync_regrets(&mut self, solver: &mut Solver) -> Result<(), String> {
+        if solver.has_compact_iso() {
+            solver.expand_compact_iso();
+        }
         self.stream.synchronize().map_err(e)?;
         for p in 0..2 {
             let len = self.d_regrets[p].len();
