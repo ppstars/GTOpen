@@ -781,7 +781,7 @@ impl Learner for crate::cfr::Solver {
         NodeRef {
             kind: node.kind,
             player: node.player as usize,
-            offset: node.data_offset,
+            offset: self.data_off(n, node),
             children: &tree.children[node.children_start as usize..][..count],
         }
     }
@@ -835,7 +835,7 @@ impl Learner for crate::multiway::MwSolver {
         NodeRef {
             kind: node.kind,
             player: node.player as usize,
-            offset: node.data_offset,
+            offset: self.data_off(n, node),
             children: &tree.children[node.children_start as usize..][..count],
         }
     }
@@ -983,9 +983,11 @@ mod tests {
                     let p = node.player as usize;
                     let len = node.num_children as usize * spot.hands[p].len();
                     let mut room = vec![0.0; len];
-                    unsafe {
-                        learned.regrets[p].read_f32(n as u32, node.data_offset, len, &mut room);
-                        s.regrets[p].write_f32(n as u32, node.data_offset, len, &room);
+                    learned.read_node_f32(&learned.regrets[p], n as u32, node, &mut room);
+                    if let Some((dst_idx, dst_off, None)) = s.resolve_store_node(n as u32, node) {
+                        unsafe {
+                            s.regrets[p].write_f32(dst_idx, dst_off, len, &room);
+                        }
                     }
                 }
                 if hand {

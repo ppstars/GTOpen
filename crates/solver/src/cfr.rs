@@ -1874,13 +1874,37 @@ impl Solver {
     /// on the node. This is the stable base for (re)computing a lock, so
     /// re-locking never compounds onto an already-locked strategy.
     /// Average strategy of `node` from the solver's own strategy arena
-    /// (ignores locks). Requires expanded (non-compact) arenas.
-    pub fn solved_strategy_into(&self, node: &Node, sigma: &mut [f32]) {
-        debug_assert!(
-            self.compact_iso.is_none(),
-            "solved_strategy_into requires expanded arenas (use average_strategy_into for compact_iso)"
-        );
-        self.strategy_from(&self.strat[node.player as usize], node, sigma)
+    /// (ignores locks). Safely resolves `CompactIso` offsets and twin nodes.
+    pub fn solved_strategy_into(&self, node_idx: u32, node: &Node, sigma: &mut [f32]) {
+        let p = node.player as usize;
+        let na = node.num_children as usize;
+        if na == 1 {
+            sigma.fill(1.0);
+            return;
+        }
+        let Some((src_idx, src_off, perm_k)) = self.resolve_store_node(node_idx, node) else {
+            let u = 1.0 / na.max(1) as f32;
+            sigma.fill(u);
+            return;
+        };
+        let _ = src_idx;
+        match perm_k {
+            None => self.strategy_from_at(&self.strat[p], src_off, node, sigma),
+            Some(k) => {
+                let canon_node = &self.spot.tree.nodes[src_idx as usize];
+                let nh = self.spot.hands[p].len();
+                let mut tmp = vec![0.0f32; na * nh];
+                self.strategy_from_at(&self.strat[p], src_off, canon_node, &mut tmp);
+                let tbl = &self.spot.hand_perm[p][k];
+                for a in 0..na {
+                    let sb = &tmp[a * nh..(a + 1) * nh];
+                    let db = &mut sigma[a * nh..(a + 1) * nh];
+                    for i in 0..nh {
+                        db[i] = sb[tbl[i] as usize];
+                    }
+                }
+            }
+        }
     }
 
     /// Normalized cumulative strategy of `node` from the strategy arena `store`.

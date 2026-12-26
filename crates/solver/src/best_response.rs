@@ -683,7 +683,7 @@ impl Solver {
                     // strategy, fixed for the best responder.
                     let fitted = if !self.fits.is_empty() && self.fits.contains_key(&node_idx) {
                         let mut s = vec![0f32; na * nh];
-                        self.solved_strategy_into(node, &mut s);
+                        self.solved_strategy_into(node_idx, node, &mut s);
                         Some(s)
                     } else {
                         None

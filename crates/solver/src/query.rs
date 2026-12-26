@@ -971,7 +971,7 @@ impl Solver {
             // Lock the solved (GTO) strategy exactly.
             LockMode::Freeze => {
                 let mut s = vec![0f32; na * nh];
-                self.solved_strategy_into(node, &mut s);
+                self.solved_strategy_into(walk.node_idx, node, &mut s);
                 s
             }
             // Rake the SOLVED strategy so the reach-weighted aggregate action
@@ -980,7 +980,7 @@ impl Solver {
             LockMode::Range { freqs } => {
                 let target = normalize_freqs(&freqs, na)?;
                 let mut s = vec![0f32; na * nh];
-                self.solved_strategy_into(node, &mut s);
+                self.solved_strategy_into(walk.node_idx, node, &mut s);
                 rake_to_target(&mut s, na, nh, &walk.reach[p], &target);
                 s
             }
@@ -1906,7 +1906,7 @@ impl ProfileWalk<'_> {
         if !facing && (aggressor != Some(villain) || !history.known) {
             if let Some(data) = &stats.contextual_betting {
                 let mut sigma = vec![0f32; na * nh];
-                self.solver.solved_strategy_into(node, &mut sigma);
+                self.solver.solved_strategy_into(node_idx, node, &mut sigma);
                 let evidence = adjust_betting(
                     &mut sigma,
                     acts,
@@ -1992,7 +1992,7 @@ impl ProfileWalk<'_> {
         };
 
         let mut sigma = vec![0f32; na * nh];
-        self.solver.solved_strategy_into(node, &mut sigma);
+        self.solver.solved_strategy_into(node_idx, node, &mut sigma);
         // A usual bet size names one size, often one the solve hardly uses.
         // Each hand first moves all its betting onto that size, so who bets
         // still comes from how much the solve bets the hand at any size,

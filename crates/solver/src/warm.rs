@@ -522,6 +522,10 @@ impl Solver {
         let nh = [self.spot.hands[0].len(), self.spot.hands[1].len()];
         let old_nh = [from.spot.hands[0].len(), from.spot.hands[1].len()];
         let moved = [0, 1].map(|p| old_hands(&from.spot, &self.spot, p));
+        // Expand destination if CompactIso so parallel writes use full-tree offsets safely.
+        if self.has_compact_iso() {
+            self.expand_compact_iso();
+        }
         // regrets are in chips: the same play in a pot twice the size has
         // twice the regret
         let unit = (new.config.starting_pot / old.config.starting_pot) as f32;
@@ -534,30 +538,42 @@ impl Solver {
                 let (h, old_h) = (nh[p], old_nh[p]);
                 let (src, dst) = (&from.regrets[p], &regrets[p]);
                 let n_new = b.num_children as usize * h;
+                let n_old = a.num_children as usize * old_h;
                 // SAFETY: every new decision is in at most one pair (a tree
                 // walk reaches a node once) and node blocks never overlap, so
                 // no two threads write the same range; the source is read only.
                 unsafe {
                     if pair.links.is_none() && moved[p].is_none() && unit == 1.0 {
-                        match (src, dst) {
-                            (Store::F32(s), Store::F32(d)) => d
-                                .slice(b.data_offset, n_new)
-                                .copy_from_slice(s.slice(a.data_offset, n_new)),
-                            (Store::I16 { q: sq, scale: ss }, Store::I16 { q: dq, scale: ds }) => {
-                                dq.slice(b.data_offset, n_new)
-                                    .copy_from_slice(sq.slice(a.data_offset, n_new));
-                                ds.write_at(pair.new as usize, ss.read_at(pair.old as usize));
+                        if let Some((src_idx, src_off, None)) =
+                            from.resolve_store_node(pair.old, a)
+                        {
+                            match (src, dst) {
+                                (Store::F32(s), Store::F32(d)) => d
+                                    .slice(b.data_offset, n_new)
+                                    .copy_from_slice(s.slice(src_off, n_new)),
+                                (
+                                    Store::I16 { q: sq, scale: ss },
+                                    Store::I16 { q: dq, scale: ds },
+                                ) => {
+                                    dq.slice(b.data_offset, n_new)
+                                        .copy_from_slice(sq.slice(src_off, n_new));
+                                    ds.write_at(pair.new as usize, ss.read_at(src_idx as usize));
+                                }
+                                _ => {
+                                    let mut buf = vec![0f32; n_new];
+                                    from.read_node_f32(src, pair.old, a, &mut buf);
+                                    dst.write_f32(pair.new, b.data_offset, n_new, &buf);
+                                }
                             }
-                            _ => {
-                                let mut buf = vec![0f32; n_new];
-                                src.read_f32(pair.old, a.data_offset, n_new, &mut buf);
-                                dst.write_f32(pair.new, b.data_offset, n_new, &buf);
-                            }
+                        } else {
+                            let mut buf = vec![0f32; n_new];
+                            from.read_node_f32(src, pair.old, a, &mut buf);
+                            dst.write_f32(pair.new, b.data_offset, n_new, &buf);
                         }
                         return n_new as u64;
                     }
-                    let mut from_buf = vec![0f32; a.num_children as usize * old_h];
-                    src.read_f32(pair.old, a.data_offset, from_buf.len(), &mut from_buf);
+                    let mut from_buf = vec![0f32; n_old];
+                    from.read_node_f32(src, pair.old, a, &mut from_buf);
                     let mut buf = vec![0f32; n_new];
                     let mut kept = 0u64;
                     for (j, row) in buf.chunks_exact_mut(h).enumerate() {

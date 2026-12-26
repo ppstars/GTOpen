@@ -427,7 +427,7 @@ impl Solver {
         let na = node.num_children as usize;
         let nh = self.spot.hands[p].len();
         let mut prior = vec![0f32; na * nh];
-        self.solved_strategy_into(node, &mut prior);
+        self.solved_strategy_into(walk.node_idx, node, &mut prior);
         let (evs, valid) = self.action_evs(walk, p);
         let pot = node.put[0] + node.put[1];
         let (sigma, lam) = fit_least_loss(
@@ -575,7 +575,7 @@ impl Solver {
         let na = node.num_children as usize;
         let nh = self.spot.hands[fit.player].len();
         let mut s = vec![0f32; na * nh];
-        self.solved_strategy_into(node, &mut s);
+        self.solved_strategy_into(walk.node_idx, node, &mut s);
         let r = &walk.reach[fit.player];
         let tot: f64 = r.iter().map(|&x| x as f64).sum();
         Ok((0..na)
@@ -656,7 +656,7 @@ impl Solver {
             let na = node.num_children as usize;
             let nh = self.spot.hands[fit.player].len();
             let mut s = vec![0f32; na * nh];
-            self.solved_strategy_into(node, &mut s);
+            self.solved_strategy_into(walk.node_idx, node, &mut s);
             rake_to_target(&mut s, na, nh, &walk.reach[fit.player], &fit.target);
             self.put_lock(idx, s, fit.label.clone());
             done.push(fit.label);
