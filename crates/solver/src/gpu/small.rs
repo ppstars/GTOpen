@@ -341,10 +341,6 @@ impl SmallLayout {
             if node.kind != KIND_ACTION || node.player as usize != p || device == u64::MAX {
                 continue;
             }
-            let host = solver.data_off(i as u32, node);
-            if host == u64::MAX || (solver.has_compact_iso() && node.num_children <= 1) {
-                continue;
-            }
             let block = Block {
                 node: i as u32,
                 device: device as usize,
