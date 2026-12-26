@@ -256,14 +256,14 @@ fn compact_iso_save_load_browse_and_continue_all_v4_modes() {
                     let (mut ev_o, mut w_o) = (0.0f64, 0.0f64);
                     let (mut ev_l, mut w_l) = (0.0f64, 0.0f64);
                     for (ha, hb) in ov.players[p].hands.iter().zip(lv.players[p].hands.iter()) {
-                        assert_eq!(ha.hand, hb.hand, "{src_label}/{name}/{tag} p{p}: hand order");
+                        assert_eq!(ha.combo, hb.combo, "{src_label}/{name}/{tag} p{p}: hand order");
                         if ha.reach > 1e-5 {
                             if let (Some(sa), Some(sb)) = (&ha.strategy, &hb.strategy) {
                                 for (&x, &y) in sa.iter().zip(sb.iter()) {
                                     assert!(
                                         (x - y).abs() < 3e-2,
                                         "{src_label}/{name}/{tag} p{p} {}: strat {x} vs {y}",
-                                        ha.hand
+                                        ha.combo
                                     );
                                 }
                             }
