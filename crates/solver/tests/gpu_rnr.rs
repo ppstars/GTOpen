@@ -201,7 +201,7 @@ fn gpu_dial_changes_mid_solve() {
                     node.num_children as usize
                         * s.spot.hands[node.player as usize].len()
                 ];
-                s.solved_strategy_into(node, &mut v);
+                s.solved_strategy_into(i, node, &mut v);
                 (i, v)
             })
             .collect()

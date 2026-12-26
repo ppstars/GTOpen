@@ -159,7 +159,7 @@ fn freezing_the_line_locks_earlier_decisions_and_undoes_as_one() {
     // frozen = exactly the solved strategy at the time of the lock
     let node = &s.spot.tree.nodes[root as usize];
     let mut solved = vec![0f32; s.locks[&root].len()];
-    s.solved_strategy_into(node, &mut solved);
+    s.solved_strategy_into(root, node, &mut solved);
     assert_eq!(s.locks[&root], solved);
 
     assert_eq!(
