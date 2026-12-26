@@ -60,12 +60,61 @@ const MODEL_KEEP: f32 = 1e-3;
 pub struct WarmSource {
     spot: Arc<Spot>,
     regrets: [Store; 2],
+    compact_iso: Option<Arc<crate::cfr::CompactIso>>,
     sym_dirty: bool,
     /// The discount clock the solve ended on.
     clock: u32,
 }
 
 impl WarmSource {
+    fn resolve_store_node(
+        &self,
+        node_idx: u32,
+        node: &crate::tree::Node,
+    ) -> Option<(u32, u64, Option<usize>)> {
+        if node.num_children <= 1 && self.compact_iso.is_some() {
+            return None;
+        }
+        match &self.compact_iso {
+            Some(iso) => {
+                let (canon_idx, perm_k) = iso.canon_of[node_idx as usize];
+                if canon_idx != u32::MAX {
+                    let canon_off = iso.node_off[canon_idx as usize];
+                    (canon_off != u64::MAX).then_some((canon_idx, canon_off, Some(perm_k as usize)))
+                } else {
+                    let off = iso.node_off[node_idx as usize];
+                    (off != u64::MAX).then_some((node_idx, off, None))
+                }
+            }
+            None => Some((node_idx, node.data_offset, None)),
+        }
+    }
+
+    fn read_node_f32(&self, store: &Store, node_idx: u32, node: &crate::tree::Node, out: &mut [f32]) {
+        let Some((src_idx, src_off, perm_k)) = self.resolve_store_node(node_idx, node) else {
+            out.fill(0.0);
+            return;
+        };
+        let n = out.len();
+        match perm_k {
+            None => unsafe { store.read_f32(src_idx, src_off, n, out) },
+            Some(k) => {
+                let p = node.player as usize;
+                let na = node.num_children as usize;
+                let nh = self.spot.hands[p].len();
+                let mut tmp = vec![0.0f32; n];
+                unsafe { store.read_f32(src_idx, src_off, n, &mut tmp) };
+                let tbl = &self.spot.hand_perm[p][k];
+                for a in 0..na {
+                    let sb = &tmp[a * nh..(a + 1) * nh];
+                    let db = &mut out[a * nh..(a + 1) * nh];
+                    for i in 0..nh {
+                        db[i] = sb[tbl[i] as usize];
+                    }
+                }
+            }
+        }
+    }
     /// The discount clock the solve ended on.
     pub fn clock(&self) -> u32 {
         self.clock
@@ -411,6 +460,7 @@ impl Solver {
     /// solver is used up: call it once everything has been read from it.
     pub fn into_warm_source(self) -> WarmSource {
         WarmSource {
+            compact_iso: self.compact_iso.clone(),
             sym_dirty: self.is_sym_dirty(),
             clock: self.iteration,
             spot: self.spot,
@@ -422,6 +472,7 @@ impl Solver {
     /// solver stays as it is. Costs the memory of one more regret arena.
     pub fn warm_source(&self) -> WarmSource {
         WarmSource {
+            compact_iso: self.compact_iso.clone(),
             sym_dirty: self.is_sym_dirty(),
             clock: self.iteration,
             spot: self.spot.clone(),

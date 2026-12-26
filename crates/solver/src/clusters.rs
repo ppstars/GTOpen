@@ -781,7 +781,7 @@ impl Learner for crate::cfr::Solver {
         NodeRef {
             kind: node.kind,
             player: node.player as usize,
-            offset: self.data_off(n, node),
+            offset: node.data_offset,
             children: &tree.children[node.children_start as usize..][..count],
         }
     }
@@ -835,7 +835,7 @@ impl Learner for crate::multiway::MwSolver {
         NodeRef {
             kind: node.kind,
             player: node.player as usize,
-            offset: self.data_off(n, node),
+            offset: node.data_offset,
             children: &tree.children[node.children_start as usize..][..count],
         }
     }

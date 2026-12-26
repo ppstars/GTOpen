@@ -152,7 +152,8 @@ fn jam_call_rate(icm: Option<PostflopIcm>) -> (f64, f64) {
             )
         })
         .unwrap();
-    let facing = &tree.nodes[tree.children[root.children_start as usize + jam] as usize];
+    let facing_idx = tree.children[root.children_start as usize + jam];
+    let facing = &tree.nodes[facing_idx as usize];
     let call = (0..facing.num_children as usize)
         .find(|&a| {
             matches!(
@@ -163,7 +164,7 @@ fn jam_call_rate(icm: Option<PostflopIcm>) -> (f64, f64) {
         .unwrap();
     let nh = s.hands[1].len();
     let mut sigma = vec![0f32; facing.num_children as usize * nh];
-    solver.solved_strategy_into(facing, &mut sigma);
+    solver.solved_strategy_into(facing_idx, facing, &mut sigma);
     let (mut called, mut mass) = (0f64, 0f64);
     for (i, h) in s.hands[1].iter().enumerate() {
         called += h.weight as f64 * sigma[call * nh + i] as f64;
