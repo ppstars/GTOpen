@@ -63,10 +63,9 @@ fn packed(source: &Solver, plan: &StoragePlan) -> [Vec<f32>; 4] {
         let n = &source.spot.tree.nodes[i as usize];
         let p = n.player as usize;
         let len = n.num_children as usize * source.spot.hands[p].len();
-        let src = n.data_offset as usize;
         let dst = plan.node_data_off[i as usize] as usize;
         for (k, s) in [(p, &source.regrets[p]), (p + 2, &source.strat[p])] {
-            result[k][dst..dst + len].copy_from_slice(&data(s)[src..src + len]);
+            source.read_node_f32(s, i, n, &mut result[k][dst..dst + len]);
         }
         copied[p] += len;
     }
@@ -75,7 +74,7 @@ fn packed(source: &Solver, plan: &StoragePlan) -> [Vec<f32>; 4] {
 }
 
 fn restore(spot: &Arc<Spot>, iteration: u32, plan: &StoragePlan, packed: &[Vec<f32>; 4]) -> Solver {
-    let mut restored = Solver::new(spot.clone());
+    let mut restored = Solver::with_storage_uncompacted(spot.clone(), crate::store::Storage::F32);
     restored.algo = Algorithm::CfrPlus;
     restored.iteration = iteration;
     restored.use_isomorphism = true;
