@@ -508,6 +508,14 @@ impl Solver {
             .map(|iso| iso.node_off[node_idx as usize])
     }
 
+    /// When `CompactIso` is active, returns `(canonical_node_idx, suit_perm_idx)`
+    /// for a mirrored twin node (or `(u32::MAX, 0)` for canonical/non-twin nodes).
+    pub fn compact_canonical_of(&self, node_idx: u32) -> Option<(u32, u8)> {
+        self.compact_iso
+            .as_ref()
+            .map(|iso| iso.canon_of[node_idx as usize])
+    }
+
     /// Resolve a node to `(storage_node_idx, storage_offset, optional_perm_k)`.
     /// Returns `None` for forced single-action nodes (`na <= 1`), which carry no
     /// storage slice in `CompactIso` mode.
