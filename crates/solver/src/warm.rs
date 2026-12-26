@@ -563,6 +563,10 @@ impl Solver {
     /// unsolved (its strategies are still empty) until `begin_carried`.
     pub fn carry_regrets(&mut self, from: &WarmSource) -> Result<WarmStats, String> {
         self.can_warm_start(from)?;
+        // Expand destination if CompactIso so parallel writes use full-tree offsets safely.
+        if self.has_compact_iso() {
+            self.expand_compact_iso();
+        }
         let (old, new) = (&from.spot.tree, &self.spot.tree);
         // a solve that shares branches between cards alike by suit walks one
         // card of each group: only those branches are filled (the source
@@ -573,10 +577,6 @@ impl Solver {
         let nh = [self.spot.hands[0].len(), self.spot.hands[1].len()];
         let old_nh = [from.spot.hands[0].len(), from.spot.hands[1].len()];
         let moved = [0, 1].map(|p| old_hands(&from.spot, &self.spot, p));
-        // Expand destination if CompactIso so parallel writes use full-tree offsets safely.
-        if self.has_compact_iso() {
-            self.expand_compact_iso();
-        }
         // regrets are in chips: the same play in a pot twice the size has
         // twice the regret
         let unit = (new.config.starting_pot / old.config.starting_pot) as f32;
