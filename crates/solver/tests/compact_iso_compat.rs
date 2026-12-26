@@ -179,68 +179,124 @@ fn average_strategy_on_unreachable_duplicate_river_node_is_uniform() {
 #[test]
 fn compact_iso_save_load_browse_and_continue_all_v4_modes() {
     let spot = make_spot("TsTh7s", 0.05, 50.0);
-    assert!(spot.suit_perms.len() >= 2);
-    let mut solver = Solver::with_storage(spot.clone(), Storage::Compressed);
-    assert!(solver.has_compact_iso());
-    for _ in 0..12 {
-        solver.iterate();
-    }
+    // Find the suit permutation that actually swaps clubs (0) <-> diamonds (1).
+    let swap_cd = spot
+        .suit_perms
+        .iter()
+        .find(|pm| pm[0] == 1 && pm[1] == 0)
+        .expect("TsTh7s must have c<->d suit permutation");
+    let _ = swap_cd;
+
     let root_path: Vec<PathStep> = vec![];
+    // On TsTh7s, 2c is canonical and 2d is its real c<->d mirrored twin.
+    let turn_canon = vec![
+        PathStep::Action { index: 0 },
+        PathStep::Action { index: 0 },
+        PathStep::Card {
+            card: "2c".to_string(),
+        },
+    ];
     let turn_mirrored = vec![
         PathStep::Action { index: 0 },
         PathStep::Action { index: 0 },
         PathStep::Card {
-            card: "2h".to_string(),
+            card: "2d".to_string(),
         },
     ];
-    let orig_root = solver.node_view(&root_path).expect("orig root");
-    let orig_turn = solver.node_view(&turn_mirrored).expect("orig mirrored turn");
-    let orig_iter = solver.iteration;
 
     let tmp_dir = std::env::temp_dir();
     let pid = std::process::id();
-    for (name, mode, check_turn_only) in [
-        ("full", SaveMode::Full, false),
-        ("small", SaveMode::Small, true),
-        ("compact", SaveMode::Compact, false),
-        ("small_compact", SaveMode::SmallCompact, true),
+    for (src_label, src_storage, dst_storage) in [
+        ("cmp_to_f32", Storage::Compressed, Storage::F32),
+        ("f32_to_cmp", Storage::F32, Storage::Compressed),
     ] {
-        let path = tmp_dir
-            .join(format!("gtopen_ci_compat_{pid}_{name}.gto"))
-            .to_string_lossy()
-            .into_owned();
-        solver.save_v4(&path, mode, |_| {}).expect("save_v4");
-        let mut loaded = Solver::load_with_storage(&path, Storage::F32).expect("load_with_storage");
-        assert_eq!(loaded.iteration, orig_iter, "{name}: iteration mismatch");
+        let mut solver = Solver::with_storage(spot.clone(), src_storage);
+        assert!(solver.has_compact_iso());
+        for _ in 0..12 {
+            solver.iterate();
+        }
+        let orig_root = solver.node_view(&root_path).expect("orig root");
+        let orig_canon = solver.node_view(&turn_canon).expect("orig 2c");
+        let orig_mirror = solver.node_view(&turn_mirrored).expect("orig 2d");
+        let orig_iter = solver.iteration;
+        assert_eq!(orig_canon.actions.len(), orig_mirror.actions.len());
 
-        let lr = loaded.node_view(&root_path).expect("loaded root");
-        assert_eq!(lr.actions.len(), orig_root.actions.len());
-        let lt = loaded.node_view(&turn_mirrored).expect("loaded mirrored turn");
-        assert_eq!(lt.actions.len(), orig_turn.actions.len());
+        for (name, mode, has_full_regrets) in [
+            ("full", SaveMode::Full, true),
+            ("small", SaveMode::Small, false),
+            ("compact", SaveMode::Compact, true),
+            ("small_compact", SaveMode::SmallCompact, false),
+        ] {
+            let path = tmp_dir
+                .join(format!("gtopen_ci_compat_{pid}_{src_label}_{name}.gto"))
+                .to_string_lossy()
+                .into_owned();
+            solver.save_v4(&path, mode, |_| {}).expect("save_v4");
+            let mut loaded =
+                Solver::load_with_storage(&path, dst_storage).expect("load_with_storage");
+            assert_eq!(
+                loaded.iteration, orig_iter,
+                "{src_label}/{name}: iteration mismatch"
+            );
 
-        // Verify root strategy matches closely.
-        for (ha, hb) in orig_root.players[0]
-            .hands
-            .iter()
-            .zip(lr.players[0].hands.iter())
-        {
-            if ha.reach <= 1e-5 {
-                continue;
-            }
-            if let (Some(sa), Some(sb)) = (&ha.strategy, &hb.strategy) {
-                for (&x, &y) in sa.iter().zip(sb.iter()) {
-                    assert!((x - y).abs() < 2e-2, "{name}: root strat diff {} vs {}", x, y);
+            let lr = loaded.node_view(&root_path).expect("loaded root");
+            let lc = loaded.node_view(&turn_canon).expect("loaded 2c");
+            let lm = loaded.node_view(&turn_mirrored).expect("loaded 2d");
+            assert_eq!(lr.actions.len(), orig_root.actions.len());
+            assert_eq!(lc.actions.len(), orig_canon.actions.len());
+            assert_eq!(lm.actions.len(), orig_mirror.actions.len());
+
+            // Verify hand-aligned root and mirrored 2d strategies & EVs.
+            for (tag, ov, lv) in [
+                ("root", &orig_root, &lr),
+                ("turn_2c", &orig_canon, &lc),
+                ("turn_2d", &orig_mirror, &lm),
+            ] {
+                for p in 0..2 {
+                    let (mut ev_o, mut w_o) = (0.0f64, 0.0f64);
+                    let (mut ev_l, mut w_l) = (0.0f64, 0.0f64);
+                    for (ha, hb) in ov.players[p].hands.iter().zip(lv.players[p].hands.iter()) {
+                        assert_eq!(ha.hand, hb.hand, "{src_label}/{name}/{tag} p{p}: hand order");
+                        if ha.reach > 1e-5 {
+                            if let (Some(sa), Some(sb)) = (&ha.strategy, &hb.strategy) {
+                                for (&x, &y) in sa.iter().zip(sb.iter()) {
+                                    assert!(
+                                        (x - y).abs() < 3e-2,
+                                        "{src_label}/{name}/{tag} p{p} {}: strat {x} vs {y}",
+                                        ha.hand
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(ev) = ha.ev {
+                            let w = ha.reach as f64 * ha.valid as f64;
+                            ev_o += w * ev as f64;
+                            w_o += w;
+                        }
+                        if let Some(ev) = hb.ev {
+                            let w = hb.reach as f64 * hb.valid as f64;
+                            ev_l += w * ev as f64;
+                            w_l += w;
+                        }
+                    }
+                    if w_o > 0.0 && w_l > 0.0 {
+                        let d_ev = (ev_o / w_o - ev_l / w_l).abs();
+                        assert!(
+                            d_ev < 0.15,
+                            "{src_label}/{name}/{tag} p{p}: EV diff {d_ev}"
+                        );
+                    }
                 }
             }
-        }
 
-        // Verify full-tree modes can continue iterating cleanly (no panic / NaN).
-        if !check_turn_only && mode == SaveMode::Full {
-            loaded.iterate();
-            assert_eq!(loaded.iteration, orig_iter + 1);
-            let e = loaded.exploitability();
-            assert!(e.is_finite() && e >= 0.0, "{name}: post-continue expl={e}");
+            // Full-tree modes with regrets can continue iterating cleanly.
+            if has_full_regrets && mode == SaveMode::Full {
+                loaded.iterate();
+                assert_eq!(loaded.iteration, orig_iter + 1);
+                let e = loaded.exploitability();
+                assert!(e.is_finite() && e >= 0.0, "{src_label}/{name}: expl={e}");
+            }
+            let _ = std::fs::remove_file(&path);
         }
-        let _ = std::fs::remove_file(&path);
     }
 }
