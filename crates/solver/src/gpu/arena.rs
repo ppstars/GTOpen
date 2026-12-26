@@ -248,8 +248,10 @@ impl ArenaLayout {
             return Self::upload_small(small, stream, store, which, staging);
         }
         if !self.compact {
-            if let Store::F32(b) = store {
-                return stream.clone_htod(b.as_slice()).map_err(e);
+            if !solver.has_compact_iso() {
+                if let Store::F32(b) = store {
+                    return stream.clone_htod(b.as_slice()).map_err(e);
+                }
             }
             // Decode directly into the reusable pinned allocation. A full
             // temporary f32 image would duplicate this buffer for each upload.
@@ -268,14 +270,12 @@ impl ArenaLayout {
                 .for_each(|(i, node)| {
                     if node.kind == KIND_ACTION && node.player as usize == p {
                         let len = node.num_children as usize * nh;
-                        unsafe {
-                            store.read_f32(
-                                i as u32,
-                                node.data_offset,
-                                len,
-                                image.block(node.data_offset as usize, len),
-                            );
-                        }
+                        solver.read_node_f32(
+                            store,
+                            i as u32,
+                            node,
+                            unsafe { image.block(node.data_offset as usize, len) },
+                        );
                     }
                 });
             let device = stream.clone_htod(&data[..]).map_err(e)?;
@@ -286,7 +286,17 @@ impl ArenaLayout {
         // Active blocks have their own device ranges, and copy spans are runs
         // of them: both fill the image on every core.
         let image = Blocks::of(packed);
-        if let Store::F32(buf) = store {
+        if solver.has_compact_iso() {
+            self.active.par_iter().for_each(|block| {
+                let node = &solver.spot.tree.nodes[block.node as usize];
+                solver.read_node_f32(
+                    store,
+                    block.node,
+                    node,
+                    unsafe { image.block(block.device, block.len) },
+                );
+            });
+        } else if let Store::F32(buf) = store {
             self.copies.par_iter().for_each(|span| {
                 let host = span.host as usize;
                 unsafe { image.block(span.device, span.len) }
@@ -311,7 +321,12 @@ impl ArenaLayout {
             .map_init(
                 || vec![0.0f32; self.zeros.len()],
                 |scratch, (i, block)| {
-                    let values = if let Store::F32(buf) = store {
+                    let values = if solver.has_compact_iso() {
+                        let values = &mut scratch[..block.len];
+                        let node = &solver.spot.tree.nodes[block.node as usize];
+                        solver.read_node_f32(store, block.node, node, values);
+                        &values[..]
+                    } else if let Store::F32(buf) = store {
                         let host = block.host as usize;
                         &buf.as_slice()[host..host + block.len]
                     } else {
@@ -332,7 +347,12 @@ impl ArenaLayout {
         let mut scratch = vec![0.0; self.zeros.len()];
         for i in held {
             let block = &mut self.inactive[i];
-            let values = if let Store::F32(buf) = store {
+            let values = if solver.has_compact_iso() {
+                let values = &mut scratch[..block.len];
+                let node = &solver.spot.tree.nodes[block.node as usize];
+                solver.read_node_f32(store, block.node, node, values);
+                &values[..]
+            } else if let Store::F32(buf) = store {
                 let host = block.host as usize;
                 &buf.as_slice()[host..host + block.len]
             } else {
@@ -387,18 +407,28 @@ impl ArenaLayout {
         }
         let data = &mut staging[..self.len];
         if !self.compact {
-            if let Store::F32(b) = store {
-                return stream.clone_htod(b.as_slice()).map_err(e);
+            if !solver.has_compact_iso() {
+                if let Store::F32(b) = store {
+                    return stream.clone_htod(b.as_slice()).map_err(e);
+                }
             }
             let nh = solver.spot.hands[p].len();
             for (i, node) in solver.spot.tree.nodes.iter().enumerate() {
                 if node.kind == KIND_ACTION && node.player as usize == p {
                     let len = node.num_children as usize * nh;
                     let off = node.data_offset as usize;
-                    unsafe {
-                        store.read_f32(i as u32, node.data_offset, len, &mut data[off..off + len]);
-                    }
+                    solver.read_node_f32(store, i as u32, node, &mut data[off..off + len]);
                 }
+            }
+        } else if solver.has_compact_iso() {
+            for block in &self.active {
+                let node = &solver.spot.tree.nodes[block.node as usize];
+                solver.read_node_f32(
+                    store,
+                    block.node,
+                    node,
+                    &mut data[block.device..block.device + block.len],
+                );
             }
         } else if let Store::F32(buf) = store {
             for span in &self.copies {

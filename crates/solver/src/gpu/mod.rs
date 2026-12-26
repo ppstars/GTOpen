@@ -2345,6 +2345,9 @@ impl GpuSolver {
     /// line (the nodes the fit readout walks) into the CPU solver. A few KB
     /// per node, so a running fit's readout stays fresh between full syncs.
     pub fn sync_fit_lines(&mut self, solver: &mut Solver) -> Result<(), String> {
+        if solver.has_compact_iso() {
+            solver.expand_compact_iso();
+        }
         let nodes = solver.fit_line_nodes();
         self.stream.synchronize().map_err(e)?;
         for idx in nodes {
@@ -2384,6 +2387,9 @@ impl GpuSolver {
     /// Copy GPU arenas back into the CPU solver (for queries/BR/saves).
     /// Works for both f32 and compressed CPU storage (encodes per node).
     pub fn sync_to_cpu(&mut self, solver: &mut Solver) -> Result<(), String> {
+        if solver.has_compact_iso() {
+            solver.expand_compact_iso();
+        }
         self.stream.synchronize().map_err(e)?;
         for p in 0..2 {
             let len = self.d_regrets[p].len();
