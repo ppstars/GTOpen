@@ -188,28 +188,28 @@ impl MwSolver {
             None
         };
         match (&self.regrets[p], preds) {
-            (Store::F32(rb), None) => regret_match(unsafe { rb.slice(off, n) }, na, nh, sigma),
+            (Store::F32(rb), None) => regret_match(unsafe { rb.read_slice(off, n) }, na, nh, sigma),
             (Store::F32(rb), Some(pr)) => {
-                let r = unsafe { rb.slice(off, n) };
+                let r = unsafe { rb.read_slice(off, n) };
                 let Store::F32(pb) = &pr[p] else {
                     unreachable!()
                 };
-                let pv = unsafe { pb.slice(off, n) };
+                let pv = unsafe { pb.read_slice(off, n) };
                 for i in 0..n {
                     sigma[i] = r[i].max(0.0) + pv[i];
                 }
                 regret_match_inplace(sigma, na, nh);
             }
             (Store::I16 { q, .. }, None) => {
-                regret_match_q(unsafe { q.slice(off, n) }, na, nh, sigma)
+                regret_match_q(unsafe { q.read_slice(off, n) }, na, nh, sigma)
             }
             (Store::I16 { q, scale }, Some(pr)) => {
-                let qr = unsafe { q.slice(off, n) };
+                let qr = unsafe { q.read_slice(off, n) };
                 let kr = unsafe { scale.read_at(node_idx as usize) } / 32767.0;
                 let Store::I16 { q: pq, scale: ps } = &pr[p] else {
                     unreachable!()
                 };
-                let qp = unsafe { pq.slice(off, n) };
+                let qp = unsafe { pq.read_slice(off, n) };
                 let kp = unsafe { ps.read_at(node_idx as usize) } / 32767.0;
                 for i in 0..n {
                     sigma[i] = qr[i].max(0) as f32 * kr + qp[i] as f32 * kp;
@@ -780,13 +780,13 @@ impl MwSolver {
             }
         }
         match store {
-            Store::F32(b) => permute(b.slice(src_off, n), b.slice(dst_off, n), tbl),
+            Store::F32(b) => permute(b.read_slice(src_off, n), b.slice(dst_off, n), tbl),
             Store::I16 { q, scale } => {
-                permute(q.slice(src_off, n), q.slice(dst_off, n), tbl);
+                permute(q.read_slice(src_off, n), q.slice(dst_off, n), tbl);
                 scale.write_at(dst_idx as usize, scale.read_at(src_idx as usize));
             }
             Store::U16 { q, scale } => {
-                permute(q.slice(src_off, n), q.slice(dst_off, n), tbl);
+                permute(q.read_slice(src_off, n), q.slice(dst_off, n), tbl);
                 scale.write_at(dst_idx as usize, scale.read_at(src_idx as usize));
             }
         }

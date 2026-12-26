@@ -41,6 +41,18 @@ impl<T: Copy + Default> ArenaBuf<T> {
         std::slice::from_raw_parts_mut(self.ptr.add(offset as usize), len)
     }
 
+    /// Shared read-only view of `len` entries at `offset`.
+    ///
+    /// # Safety
+    /// Range must be in bounds and no thread may concurrently write
+    /// `[offset..offset+len]`. Strictly scoped to that range so it never
+    /// creates a whole-buffer `&[T]` that could conflict with disjoint writes.
+    #[inline(always)]
+    pub unsafe fn read_slice(&self, offset: u64, len: usize) -> &[T] {
+        debug_assert!(offset as usize + len <= self.buf.len());
+        std::slice::from_raw_parts(self.ptr.add(offset as usize), len)
+    }
+
     /// # Safety
     /// `idx` must be in bounds and no other reference to it may be live.
     #[inline(always)]
@@ -187,17 +199,23 @@ impl Store {
     /// Decode `len` entries at `offset` into `out` (f32 stores copy directly).
     ///
     /// # Safety
-    /// Same disjointness contract as [`ArenaBuf::slice`].
+    /// Range must be in bounds and no thread may concurrently write
+    /// `[offset..offset+len]` (safe for concurrent parallel reads of the same
+    /// canonical block via [`ArenaBuf::read_slice`]).
     #[inline]
     pub unsafe fn read_f32(&self, node_idx: u32, offset: u64, len: usize, out: &mut [f32]) {
         match self {
-            Store::F32(b) => out.copy_from_slice(b.slice(offset, len)),
-            Store::I16 { q, scale } => {
-                decode_i16(q.slice(offset, len), scale.read_at(node_idx as usize), out)
-            }
-            Store::U16 { q, scale } => {
-                decode_u16(q.slice(offset, len), scale.read_at(node_idx as usize), out)
-            }
+            Store::F32(b) => out.copy_from_slice(b.read_slice(offset, len)),
+            Store::I16 { q, scale } => decode_i16(
+                q.read_slice(offset, len),
+                scale.read_at(node_idx as usize),
+                out,
+            ),
+            Store::U16 { q, scale } => decode_u16(
+                q.read_slice(offset, len),
+                scale.read_at(node_idx as usize),
+                out,
+            ),
         }
     }
 

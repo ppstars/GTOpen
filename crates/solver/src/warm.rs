@@ -601,13 +601,13 @@ impl Solver {
                             match (src, dst) {
                                 (Store::F32(s), Store::F32(d)) => d
                                     .slice(b.data_offset, n_new)
-                                    .copy_from_slice(s.slice(src_off, n_new)),
+                                    .copy_from_slice(s.read_slice(src_off, n_new)),
                                 (
                                     Store::I16 { q: sq, scale: ss },
                                     Store::I16 { q: dq, scale: ds },
                                 ) => {
                                     dq.slice(b.data_offset, n_new)
-                                        .copy_from_slice(sq.slice(src_off, n_new));
+                                        .copy_from_slice(sq.read_slice(src_off, n_new));
                                     ds.write_at(pair.new as usize, ss.read_at(src_idx as usize));
                                 }
                                 _ => {

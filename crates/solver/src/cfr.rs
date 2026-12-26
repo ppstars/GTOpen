@@ -933,12 +933,12 @@ impl Solver {
         };
         match (regrets, preds) {
             (Store::F32(rb), None) => {
-                regret_match(unsafe { rb.slice(off, n) }, na, nh, sigma);
+                regret_match(unsafe { rb.read_slice(off, n) }, na, nh, sigma);
             }
             (Store::F32(rb), Some(pred)) => {
-                let r = unsafe { rb.slice(off, n) };
+                let r = unsafe { rb.read_slice(off, n) };
                 let pr = match pred {
-                    Store::F32(pb) => unsafe { pb.slice(off, n) },
+                    Store::F32(pb) => unsafe { pb.read_slice(off, n) },
                     _ => unreachable!("prediction store mismatch"),
                 };
                 for i in 0..n {
@@ -949,14 +949,14 @@ impl Solver {
             (Store::I16 { q, .. }, None) => {
                 // Regret matching normalizes per hand, so the scale cancels:
                 // match directly on the quantized values.
-                regret_match_q(unsafe { q.slice(off, n) }, na, nh, sigma);
+                regret_match_q(unsafe { q.read_slice(off, n) }, na, nh, sigma);
             }
             (Store::I16 { q, scale }, Some(pred)) => {
-                let qr = unsafe { q.slice(off, n) };
+                let qr = unsafe { q.read_slice(off, n) };
                 let kr = unsafe { scale.read_at(node_idx as usize) } / 32767.0;
                 let (qp, kp) = match pred {
                     Store::I16 { q, scale } => (
-                        unsafe { q.slice(off, n) },
+                        unsafe { q.read_slice(off, n) },
                         unsafe { scale.read_at(node_idx as usize) } / 32767.0,
                     ),
                     _ => unreachable!("prediction store mismatch"),
@@ -1930,7 +1930,7 @@ impl Solver {
         }
         match store {
             Store::F32(b) => {
-                let strat = unsafe { b.slice(off, na * nh) };
+                let strat = unsafe { b.read_slice(off, na * nh) };
                 for i in 0..nh {
                     let mut sum = 0f64;
                     for a in 0..na {
@@ -1950,7 +1950,7 @@ impl Solver {
             }
             // Normalization cancels the scale: average directly on quants.
             Store::U16 { q, .. } => {
-                let qs = unsafe { q.slice(off, na * nh) };
+                let qs = unsafe { q.read_slice(off, na * nh) };
                 for i in 0..nh {
                     let mut sum = 0u32;
                     for a in 0..na {
@@ -2106,7 +2106,7 @@ impl Solver {
         let n = na * nh;
         match store {
             Store::F32(b) => {
-                let s = b.slice(src_off, n);
+                let s = b.read_slice(src_off, n);
                 let d = b.slice(dst_off, n);
                 for a in 0..na {
                     let sb = &s[a * nh..(a + 1) * nh];
@@ -2117,7 +2117,7 @@ impl Solver {
                 }
             }
             Store::I16 { q, scale } => {
-                let s = q.slice(src_off, n);
+                let s = q.read_slice(src_off, n);
                 let d = q.slice(dst_off, n);
                 for a in 0..na {
                     let sb = &s[a * nh..(a + 1) * nh];
@@ -2129,7 +2129,7 @@ impl Solver {
                 scale.write_at(dst_idx as usize, scale.read_at(src_idx as usize));
             }
             Store::U16 { q, scale } => {
-                let s = q.slice(src_off, n);
+                let s = q.read_slice(src_off, n);
                 let d = q.slice(dst_off, n);
                 for a in 0..na {
                     let sb = &s[a * nh..(a + 1) * nh];

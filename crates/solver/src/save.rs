@@ -814,7 +814,7 @@ impl Solver {
                         match &self.regrets[p] {
                             Store::I16 { q, scale } => {
                                 let sc = unsafe { scale.read_at(src_idx as usize) };
-                                let qs = unsafe { q.slice(off, n) };
+                                let qs = unsafe { q.read_slice(off, n) };
                                 enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
                                 let bytes: &[u8] = unsafe {
                                     std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
@@ -823,7 +823,7 @@ impl Solver {
                             }
                             Store::F32(b) => {
                                 tmp_i16.resize(n, 0);
-                                let src = unsafe { b.slice(off, n) };
+                                let src = unsafe { b.read_slice(off, n) };
                                 let sc = encode_i16(src, &mut tmp_i16);
                                 enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
                                 let bytes: &[u8] = unsafe {
@@ -841,7 +841,7 @@ impl Solver {
                         match &self.strat[p] {
                             Store::U16 { q, scale } => {
                                 let sc = unsafe { scale.read_at(src_idx as usize) };
-                                let qs = unsafe { q.slice(off, n) };
+                                let qs = unsafe { q.read_slice(off, n) };
                                 enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
                                 let bytes: &[u8] = unsafe {
                                     std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
@@ -850,7 +850,7 @@ impl Solver {
                             }
                             Store::F32(b) => {
                                 tmp_u16.resize(n, 0);
-                                let src = unsafe { b.slice(off, n) };
+                                let src = unsafe { b.read_slice(off, n) };
                                 let sc = encode_u16(src, &mut tmp_u16);
                                 enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
                                 let bytes: &[u8] = unsafe {
