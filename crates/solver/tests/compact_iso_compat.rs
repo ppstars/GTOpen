@@ -178,30 +178,98 @@ fn average_strategy_on_unreachable_duplicate_river_node_is_uniform() {
 
 #[test]
 fn compact_iso_save_load_browse_and_continue_all_v4_modes() {
+    use solver::cards::{card_to_str, permute_card};
+    use std::collections::HashMap;
+
     let spot = make_spot("TsTh7s", 0.05, 50.0);
     // Find the suit permutation that actually swaps clubs (0) <-> diamonds (1).
-    let swap_cd = spot
+    let swap_cd = *spot
         .suit_perms
         .iter()
         .find(|pm| pm[0] == 1 && pm[1] == 0)
         .expect("TsTh7s must have c<->d suit permutation");
-    let _ = swap_cd;
+
+    let combo_key = |c1: u8, c2: u8| -> String {
+        let (hi, lo) = if c1 > c2 { (c1, c2) } else { (c2, c1) };
+        format!("{}{}", card_to_str(hi), card_to_str(lo))
+    };
+    let assert_mirrored_pair = |canon: &solver::NodeView, mirror: &solver::NodeView, tag: &str| {
+        assert_eq!(canon.actions.len(), mirror.actions.len(), "{tag}: action len");
+        assert!(canon.actions.len() >= 2, "{tag}: expected >= 2 actions");
+        for (a, b) in canon.actions.iter().zip(mirror.actions.iter()) {
+            assert_eq!(a.label, b.label, "{tag}: action label");
+            assert_eq!(a.amount, b.amount, "{tag}: action amount");
+        }
+        for p in 0..2 {
+            let ch = &canon.players[p].hands;
+            let mh = &mirror.players[p].hands;
+            assert_eq!(ch.len(), mh.len(), "{tag} p{p}: hand count");
+            assert!(!ch.is_empty(), "{tag} p{p}: empty hands");
+            let by_key: HashMap<String, _> = mh
+                .iter()
+                .map(|h| (combo_key(h.c1, h.c2), h))
+                .collect();
+            let mut n_strat = 0usize;
+            let mut n_ev = 0usize;
+            for hc in ch {
+                let k = combo_key(permute_card(hc.c1, &swap_cd), permute_card(hc.c2, &swap_cd));
+                let hm = by_key
+                    .get(&k)
+                    .unwrap_or_else(|| panic!("{tag} p{p}: missing permuted combo {k}"));
+                if hc.reach > 1e-5 {
+                    if let (Some(sc), Some(sm)) = (&hc.strategy, &hm.strategy) {
+                        assert_eq!(sc.len(), canon.actions.len());
+                        assert_eq!(sc.len(), sm.len());
+                        for (&x, &y) in sc.iter().zip(sm.iter()) {
+                            assert!(x.is_finite() && y.is_finite());
+                            assert!((x - y).abs() < 3e-2, "{tag} p{p} {k}: strat {x} vs {y}");
+                        }
+                        n_strat += 1;
+                    }
+                }
+                if let (Some(ec), Some(em)) = (hc.ev, hm.ev) {
+                    assert!(ec.is_finite() && em.is_finite());
+                    if hc.reach > 1e-5 && hc.valid > 1e-5 {
+                        assert!((ec - em).abs() < 0.15, "{tag} p{p} {k}: EV {ec} vs {em}");
+                        n_ev += 1;
+                    }
+                }
+            }
+            assert!(n_ev > 0, "{tag} p{p}: no valid EV samples checked");
+            if canon.player == Some(p as u8) {
+                assert!(n_strat > 0, "{tag} p{p}: no valid strategy samples checked");
+            }
+        }
+    };
 
     let root_path: Vec<PathStep> = vec![];
-    // On TsTh7s, 2c is canonical and 2d is its real c<->d mirrored twin.
+    // On TsTh7s, 2c is canonical and 2d is its real c<->d mirrored twin;
+    // 2c->3c and 2d->3d form a legal 2-deal mirrored river pair.
     let turn_canon = vec![
         PathStep::Action { index: 0 },
         PathStep::Action { index: 0 },
-        PathStep::Card {
-            card: "2c".to_string(),
-        },
+        PathStep::Card { card: "2c".to_string() },
     ];
     let turn_mirrored = vec![
         PathStep::Action { index: 0 },
         PathStep::Action { index: 0 },
-        PathStep::Card {
-            card: "2d".to_string(),
-        },
+        PathStep::Card { card: "2d".to_string() },
+    ];
+    let river_canon = vec![
+        PathStep::Action { index: 0 },
+        PathStep::Action { index: 0 },
+        PathStep::Card { card: "2c".to_string() },
+        PathStep::Action { index: 0 },
+        PathStep::Action { index: 0 },
+        PathStep::Card { card: "3c".to_string() },
+    ];
+    let river_mirrored = vec![
+        PathStep::Action { index: 0 },
+        PathStep::Action { index: 0 },
+        PathStep::Card { card: "2d".to_string() },
+        PathStep::Action { index: 0 },
+        PathStep::Action { index: 0 },
+        PathStep::Card { card: "3d".to_string() },
     ];
 
     let tmp_dir = std::env::temp_dir();
@@ -218,13 +286,23 @@ fn compact_iso_save_load_browse_and_continue_all_v4_modes() {
         let orig_root = solver.node_view(&root_path).expect("orig root");
         let orig_canon = solver.node_view(&turn_canon).expect("orig 2c");
         let orig_mirror = solver.node_view(&turn_mirrored).expect("orig 2d");
+        let orig_rc = solver.node_view(&river_canon).expect("orig 2c->3c");
+        let orig_rm = solver.node_view(&river_mirrored).expect("orig 2d->3d");
         let orig_iter = solver.iteration;
-        assert_eq!(orig_canon.actions.len(), orig_mirror.actions.len());
+        assert_mirrored_pair(&orig_canon, &orig_mirror, &format!("{src_label}/orig_turn"));
+        assert_mirrored_pair(&orig_rc, &orig_rm, &format!("{src_label}/orig_river"));
+
+        // Reference uninterrupted continuation (+3 more iterations) for Full save check.
+        let mut uninterrupted = solver.fork().expect("uninterrupted fork");
+        for _ in 0..3 {
+            uninterrupted.iterate();
+        }
+        let unint_expl = uninterrupted.exploitability();
 
         for (name, mode, has_full_regrets) in [
             ("full", SaveMode::Full, true),
             ("small", SaveMode::Small, false),
-            ("compact", SaveMode::Compact, true),
+            ("compact", SaveMode::Compact, false),
             ("small_compact", SaveMode::SmallCompact, false),
         ] {
             let path = tmp_dir
@@ -242,24 +320,31 @@ fn compact_iso_save_load_browse_and_continue_all_v4_modes() {
             let lr = loaded.node_view(&root_path).expect("loaded root");
             let lc = loaded.node_view(&turn_canon).expect("loaded 2c");
             let lm = loaded.node_view(&turn_mirrored).expect("loaded 2d");
-            assert_eq!(lr.actions.len(), orig_root.actions.len());
-            assert_eq!(lc.actions.len(), orig_canon.actions.len());
-            assert_eq!(lm.actions.len(), orig_mirror.actions.len());
+            assert_mirrored_pair(&lc, &lm, &format!("{src_label}/{name}/loaded_turn"));
 
-            // Verify hand-aligned root and mirrored 2d strategies & EVs.
+            // Full and Compact store river strategies directly; Small and SmallCompact
+            // recover rivers on-demand via river re-solve without regrets.
+            let lrc = loaded.node_view(&river_canon).expect("loaded 2c->3c");
+            let lrm = loaded.node_view(&river_mirrored).expect("loaded 2d->3d");
+            assert_mirrored_pair(&lrc, &lrm, &format!("{src_label}/{name}/loaded_river"));
+
+            // Verify hand-aligned root and mirrored 2d strategies & EVs vs original.
             for (tag, ov, lv) in [
                 ("root", &orig_root, &lr),
                 ("turn_2c", &orig_canon, &lc),
                 ("turn_2d", &orig_mirror, &lm),
             ] {
                 for p in 0..2 {
+                    assert_eq!(ov.players[p].hands.len(), lv.players[p].hands.len());
                     let (mut ev_o, mut w_o) = (0.0f64, 0.0f64);
                     let (mut ev_l, mut w_l) = (0.0f64, 0.0f64);
                     for (ha, hb) in ov.players[p].hands.iter().zip(lv.players[p].hands.iter()) {
                         assert_eq!(ha.combo, hb.combo, "{src_label}/{name}/{tag} p{p}: hand order");
                         if ha.reach > 1e-5 {
                             if let (Some(sa), Some(sb)) = (&ha.strategy, &hb.strategy) {
+                                assert_eq!(sa.len(), sb.len());
                                 for (&x, &y) in sa.iter().zip(sb.iter()) {
+                                    assert!(x.is_finite() && y.is_finite());
                                     assert!(
                                         (x - y).abs() < 3e-2,
                                         "{src_label}/{name}/{tag} p{p} {}: strat {x} vs {y}",
@@ -279,22 +364,25 @@ fn compact_iso_save_load_browse_and_continue_all_v4_modes() {
                             w_l += w;
                         }
                     }
-                    if w_o > 0.0 && w_l > 0.0 {
-                        let d_ev = (ev_o / w_o - ev_l / w_l).abs();
-                        assert!(
-                            d_ev < 0.15,
-                            "{src_label}/{name}/{tag} p{p}: EV diff {d_ev}"
-                        );
-                    }
+                    assert!(w_o > 0.0 && w_l > 0.0);
+                    let d_ev = (ev_o / w_o - ev_l / w_l).abs();
+                    assert!(d_ev < 0.15, "{src_label}/{name}/{tag} p{p}: EV diff {d_ev}");
                 }
             }
 
-            // Full-tree modes with regrets can continue iterating cleanly.
-            if has_full_regrets && mode == SaveMode::Full {
-                loaded.iterate();
-                assert_eq!(loaded.iteration, orig_iter + 1);
-                let e = loaded.exploitability();
-                assert!(e.is_finite() && e >= 0.0, "{src_label}/{name}: expl={e}");
+            // Full saves carry regrets and support exact full continuation; compare
+            // +3 resumed iterations against the uninterrupted solve.
+            if has_full_regrets {
+                for _ in 0..3 {
+                    loaded.iterate();
+                }
+                assert_eq!(loaded.iteration, orig_iter + 3);
+                let resumed_expl = loaded.exploitability();
+                assert!(resumed_expl.is_finite() && resumed_expl >= 0.0);
+                assert!(
+                    (resumed_expl - unint_expl).abs() < 0.25,
+                    "{src_label}/{name}: resumed expl {resumed_expl} vs uninterrupted {unint_expl}"
+                );
             }
             let _ = std::fs::remove_file(&path);
         }
