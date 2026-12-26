@@ -821,13 +821,22 @@ mod tests {
                             if node.kind != KIND_ACTION || node.player as usize != p {
                                 continue;
                             }
-                            let at = node.data_offset as usize;
-                            let range = at..at + node.num_children as usize * nh;
-                            let (a, b) = (&a[range.clone()], &b[range]);
+                            let at = solver.data_off(n as u32, node);
                             if !swept(n) {
-                                assert!(b.iter().all(|&q| q == 0) && sb[n] == 0.0);
+                                assert_eq!(sb[n], 0.0);
+                                if at != u64::MAX && !(solver.has_compact_iso() && node.num_children <= 1) {
+                                    let at = at as usize;
+                                    let range = at..at + node.num_children as usize * nh;
+                                    assert!(b[range].iter().all(|&q| q == 0));
+                                }
                                 continue;
                             }
+                            if at == u64::MAX || (solver.has_compact_iso() && node.num_children <= 1) {
+                                continue;
+                            }
+                            let at = at as usize;
+                            let range = at..at + node.num_children as usize * nh;
+                            let (a, b) = (&a[range.clone()], &b[range]);
                             entries += a.len();
                             assert_eq!(sa[n], sb[n]);
                             let coarse = river.is_compact() && node.street >= 2;
