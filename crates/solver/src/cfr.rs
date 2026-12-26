@@ -95,19 +95,15 @@ impl Discounts {
         match algo {
             Algorithm::Dcfr => {
                 let ta = t.powf(1.5);
-                // Reset strategy averaging clock at each power of 4 (1, 4, 16, 64, 256)
-                // to shed noisy early averages faster.
-                let ti = t as u32;
-                let nearest_pow4 = if ti <= 1 {
-                    0u32
-                } else {
-                    1u32 << ((31 - (ti - 1).leading_zeros()) & !1)
-                };
-                let t_gamma = (ti - nearest_pow4) as f64;
                 Discounts {
                     pos: (ta / (ta + 1.0)) as f32,
                     neg: 0.5,
-                    strat: (t_gamma / (t_gamma + 1.0)).powi(3) as f32,
+                    // Iteration t counts t^4 in the average strategy. Measured
+                    // against t^2 (2026-12-23, issue #78): 7 to 15% fewer
+                    // iterations to 0.3% of the pot on flops and turns, two
+                    // and three players, and hand EVs no further from a long
+                    // solve's; t^3 gains a little less, t^6 no more.
+                    strat: (t / (t + 1.0)).powi(4) as f32,
                 }
             }
             // RM+ flooring: multiplying a negative cumulative regret by 0
@@ -2297,10 +2293,8 @@ mod discount_tests {
     fn the_average_leans_on_later_rounds_except_from_the_river() {
         let kept = |algo, cards| Discounts::for_solve(algo, cards, 9).strat;
         let power = |g: i32| 0.9f64.powi(g) as f32;
-        // DCFR uses power-of-4-reset gamma_t: at t=9, nearest_pow4=4 -> t_g=5.
-        let dcfr_pow4_9 = (5.0f64 / 6.0f64).powi(3) as f32;
-        assert_eq!(kept(Algorithm::Dcfr, 3), dcfr_pow4_9);
-        assert_eq!(kept(Algorithm::Dcfr, 4), dcfr_pow4_9);
+        assert_eq!(kept(Algorithm::Dcfr, 3), power(4));
+        assert_eq!(kept(Algorithm::Dcfr, 4), power(4));
         assert_eq!(kept(Algorithm::Dcfr, 5), power(2));
         for cards in 3..=5 {
             assert_eq!(kept(Algorithm::CfrPlus, cards), power(2));
