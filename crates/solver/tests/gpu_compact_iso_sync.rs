@@ -698,8 +698,9 @@ fn p1_real_simplify_rbr_prescreen_oop_and_ip() {
         );
     }
 
-    // Verify deterministic tie-breaking by ascending sort_key / menu ID.
+    // Verify deterministic tie-breaking by ascending sort_key / menu ID:
+    // sort_key([33]) < sort_key([33, 75]) < sort_key([75]) -> indices [0, 2].
     let tied = vec![10.0, 10.0, 10.0];
     let top_tied = pick_top_k_indices(&tied, &menus, 2);
-    assert_eq!(top_tied, vec![0, 1], "exact tie must pick ascending sort_key/ID");
+    assert_eq!(top_tied, vec![0, 2], "exact tie must pick ascending sort_key/ID");
 }
