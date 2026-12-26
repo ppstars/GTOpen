@@ -9,7 +9,10 @@ use solver::{
     game::{Spot, SpotConfig},
     gpu::{GpuSolver, HuGpuOptions, RiverMode},
     query::{NodeView, PathStep},
-    simplify::{build_menu_masks, pick_top_k_indices, CandidateMenu, SimplifyTarget},
+    simplify::{
+        build_menu_masks, enumerate_menus, pick_top_k_indices, CandidateMenu, SimplifyConfig,
+        SimplifyTarget,
+    },
     store::Storage,
     tree::{BetSize, StreetSizing, TreeConfig, KIND_ACTION},
 };
@@ -703,4 +706,125 @@ fn p1_real_simplify_rbr_prescreen_oop_and_ip() {
     let tied = vec![10.0, 10.0, 10.0];
     let top_tied = pick_top_k_indices(&tied, &menus, 2);
     assert_eq!(top_tied, vec![0, 2], "exact tie must pick ascending sort_key/ID");
+}
+
+#[test]
+fn p1_production_enumerate_menus_keep1_rbr_oop_and_ip() {
+    // Production candidate enumeration: 3 normal flop bet sizes with keep = [1, 1, 1],
+    // generating 3 equal-cardinality menus via `enumerate_menus`, comparing OOP & IP
+    // scores by menu ID + Top-2 and confirming villain actions remain unchanged.
+    let full_flop = StreetSizing {
+        bet: vec![
+            BetSize::PotPct(25.0),
+            BetSize::PotPct(50.0),
+            BetSize::PotPct(75.0),
+        ],
+        raise: vec![BetSize::AllIn],
+        donk: vec![],
+    };
+    let full_tr = StreetSizing {
+        bet: vec![BetSize::PotPct(50.0)],
+        raise: vec![],
+        donk: vec![],
+    };
+    let spot_cfg = SpotConfig {
+        board: "TsTh7s".to_string(),
+        range_oop: "AA,KK,QQ,AKs,AQs,KQs".to_string(),
+        range_ip: "AA,KK,QQ,JJ,AKs,AKo".to_string(),
+        tree: TreeConfig {
+            starting_pot: 55.0,
+            effective_stack: 120.0,
+            rake_pct: 0.0,
+            rake_cap: 0.0,
+            oop: [full_flop.clone(), full_tr.clone(), full_tr.clone()],
+            ip: [full_flop, full_tr.clone(), full_tr],
+            allin_threshold: 0.85,
+            add_allin: true,
+            max_raises: 2,
+            carry_aggressor_through_checks: Some(false),
+            icm: None,
+        },
+    };
+    let full_spot = Arc::new(Spot::new(spot_cfg.clone()).expect("full spot"));
+
+    // Solve full-menu baseline ONCE per layout, GPU sync_strategy only.
+    let mut s_cmp = Solver::with_storage(full_spot.clone(), Storage::Compressed);
+    assert!(s_cmp.has_compact_iso());
+    let mut g_cmp = GpuSolver::new(&s_cmp).expect("gpu cmp");
+    for _ in 0..12 {
+        g_cmp.iterate().expect("iter cmp");
+    }
+    g_cmp.sync_strategy(&mut s_cmp).expect("sync_strategy cmp");
+    assert!(s_cmp.has_compact_iso());
+
+    let mut s_full = Solver::with_storage_uncompacted(full_spot.clone(), Storage::Compressed);
+    assert!(!s_full.has_compact_iso());
+    let mut g_full = GpuSolver::new(&s_full).expect("gpu full");
+    for _ in 0..12 {
+        g_full.iterate().expect("iter full");
+    }
+    g_full.sync_strategy(&mut s_full).expect("sync_strategy full");
+    s_full.ensure_symmetric();
+
+    for target in [SimplifyTarget::Oop, SimplifyTarget::Ip] {
+        let scfg = SimplifyConfig {
+            target,
+            keep: [1, 1, 1],
+            allow_temp_add_allin: false,
+            allow_temp_no_donk: false,
+        };
+        let (menus, eff_keep) = enumerate_menus(&spot_cfg, &scfg, 0, [true; 3]);
+        assert_eq!(eff_keep, [1, 1, 1], "{target:?}: effective keep");
+        assert_eq!(menus.len(), 3, "{target:?}: expected 3 keep=1 flop menus");
+        for m in &menus {
+            assert_eq!(m.bets[0].len(), 1, "{target:?}: flop menu {} must have 1 size", m.id);
+        }
+
+        let target_idx = target.index();
+        let villain_idx = 1 - target_idx;
+        let masks_by_menu: Vec<Vec<u64>> = menus
+            .iter()
+            .map(|m| build_menu_masks(&full_spot, target, m).expect("menu mask"))
+            .collect();
+
+        let mut excluded_target_bet = false;
+        for masks in &masks_by_menu {
+            for (i, n) in full_spot.tree.nodes.iter().enumerate() {
+                if n.kind != KIND_ACTION {
+                    continue;
+                }
+                let full_mask = (1u64 << n.num_children) - 1;
+                if n.player as usize == villain_idx {
+                    assert_eq!(
+                        masks[i], full_mask,
+                        "{target:?}: villain node {i} must stay unchanged"
+                    );
+                } else if masks[i] != full_mask {
+                    excluded_target_bet = true;
+                }
+            }
+        }
+        assert!(excluded_target_bet, "{target:?}: expected excluded target bets");
+
+        let mut scores_c = Vec::with_capacity(menus.len());
+        let mut scores_f = Vec::with_capacity(menus.len());
+        for (m, masks) in menus.iter().zip(masks_by_menu.iter()) {
+            let ev_c = s_cmp.rbr_ev(target_idx, masks);
+            let ev_f = s_full.rbr_ev(target_idx, masks);
+            assert!(ev_c.is_finite() && ev_f.is_finite());
+            assert!(
+                (ev_c - ev_f).abs() < 2e-2,
+                "{target:?} menu {}: RBR EV compact={ev_c} vs full={ev_f}",
+                m.id
+            );
+            scores_c.push(ev_c);
+            scores_f.push(ev_f);
+        }
+        let top_c = pick_top_k_indices(&scores_c, &menus, 2);
+        let top_f = pick_top_k_indices(&scores_f, &menus, 2);
+        assert_eq!(
+            top_c, top_f,
+            "{target:?}: Top-2 mismatch compact={top_c:?} vs full={top_f:?}"
+        );
+    }
 }

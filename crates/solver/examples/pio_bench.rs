@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Standalone PioSOLVER script importer & CPU benchmark harness.
 //!
 //! Drives GTOpen's EXACT production CPU solver (`Spot::new_with_lines`,
@@ -304,6 +305,8 @@ struct CliArgs {
     export_cfr: Option<String>,
     dump_nodes: Option<String>,
     node_ids: Vec<String>,
+    detail_node_ids: Option<std::collections::HashSet<String>>,
+    verify_unfused_br: bool,
     profile: bool,
     check_plan: bool,
 }
@@ -340,6 +343,8 @@ fn parse_args() -> Result<CliArgs, String> {
     .into_iter()
     .map(String::from)
     .collect();
+    let mut detail_node_ids: Option<std::collections::HashSet<String>> = None;
+    let mut verify_unfused_br = false;
     let mut profile = false;
     let mut check_plan = false;
 
@@ -395,6 +400,28 @@ fn parse_args() -> Result<CliArgs, String> {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
+            "--nodes-file" => {
+                let p = next(&mut i)?;
+                let content = fs::read_to_string(&p)
+                    .map_err(|e| format!("read --nodes-file {p}: {e}"))?;
+                node_ids = content
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .collect();
+            }
+            "--detail-nodes-file" => {
+                let p = next(&mut i)?;
+                let content = fs::read_to_string(&p)
+                    .map_err(|e| format!("read --detail-nodes-file {p}: {e}"))?;
+                let set: std::collections::HashSet<String> = content
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .collect();
+                detail_node_ids = Some(set);
+            }
+            "--verify-unfused-br" => verify_unfused_br = true,
             "--profile" => profile = true,
             "--check-plan" => check_plan = true,
             other => return Err(format!("unknown arg: {other}")),
@@ -416,6 +443,8 @@ fn parse_args() -> Result<CliArgs, String> {
         export_cfr,
         dump_nodes,
         node_ids,
+        detail_node_ids,
+        verify_unfused_br,
         profile,
         check_plan,
     })
@@ -673,6 +702,59 @@ fn main() -> Result<(), String> {
             .collect::<Vec<_>>()
     );
 
+    // Optional post-solve independent unfused BR cross-check (timed separately, outside solve_secs).
+    let unfused_br_json = if args.verify_unfused_br {
+        let t_uf = Instant::now();
+        let denom = solver.pair_weight_sum();
+        let mut uf_br = [0.0f64; 2];
+        let mut uf_avg = [0.0f64; 2];
+        for p in 0..2 {
+            let cfv_br = solver.traverse_br(0, p, &spot.weights[1 - p], solver::game::Dealt::default());
+            let cfv_avg = solver.traverse_avg(0, p, &spot.weights[1 - p], solver::game::Dealt::default());
+            uf_br[p] = spot.weights[p]
+                .iter()
+                .zip(cfv_br.iter())
+                .map(|(&w, &v)| w as f64 * v as f64)
+                .sum::<f64>()
+                / denom;
+            uf_avg[p] = spot.weights[p]
+                .iter()
+                .zip(cfv_avg.iter())
+                .map(|(&w, &v)| w as f64 * v as f64)
+                .sum::<f64>()
+                / denom;
+        }
+        let uf_br_gain = [uf_br[0] - uf_avg[0], uf_br[1] - uf_avg[1]];
+        let uf_exploit = (uf_br_gain[0] + uf_br_gain[1]) / 2.0;
+        let uf_ev_pot = [uf_avg[0] + half_pot, uf_avg[1] + half_pot];
+        let uf_mes_pot = [uf_br[0] + half_pot, uf_br[1] + half_pot];
+        let uf_secs = t_uf.elapsed().as_secs_f64();
+        println!(
+            "unfused_br: secs={uf_secs:.4}s exploit={uf_exploit:.5} chips ({:.4}% pot) | EV OOP={:.4} (MES {:.4}) IP={:.4} (MES {:.4}) | diff_vs_fused={:.2e}",
+            uf_exploit / pot * 100.0,
+            uf_ev_pot[0],
+            uf_mes_pot[0],
+            uf_ev_pot[1],
+            uf_mes_pot[1],
+            (uf_exploit - final_exploit).abs()
+        );
+        Some(serde_json::json!({
+            "unfused_br_secs": uf_secs,
+            "ev_oop": uf_ev_pot[0],
+            "ev_ip": uf_ev_pot[1],
+            "ev_sum": uf_ev_pot[0] + uf_ev_pot[1],
+            "mes_oop": uf_mes_pot[0],
+            "mes_ip": uf_mes_pot[1],
+            "br_gain_oop": uf_br_gain[0],
+            "br_gain_ip": uf_br_gain[1],
+            "exploit_chips": uf_exploit,
+            "exploit_pct_pot": uf_exploit / pot * 100.0,
+            "diff_vs_fused_chips": (uf_exploit - final_exploit).abs(),
+        }))
+    } else {
+        None
+    };
+
     if let Some(ref dump_nodes_path) = args.dump_nodes {
         let mut nodes_map = serde_json::Map::new();
         for nid in &args.node_ids {
@@ -754,39 +836,50 @@ fn main() -> Result<(), String> {
                     *x /= agg_w;
                 }
             }
-            // Also compute reach*valid weighted aggregate EV per player at this node
+            // Also compute reach*valid weighted aggregate EV and total reach per player at this node
             let mut node_ev_avg = [0.0f64; 2];
+            let mut node_reach_sum = [0.0f64; 2];
             for p in 0..2 {
-                let (mut num, mut den) = (0.0f64, 0.0f64);
+                let (mut num, mut den, mut rsum) = (0.0f64, 0.0f64, 0.0f64);
                 for h in &nv.players[p].hands {
+                    rsum += h.reach as f64;
                     if let Some(ev) = h.ev {
                         let w = h.reach as f64 * h.valid as f64;
                         num += ev as f64 * w;
                         den += w;
                     }
                 }
+                node_reach_sum[p] = rsum;
                 node_ev_avg[p] = if den > 0.0 { num / den } else { f64::NAN };
             }
-            nodes_map.insert(
-                nid.clone(),
-                serde_json::json!({
-                    "node_id": nid,
-                    "node_idx": cur,
-                    "player": match acting { 0 => "OOP", 1 => "IP", _ => "CHANCE" },
-                    "pot": n.put[0] + n.put[1],
-                    "actions": actions,
-                    "agg_freq": agg_freq,
-                    "agg_ev_oop": node_ev_avg[0],
-                    "agg_ev_ip": node_ev_avg[1],
-                    "strategy_1326": strat_1326,
-                    "reach_oop_1326": reach_1326[0],
-                    "reach_ip_1326": reach_1326[1],
-                    "valid_oop_1326": valid_1326[0],
-                    "valid_ip_1326": valid_1326[1],
-                    "ev_oop_1326": ev_1326[0],
-                    "ev_ip_1326": ev_1326[1],
-                }),
-            );
+            let include_detail = match &args.detail_node_ids {
+                Some(set) => set.contains(nid),
+                None => true,
+            };
+            let mut entry = serde_json::json!({
+                "node_id": nid,
+                "node_idx": cur,
+                "street": n.street,
+                "player": match acting { 0 => "OOP", 1 => "IP", _ => "CHANCE" },
+                "pot": n.put[0] + n.put[1],
+                "actions": actions,
+                "agg_freq": agg_freq,
+                "reach_oop": node_reach_sum[0],
+                "reach_ip": node_reach_sum[1],
+                "agg_ev_oop": node_ev_avg[0],
+                "agg_ev_ip": node_ev_avg[1],
+            });
+            if include_detail {
+                let obj = entry.as_object_mut().unwrap();
+                obj.insert("strategy_1326".to_string(), serde_json::json!(strat_1326));
+                obj.insert("reach_oop_1326".to_string(), serde_json::json!(reach_1326[0]));
+                obj.insert("reach_ip_1326".to_string(), serde_json::json!(reach_1326[1]));
+                obj.insert("valid_oop_1326".to_string(), serde_json::json!(valid_1326[0]));
+                obj.insert("valid_ip_1326".to_string(), serde_json::json!(valid_1326[1]));
+                obj.insert("ev_oop_1326".to_string(), serde_json::json!(ev_1326[0]));
+                obj.insert("ev_ip_1326".to_string(), serde_json::json!(ev_1326[1]));
+            }
+            nodes_map.insert(nid.clone(), entry);
         }
         let payload = serde_json::json!({
             "script": args.script,
@@ -883,6 +976,7 @@ fn main() -> Result<(), String> {
             "br_gain_ip": br_gain[1],
             "root_actions": root_actions,
             "root_freq": root_freq,
+            "unfused_br": unfused_br_json,
         });
         fs::write(out_path, serde_json::to_string_pretty(&summary).unwrap())
             .map_err(|e| format!("write {out_path}: {e}"))?;
