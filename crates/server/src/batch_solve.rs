@@ -1842,10 +1842,8 @@ mod tests {
             );
         }
 
-        // Snapshot files before conflict checks
-        let task_bytes = std::fs::read(out_dir.join("batch_task.json")).unwrap();
-        let weight_bytes = std::fs::read(out_dir.join("weight.txt")).unwrap();
-        let f1_bytes = std::fs::read(out_dir.join("AsKd7c.gto")).unwrap();
+        // Snapshot skipped solve file before legitimate resume
+        let pre_resume_f1_bytes = std::fs::read(out_dir.join("AsKd7c.gto")).unwrap();
 
         // 3. Same config resume succeeds and skips both existing flops
         let (st, resp) = post_json(app.clone(), "/api/batch/start", base_req.clone()).await;
@@ -1861,6 +1859,16 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(resume_st["skipped"], 2, "resume status: {resume_st}");
+        // Verify the resume-skipped solve file was not rewritten
+        assert_eq!(
+            std::fs::read(out_dir.join("AsKd7c.gto")).unwrap(),
+            pre_resume_f1_bytes
+        );
+
+        // Snapshot files after legitimate resume and before conflict checks
+        let task_bytes = std::fs::read(out_dir.join("batch_task.json")).unwrap();
+        let weight_bytes = std::fs::read(out_dir.join("weight.txt")).unwrap();
+        let f1_bytes = std::fs::read(out_dir.join("AsKd7c.gto")).unwrap();
 
         // 4. Modified Edit Lines -> 409 Conflict, files untouched
         let mut diff_lines = base_req.clone();

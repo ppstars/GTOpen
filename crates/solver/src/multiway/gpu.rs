@@ -3328,39 +3328,47 @@ mod tests {
             // two branches add the same numbers in another order, and at
             // decisions hardly ever reached little else is left of a regret.
             assert_regrets_match(&every, &copied, 1e-2, board);
+            let full_bytes = a.device_bytes();
+            let mut y_results = Vec::new();
             for group in [None, Some(4)] {
                 let o = opts(Storage::F32, group);
                 let mut b = MwGpuSolver::with_options(sp.clone(), Algorithm::Dcfr, &o).unwrap();
-                assert!(b.device_bytes() <= a.device_bytes());
+                assert!(b.device_bytes() <= full_bytes);
                 b.iterate().unwrap();
                 let mut y = b.to_cpu().unwrap();
                 y.ensure_symmetric();
                 assert_regrets_match(&copied, &y, 1e-3, board);
+                y_results.push(y);
             }
+            drop(y_results);
             for _ in 1..40 {
                 a.iterate().unwrap();
             }
             let ea = a.progress(0.0).unwrap().exploit_pct_pot;
+            drop(a);
             for (storage, group) in [(Storage::F32, None), (Storage::Compressed, Some(4))] {
                 let o = opts(storage, group);
                 let mut b = MwGpuSolver::with_options(sp.clone(), Algorithm::Dcfr, &o).unwrap();
+                let groups = b.num_groups();
                 for _ in 0..40 {
                     b.iterate().unwrap();
                 }
-                let label = format!("{board} {storage:?} groups {}", b.num_groups());
+                let label = format!("{board} {storage:?} groups {groups}");
                 let (ev, gap) = b.exploitability().unwrap();
-                let mut c = b.to_cpu().unwrap();
-                c.ensure_symmetric();
-                c.use_isomorphism = false;
-                let mut c = MwGpuSolver::from_solver_with(&c, &opts(storage, None)).unwrap();
+                let mut c_cpu = b.to_cpu().unwrap();
+                let eb = b.progress(0.0).unwrap().exploit_pct_pot;
+                drop(b);
+                c_cpu.ensure_symmetric();
+                c_cpu.use_isomorphism = false;
+                let mut c = MwGpuSolver::from_solver_with(&c_cpu, &opts(storage, None)).unwrap();
                 assert!(c.twins.is_none());
                 let (ev_c, gap_c) = c.exploitability().unwrap();
+                drop(c);
                 for p in 0..NP {
                     let tol = 2e-4 * sp.tree.config.starting_pot;
                     assert!((ev[p] - ev_c[p]).abs() < tol, "{label} ev p{p}");
                     assert!((gap[p] - gap_c[p]).abs() < tol, "{label} gap p{p}");
                 }
-                let eb = b.progress(0.0).unwrap().exploit_pct_pot;
                 println!("{label}: {eb:.4}% pot, full tree {ea:.4}%");
                 assert!(eb < 1.3 * ea + 0.05, "{label}: {eb}% vs full tree {ea}%");
             }
