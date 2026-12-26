@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use solver::{
-    cards::{card_to_str, permute_card},
+    cards::permute_card,
     cfr::Solver,
     game::{Spot, SpotConfig},
     gpu::{GpuSolver, HuGpuOptions, RiverMode},
@@ -128,9 +128,8 @@ fn max_strat_diff(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
     m
 }
 
-fn canonical_combo_key(c1: u8, c2: u8) -> String {
-    let (hi, lo) = if c1 > c2 { (c1, c2) } else { (c2, c1) };
-    format!("{}{}", card_to_str(hi), card_to_str(lo))
+fn canonical_combo_key(c1: u8, c2: u8) -> (u8, u8) {
+    if c1 > c2 { (c1, c2) } else { (c2, c1) }
 }
 
 fn assert_mirrored_views_match(
@@ -152,7 +151,7 @@ fn assert_mirrored_views_match(
         let mh = &mirror.players[p].hands;
         assert_eq!(ch.len(), mh.len(), "{label} p{p}: hand count");
         assert!(!ch.is_empty(), "{label} p{p}: empty hands");
-        let by_combo: HashMap<String, _> = mh
+        let by_combo: HashMap<(u8, u8), _> = mh
             .iter()
             .map(|h| (canonical_combo_key(h.c1, h.c2), h))
             .collect();
@@ -162,13 +161,13 @@ fn assert_mirrored_views_match(
             let key = canonical_combo_key(permute_card(hc.c1, perm), permute_card(hc.c2, perm));
             let hm = by_combo
                 .get(&key)
-                .unwrap_or_else(|| panic!("{label} p{p}: missing permuted hand {key}"));
+                .unwrap_or_else(|| panic!("{label} p{p}: missing permuted hand {key:?}"));
             if hc.reach > 1e-5 {
                 if let (Some(sc), Some(sm)) = (&hc.strategy, &hm.strategy) {
                     assert_eq!(sc.len(), canon.actions.len(), "{label} p{p}: strat len");
                     assert_eq!(sc.len(), sm.len(), "{label} p{p}: strat len mismatch");
                     let d = max_abs_diff(sc, sm);
-                    assert!(d <= strat_tol, "{label} p{p} {key}: strat diff {d} > {strat_tol}");
+                    assert!(d <= strat_tol, "{label} p{p} {key:?}: strat diff {d} > {strat_tol}");
                     checked_strat += 1;
                 }
             }
@@ -177,7 +176,7 @@ fn assert_mirrored_views_match(
                 if hc.reach > 1e-5 && hc.valid > 1e-5 {
                     assert!(
                         (ec - em).abs() <= ev_tol,
-                        "{label} p{p} {key}: EV diff {ec} vs {em}"
+                        "{label} p{p} {key:?}: EV diff {ec} vs {em}"
                     );
                     checked_ev += 1;
                 }

@@ -178,7 +178,7 @@ fn average_strategy_on_unreachable_duplicate_river_node_is_uniform() {
 
 #[test]
 fn compact_iso_save_load_browse_and_continue_all_v4_modes() {
-    use solver::cards::{card_to_str, permute_card};
+    use solver::cards::permute_card;
     use std::collections::HashMap;
 
     let spot = make_spot("TsTh7s", 0.05, 50.0);
@@ -189,9 +189,8 @@ fn compact_iso_save_load_browse_and_continue_all_v4_modes() {
         .find(|pm| pm[0] == 1 && pm[1] == 0)
         .expect("TsTh7s must have c<->d suit permutation");
 
-    let combo_key = |c1: u8, c2: u8| -> String {
-        let (hi, lo) = if c1 > c2 { (c1, c2) } else { (c2, c1) };
-        format!("{}{}", card_to_str(hi), card_to_str(lo))
+    let combo_key = |c1: u8, c2: u8| -> (u8, u8) {
+        if c1 > c2 { (c1, c2) } else { (c2, c1) }
     };
     let assert_mirrored_pair = |canon: &solver::NodeView, mirror: &solver::NodeView, tag: &str| {
         assert_eq!(canon.actions.len(), mirror.actions.len(), "{tag}: action len");
@@ -205,7 +204,7 @@ fn compact_iso_save_load_browse_and_continue_all_v4_modes() {
             let mh = &mirror.players[p].hands;
             assert_eq!(ch.len(), mh.len(), "{tag} p{p}: hand count");
             assert!(!ch.is_empty(), "{tag} p{p}: empty hands");
-            let by_key: HashMap<String, _> = mh
+            let by_key: HashMap<(u8, u8), _> = mh
                 .iter()
                 .map(|h| (combo_key(h.c1, h.c2), h))
                 .collect();
@@ -215,14 +214,14 @@ fn compact_iso_save_load_browse_and_continue_all_v4_modes() {
                 let k = combo_key(permute_card(hc.c1, &swap_cd), permute_card(hc.c2, &swap_cd));
                 let hm = by_key
                     .get(&k)
-                    .unwrap_or_else(|| panic!("{tag} p{p}: missing permuted combo {k}"));
+                    .unwrap_or_else(|| panic!("{tag} p{p}: missing permuted combo {k:?}"));
                 if hc.reach > 1e-5 {
                     if let (Some(sc), Some(sm)) = (&hc.strategy, &hm.strategy) {
                         assert_eq!(sc.len(), canon.actions.len());
                         assert_eq!(sc.len(), sm.len());
                         for (&x, &y) in sc.iter().zip(sm.iter()) {
                             assert!(x.is_finite() && y.is_finite());
-                            assert!((x - y).abs() < 3e-2, "{tag} p{p} {k}: strat {x} vs {y}");
+                            assert!((x - y).abs() < 3e-2, "{tag} p{p} {k:?}: strat {x} vs {y}");
                         }
                         n_strat += 1;
                     }
@@ -230,7 +229,7 @@ fn compact_iso_save_load_browse_and_continue_all_v4_modes() {
                 if let (Some(ec), Some(em)) = (hc.ev, hm.ev) {
                     assert!(ec.is_finite() && em.is_finite());
                     if hc.reach > 1e-5 && hc.valid > 1e-5 {
-                        assert!((ec - em).abs() < 0.15, "{tag} p{p} {k}: EV {ec} vs {em}");
+                        assert!((ec - em).abs() < 0.15, "{tag} p{p} {k:?}: EV {ec} vs {em}");
                         n_ev += 1;
                     }
                 }
