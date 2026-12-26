@@ -309,11 +309,11 @@ impl GpuSolver {
     }
 }
 
-/// An action node's numbers in the host store and in their part of the
-/// packed arena.
+/// An action node's numbers in their part of the packed arena.
+/// Host offsets are resolved dynamically via `solver.data_off(node, ...)` at
+/// transfer time so `expand_compact_iso()` never invalidates cached offsets.
 struct Block {
     node: u32,
-    host: usize,
     device: usize,
     len: usize,
 }
@@ -347,7 +347,6 @@ impl SmallLayout {
             }
             let block = Block {
                 node: i as u32,
-                host: host as usize,
                 device: device as usize,
                 len: node.num_children as usize * nh,
             };
@@ -371,7 +370,13 @@ impl SmallLayout {
     }
 
     /// Packs a compressed store into the first `words(which)` words of `out`.
-    pub(super) fn pack(&self, store: &Store, which: usize, out: &mut [f32]) -> Result<(), String> {
+    pub(super) fn pack(
+        &self,
+        solver: &Solver,
+        store: &Store,
+        which: usize,
+        out: &mut [f32],
+    ) -> Result<(), String> {
         let (host, scale) = numbers(store)?;
         let out = &mut out[..self.words[which]];
         out.fill(0.0);
@@ -379,38 +384,99 @@ impl SmallLayout {
         scales.copy_from_slice(scale);
         let (q, river) = rest.split_at_mut(self.parts[1] - self.parts[0]);
         let q = Shared::of(raw_mut::<u16>(q));
+        let nodes = &solver.spot.tree.nodes;
+        let compact = solver.has_compact_iso();
         self.sixteen.par_iter().for_each(|b| {
-            // SAFETY: blocks do not overlap.
-            unsafe { q.block(b.device, b.len) }.copy_from_slice(&host[b.host..b.host + b.len]);
+            let node = &nodes[b.node as usize];
+            let at = solver.data_off(b.node, node);
+            if at == u64::MAX || (compact && node.num_children <= 1) {
+                return;
+            }
+            let at = at as usize;
+            assert!(
+                at.checked_add(b.len).is_some_and(|end| end <= host.len()),
+                "small pack 16-bit OOB at node {}: {at}..+{}/{}",
+                b.node,
+                b.len,
+                host.len()
+            );
+            // SAFETY: blocks do not overlap and bounds were checked above.
+            unsafe { q.block(b.device, b.len) }.copy_from_slice(&host[at..at + b.len]);
         });
         let width = self.river.river_bytes(which);
         let river = Shared::of(raw_mut::<u8>(river));
         self.rivers.par_iter().for_each(|b| {
+            let node = &nodes[b.node as usize];
+            let at = solver.data_off(b.node, node);
+            if at == u64::MAX || (compact && node.num_children <= 1) {
+                return;
+            }
+            let at = at as usize;
+            assert!(
+                at.checked_add(b.len).is_some_and(|end| end <= host.len()),
+                "small pack river OOB at node {}: {at}..+{}/{}",
+                b.node,
+                b.len,
+                host.len()
+            );
             // SAFETY: as above.
             let to = unsafe { river.block(b.device * width, b.len * width) };
-            let from = &host[b.host..b.host + b.len];
+            let from = &host[at..at + b.len];
             self.river.encode(from, which, to);
         });
         Ok(())
     }
 
     /// Writes a packed arena back into its host store.
-    pub(super) fn unpack(&self, store: &Store, which: usize, data: &[f32]) {
+    /// Resolves host offsets dynamically from `solver` so it is safe on both
+    /// compact (`CompactIso`) and expanded targets.
+    pub(super) fn unpack(&self, solver: &Solver, store: &Store, which: usize, data: &[f32]) {
         let (scales, rest) = data.split_at(self.parts[0]);
         let (q, river) = rest.split_at(self.parts[1] - self.parts[0]);
         let (q, river) = (raw::<u16>(q), raw::<u8>(river));
         let width = self.river.river_bytes(which);
+        let host_len = store_len(store);
+        let nodes = &solver.spot.tree.nodes;
+        let compact = solver.has_compact_iso();
         // SAFETY (both loops): nothing else uses the host arenas while they
-        // are copied back, and blocks do not overlap.
-        self.sixteen.par_iter().for_each(|b| unsafe {
-            numbers_mut(store, b.host, b.len).copy_from_slice(&q[b.device..b.device + b.len]);
-            set_scale(store, b.node as usize, scales[b.node as usize]);
+        // are copied back, blocks do not overlap, and bounds are asserted.
+        self.sixteen.par_iter().for_each(|b| {
+            let node = &nodes[b.node as usize];
+            let at = solver.data_off(b.node, node);
+            if at == u64::MAX || (compact && node.num_children <= 1) {
+                return;
+            }
+            let at = at as usize;
+            assert!(
+                at.checked_add(b.len).is_some_and(|end| end <= host_len),
+                "small unpack 16-bit OOB at node {}: {at}..+{}/{host_len}",
+                b.node,
+                b.len
+            );
+            unsafe {
+                numbers_mut(store, at, b.len).copy_from_slice(&q[b.device..b.device + b.len]);
+                set_scale(store, b.node as usize, scales[b.node as usize]);
+            }
         });
-        self.rivers.par_iter().for_each(|b| unsafe {
-            let from = &river[b.device * width..(b.device + b.len) * width];
-            let to = numbers_mut(store, b.host, b.len);
-            self.river.decode(from, which, to);
-            set_scale(store, b.node as usize, scales[b.node as usize]);
+        self.rivers.par_iter().for_each(|b| {
+            let node = &nodes[b.node as usize];
+            let at = solver.data_off(b.node, node);
+            if at == u64::MAX || (compact && node.num_children <= 1) {
+                return;
+            }
+            let at = at as usize;
+            assert!(
+                at.checked_add(b.len).is_some_and(|end| end <= host_len),
+                "small unpack river OOB at node {}: {at}..+{}/{host_len}",
+                b.node,
+                b.len
+            );
+            unsafe {
+                let from = &river[b.device * width..(b.device + b.len) * width];
+                let to = numbers_mut(store, at, b.len);
+                self.river.decode(from, which, to);
+                set_scale(store, b.node as usize, scales[b.node as usize]);
+            }
         });
     }
 
@@ -435,6 +501,7 @@ impl SmallLayout {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn download_node(
         &self,
+        solver: &Solver,
         stream: &Arc<CudaStream>,
         arena: &CudaSlice<f32>,
         store: &Store,
@@ -443,13 +510,23 @@ impl SmallLayout {
         at: usize,
         len: usize,
     ) -> Result<(), String> {
+        let host_off = solver.data_off(n, node);
+        if host_off == u64::MAX || (solver.has_compact_iso() && node.num_children <= 1) {
+            return Ok(());
+        }
+        let host_off = host_off as usize;
+        let host_len = store_len(store);
+        assert!(
+            host_off.checked_add(len).is_some_and(|end| end <= host_len),
+            "small download_node OOB at node {n}: {host_off}..+{len}/{host_len}"
+        );
         let span = self.node(which, node, at, len);
         let n = n as usize;
         let scale = stream.clone_dtoh(&arena.slice(n..n + 1)).map_err(e)?;
         let words = stream.clone_dtoh(&arena.slice(span.words)).map_err(e)?;
         let from = &raw::<u8>(&words)[span.bytes];
         // SAFETY: as in `unpack`.
-        let to = unsafe { numbers_mut(store, node.data_offset as usize, len) };
+        let to = unsafe { numbers_mut(store, host_off, len) };
         if span.river {
             self.river.decode(from, which, to);
         } else {
@@ -532,6 +609,14 @@ impl<T: Raw> Shared<T> {
 }
 
 /// A compressed store's numbers (as raw bits) and scales.
+fn store_len(store: &Store) -> usize {
+    match store {
+        Store::F32(b) => b.len(),
+        Store::I16 { q, .. } => q.len(),
+        Store::U16 { q, .. } => q.len(),
+    }
+}
+
 pub(crate) fn numbers(store: &Store) -> Result<(&[u16], &[f32]), String> {
     match store {
         Store::I16 { q, scale } => {
@@ -721,12 +806,12 @@ mod tests {
                     let stores = [&solver.regrets[p], &solver.strat[p]];
                     for (which, store) in stores.into_iter().enumerate() {
                         let mut packed = vec![0f32; layout.words(which)];
-                        layout.pack(store, which, &mut packed).unwrap();
+                        layout.pack(&solver, store, which, &mut packed).unwrap();
                         let back = flop(board);
                         let to = [&back.regrets[p], &back.strat[p]][which];
-                        layout.unpack(to, which, &packed);
+                        layout.unpack(&back, to, which, &packed);
                         let mut again = vec![0f32; layout.words(which)];
-                        layout.pack(to, which, &mut again).unwrap();
+                        layout.pack(&back, to, which, &mut again).unwrap();
                         let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                         let swept = |n: usize| plan.node_data_off[n] != u64::MAX;
                         let ((a, sa), (b, sb)) = (numbers(store).unwrap(), numbers(to).unwrap());

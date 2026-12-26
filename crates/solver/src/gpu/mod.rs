@@ -2364,7 +2364,7 @@ impl GpuSolver {
                     (1, &self.d_strat[p], &solver.strat[p]),
                 ] {
                     let (st, node) = (&self.stream, (idx, node));
-                    small.download_node(st, dev, store, which, node, off as usize, len)?;
+                    small.download_node(solver, st, dev, store, which, node, off as usize, len)?;
                 }
                 continue;
             }
@@ -3064,7 +3064,48 @@ fn build_lock_table(solver: &Solver) -> (Vec<i64>, Vec<f32>) {
 }
 
 /// Write an f32 arena image into a CPU store (encoding if compressed).
+/// Safe on both compact (`CompactIso`) and expanded CPU targets.
 fn write_arena(solver: &Solver, store: &Store, p: usize, data: &[f32]) {
+    if solver.has_compact_iso() {
+        let nh = solver.spot.hands[p].len();
+        let host_len = match store {
+            Store::F32(b) => b.len(),
+            Store::I16 { q, .. } => q.len(),
+            Store::U16 { q, .. } => q.len(),
+        };
+        solver
+            .spot
+            .tree
+            .nodes
+            .par_iter()
+            .enumerate()
+            .for_each(|(idx, node)| {
+                if node.kind != crate::tree::KIND_ACTION
+                    || node.player as usize != p
+                    || node.num_children <= 1
+                {
+                    return;
+                }
+                let host_off = solver.data_off(idx as u32, node);
+                if host_off == u64::MAX {
+                    return;
+                }
+                let cnt = node.num_children as usize * nh;
+                let dev_off = node.data_offset as usize;
+                assert!(
+                    (host_off as usize)
+                        .checked_add(cnt)
+                        .is_some_and(|end| end <= host_len),
+                    "write_arena compact OOB at node {idx}: {host_off}..+{cnt}/{host_len}"
+                );
+                let src = &data[dev_off..dev_off + cnt];
+                match store {
+                    Store::F32(b) => unsafe { b.slice(host_off, cnt) }.copy_from_slice(src),
+                    _ => unsafe { store.write_f32(idx as u32, host_off, cnt, src) },
+                }
+            });
+        return;
+    }
     match store {
         Store::F32(b) => unsafe { b.slice(0, data.len()) }.copy_from_slice(data),
         _ => {

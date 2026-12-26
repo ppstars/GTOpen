@@ -245,7 +245,7 @@ impl ArenaLayout {
             return Ok(device);
         }
         if let Some(small) = &self.small {
-            return Self::upload_small(small, stream, store, which, staging);
+            return Self::upload_small(small, solver, stream, store, which, staging);
         }
         if !self.compact {
             if !solver.has_compact_iso() {
@@ -377,12 +377,13 @@ impl ArenaLayout {
 
     fn upload_small(
         small: &SmallLayout,
+        solver: &Solver,
         stream: &Arc<CudaStream>,
         store: &Store,
         which: usize,
         staging: &mut [f32],
     ) -> Result<CudaSlice<f32>, String> {
-        small.pack(store, which, staging)?;
+        small.pack(solver, store, which, staging)?;
         let device = stream
             .clone_htod(&staging[..small.words(which)])
             .map_err(e)?;
@@ -403,7 +404,7 @@ impl ArenaLayout {
         staging: &mut [f32],
     ) -> Result<CudaSlice<f32>, String> {
         if let Some(small) = &self.small {
-            return Self::upload_small(small, stream, store, which, staging);
+            return Self::upload_small(small, solver, stream, store, which, staging);
         }
         let data = &mut staging[..self.len];
         if !self.compact {
@@ -474,11 +475,92 @@ impl ArenaLayout {
         data: &[f32],
     ) {
         if let Some(small) = &self.small {
-            small.unpack(store, which, data);
+            small.unpack(solver, store, which, data);
             return;
         }
         if !self.compact {
             write_arena(solver, store, p, data);
+            return;
+        }
+        if solver.has_compact_iso() {
+            // Compact CPU target: write ONLY reachable canonical representative
+            // nodes at their live `solver.data_off(...)`. Never write full-tree
+            // offsets or restore inactive blocks into compact arenas.
+            let nodes = &solver.spot.tree.nodes;
+            match store {
+                Store::F32(buf) => {
+                    let host_len = buf.len();
+                    self.active.par_iter().for_each(|block| {
+                        let node = &nodes[block.node as usize];
+                        let off = solver.data_off(block.node, node);
+                        if off == u64::MAX || node.num_children <= 1 {
+                            return;
+                        }
+                        assert!(
+                            (off as usize)
+                                .checked_add(block.len)
+                                .is_some_and(|end| end <= host_len),
+                            "compact write_store F32 OOB at node {}: {off}..+{}/{host_len}",
+                            block.node,
+                            block.len
+                        );
+                        unsafe { buf.slice(off, block.len) }
+                            .copy_from_slice(&data[block.device..block.device + block.len]);
+                    });
+                }
+                Store::I16 { q, .. } => {
+                    let host_len = q.len();
+                    self.active.par_iter().for_each(|block| {
+                        let node = &nodes[block.node as usize];
+                        let off = solver.data_off(block.node, node);
+                        if off == u64::MAX || node.num_children <= 1 {
+                            return;
+                        }
+                        assert!(
+                            (off as usize)
+                                .checked_add(block.len)
+                                .is_some_and(|end| end <= host_len),
+                            "compact write_store I16 OOB at node {}: {off}..+{}/{host_len}",
+                            block.node,
+                            block.len
+                        );
+                        unsafe {
+                            store.write_f32(
+                                block.node,
+                                off,
+                                block.len,
+                                &data[block.device..block.device + block.len],
+                            );
+                        }
+                    });
+                }
+                Store::U16 { q, .. } => {
+                    let host_len = q.len();
+                    self.active.par_iter().for_each(|block| {
+                        let node = &nodes[block.node as usize];
+                        let off = solver.data_off(block.node, node);
+                        if off == u64::MAX || node.num_children <= 1 {
+                            return;
+                        }
+                        assert!(
+                            (off as usize)
+                                .checked_add(block.len)
+                                .is_some_and(|end| end <= host_len),
+                            "compact write_store U16 OOB at node {}: {off}..+{}/{host_len}",
+                            block.node,
+                            block.len
+                        );
+                        unsafe {
+                            store.write_f32(
+                                block.node,
+                                off,
+                                block.len,
+                                &data[block.device..block.device + block.len],
+                            );
+                        }
+                    });
+                }
+            }
             return;
         }
         if let Store::F32(buf) = store {

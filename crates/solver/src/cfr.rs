@@ -500,6 +500,14 @@ impl Solver {
         self.compact_iso.is_some()
     }
 
+    /// When `CompactIso` is active, returns the compact arena offset of
+    /// `node_idx` (`u64::MAX` for twin / unreachable nodes).
+    pub fn compact_node_offset(&self, node_idx: u32) -> Option<u64> {
+        self.compact_iso
+            .as_ref()
+            .map(|iso| iso.node_off[node_idx as usize])
+    }
+
     /// Resolve a node to `(storage_node_idx, storage_offset, optional_perm_k)`.
     /// Returns `None` for forced single-action nodes (`na <= 1`), which carry no
     /// storage slice in `CompactIso` mode.
