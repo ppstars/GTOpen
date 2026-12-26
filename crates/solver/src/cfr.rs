@@ -1842,20 +1842,26 @@ impl Solver {
             return;
         }
         let p = node.player as usize;
-        if let Some(iso) = &self.compact_iso {
-            let (canon_idx, perm_k) = iso.canon_of[node_idx as usize];
-            if canon_idx != u32::MAX {
-                let canon_node = &self.spot.tree.nodes[canon_idx as usize];
-                let na = node.num_children as usize;
+        let na = node.num_children as usize;
+        if na == 1 {
+            sigma.fill(1.0);
+            return;
+        }
+        let Some((src_idx, src_off, perm_k)) = self.resolve_store_node(node_idx, node) else {
+            // Unreachable duplicate-card node under CompactIso has no arena slice.
+            let u = 1.0 / na.max(1) as f32;
+            sigma.fill(u);
+            return;
+        };
+        let strat = self.arenas(p, free).1;
+        match perm_k {
+            None => self.strategy_from_at(strat, src_off, node, sigma),
+            Some(k) => {
+                let canon_node = &self.spot.tree.nodes[src_idx as usize];
                 let nh = self.spot.hands[p].len();
                 let mut tmp = vec![0.0f32; na * nh];
-                self.strategy_from_at(
-                    self.arenas(p, free).1,
-                    iso.node_off[canon_idx as usize],
-                    canon_node,
-                    &mut tmp,
-                );
-                let tbl = &self.spot.hand_perm[p][perm_k as usize];
+                self.strategy_from_at(strat, src_off, canon_node, &mut tmp);
+                let tbl = &self.spot.hand_perm[p][k];
                 for a in 0..na {
                     let sb = &tmp[a * nh..(a + 1) * nh];
                     let db = &mut sigma[a * nh..(a + 1) * nh];
@@ -1863,11 +1869,8 @@ impl Solver {
                         db[i] = sb[tbl[i] as usize];
                     }
                 }
-                return;
             }
         }
-        let off = self.data_off(node_idx, node);
-        self.strategy_from_at(self.arenas(p, free).1, off, node, sigma);
     }
 
     /// Average strategy from the accumulated strategy arena, IGNORING any lock
@@ -1907,11 +1910,8 @@ impl Solver {
         }
     }
 
-    /// Normalized cumulative strategy of `node` from the strategy arena `store`.
-    fn strategy_from(&self, store: &Store, node: &Node, sigma: &mut [f32]) {
-        self.strategy_from_at(store, node.data_offset, node, sigma);
-    }
-
+    /// Normalized cumulative strategy of `node` from the strategy arena `store`
+    /// at the resolved offset `off`.
     fn strategy_from_at(&self, store: &Store, off: u64, node: &Node, sigma: &mut [f32]) {
         let p = node.player as usize;
         let nh = self.spot.hands[p].len();
