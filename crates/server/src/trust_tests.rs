@@ -48,6 +48,8 @@ fn app(state: &Arc<AppState>) -> Router {
             post(profile_locks).delete(profile_locks_clear),
         )
         .route("/api/reports/run", post(report_run))
+        .route("/api/save", post(save_solve))
+        .route("/api/load", post(load_solve))
         .with_state(state.clone())
 }
 
@@ -311,4 +313,106 @@ fn board_solve_reports_what_the_dial_bought() {
     let t = &b.villain_lock["trust"];
     assert_eq!(t["trust"], 0.5);
     assert!(t["hero_ev_vs_read"].as_f64().is_some(), "{t}");
+}
+
+/// Save and load keep the level, so the page shows it and RE-SOLVE goes on
+/// with it (issue 348). A file that says something impossible is refused
+/// while the open solve is still there. So it is for the small file SAVE
+/// writes and for the full one of versions before.
+#[tokio::test]
+async fn a_loaded_solve_keeps_its_trust_level() {
+    struct RemoveFile(std::path::PathBuf);
+    impl Drop for RemoveFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let state = locked_session().await;
+    let solved = solve(
+        &state,
+        serde_json::json!({"max_iterations": 300, "target_exploit_pct": 0.01, "trust": 0.5}),
+    )
+    .await;
+    let name = format!("trust-load-{}", std::process::id());
+    let file = saves_dir().join(format!("{name}.gto"));
+    let _cleanup = RemoveFile(file.clone());
+    let body = serde_json::json!({ "name": name });
+    let (status, out) = post_json(app(&state), "/api/save", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let small = std::fs::read(&file).unwrap();
+    assert!(small.starts_with(b"GTOSOLVEV\n"));
+    let solver = session_solver(&state).unwrap().0;
+    (lock_unpoisoned(&solver).save(file.to_str().unwrap())).unwrap();
+    let full = std::fs::read(&file).unwrap();
+    assert!(full.starts_with(b"GTOSOLVE5\n"));
+    opens_with_its_trust_level(&file, &small, &solved, solved.exploit_pct, "cut short").await;
+    opens_with_its_trust_level(&file, &full, &solved, 0.0, "truncated").await;
+}
+
+/// `good` is a save of `solved` for the path `file`. It opens and shows the
+/// accuracy `pct`, and one that is cut says `cut`.
+async fn opens_with_its_trust_level(
+    file: &std::path::Path,
+    good: &[u8],
+    solved: &StatusInfo,
+    pct: f64,
+    cut: &str,
+) {
+    let name = file.file_stem().unwrap().to_str().unwrap();
+    let body = serde_json::json!({ "name": name });
+    // over another solve, as a user does it
+    let fresh = Arc::new(AppState::default());
+    let (status, out) = post_json(app(&fresh), "/api/spot", spot_body()).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let end = 10 + good[10..].iter().position(|&b| b == b'\n').unwrap();
+    for (field, value) in [
+        ("trust", serde_json::json!(2.0)),
+        ("free_villain", serde_json::json!(0)),
+        ("trust", serde_json::Value::Null),
+    ] {
+        let mut header: serde_json::Value = serde_json::from_slice(&good[10..end]).unwrap();
+        if value.is_null() {
+            // without a level at all the file must not open at 100%
+            header["free_villain"] = serde_json::Value::Null;
+        }
+        header[field] = value;
+        let bad = [
+            &good[..10],
+            &serde_json::to_vec(&header).unwrap(),
+            &good[end..],
+        ]
+        .concat();
+        std::fs::write(file, bad).unwrap();
+        let (status, out) = post_json(app(&fresh), "/api/load", body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{out}");
+        assert!(lock_unpoisoned(&fresh.session).is_some(), "{field}");
+    }
+    std::fs::write(file, &good[..good.len() - 4]).unwrap();
+    let (status, out) = post_json(app(&fresh), "/api/load", body.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(out.as_str().unwrap().contains(cut), "{out}");
+    assert!(lock_unpoisoned(&fresh.session).is_some());
+
+    std::fs::write(file, good).unwrap();
+    let (status, out) = post_json(app(&fresh), "/api/load", body).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let st = lock_unpoisoned(&fresh.status).clone();
+    assert_eq!((st.trust, st.iteration), (Some(0.5), solved.iteration));
+    assert_eq!(st.exploit_pct, pct);
+    // RE-SOLVE as the page asks for it, without a level: it goes on
+    let again = solve(
+        &fresh,
+        serde_json::json!({"max_iterations": 300, "target_exploit_pct": 0.05}),
+    )
+    .await;
+    assert!(again.iteration > solved.iteration, "no new start");
+    let (a, b) = (
+        solved.trust_readout.as_ref().unwrap(),
+        again.trust_readout.expect("the readout is back"),
+    );
+    assert_eq!(b.trust, 0.5);
+    assert!(
+        (a.hero_ev_vs_read - b.hero_ev_vs_read).abs() < 0.1,
+        "{a:?} vs {b:?}"
+    );
 }

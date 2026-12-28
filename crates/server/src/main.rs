@@ -32,12 +32,19 @@ mod batch_solve;
 #[cfg(any(feature = "gpu", test))]
 use solver::check_plan::CopyPace;
 
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+mod card;
 mod hands;
+mod multiway4_api;
 mod multiway_api;
+mod other_sites;
 mod pipeline;
 mod practice;
+mod preflop_locks;
+use preflop_locks::*;
 mod rangelab;
 mod report_queue;
+mod river_sizes;
 mod save_dispatch;
 mod setup_configs;
 mod share;
@@ -47,15 +54,23 @@ mod version;
 mod why;
 
 #[cfg(all(test, feature = "gpu"))]
+mod card_lock_tests;
+#[cfg(all(test, feature = "gpu"))]
 mod report_tests;
 
 #[cfg(test)]
 mod evidence_tests;
 #[cfg(test)]
+mod multiway4_tests;
+#[cfg(test)]
 mod preflop_preview_tests;
 
 #[cfg(test)]
+mod browse_live_tests;
+#[cfg(test)]
 mod postflop_context_tests;
+#[cfg(test)]
+mod preflop_lock_tests;
 #[cfg(test)]
 mod preflop_memory_tests;
 #[cfg(test)]
@@ -75,6 +90,78 @@ mod trust_tests;
 
 fn bad_request(msg: impl Into<String>) -> ApiError {
     (StatusCode::BAD_REQUEST, msg.into())
+}
+
+/// Maximum character length for user-supplied save/report/profile/scenario names.
+pub(crate) const MAX_SAVE_NAME_CHARS: usize = 100;
+
+/// The file `<dir>/<clean>.<ext>` of a name the user gave (`clean`: without the
+/// characters a file name cannot have), or what is wrong with the name. A file
+/// that is there already keeps a name over the limit: it could be given before
+/// there was one, and must still be opened and deleted.
+pub(crate) fn named_file(
+    dir: impl AsRef<std::path::Path>,
+    clean: &str,
+    ext: &str,
+) -> Result<std::path::PathBuf, String> {
+    if is_windows_reserved(clean) {
+        return Err(format!(
+            "Windows keeps the name \"{clean}\" for itself: pick another one"
+        ));
+    }
+    let path = dir.as_ref().join(format!("{clean}.{ext}"));
+    if clean.chars().count() > MAX_SAVE_NAME_CHARS && !path.exists() {
+        return Err(format!(
+            "that name is too long ({MAX_SAVE_NAME_CHARS} characters at most)"
+        ));
+    }
+    Ok(path)
+}
+
+/// True if `name` (before its first `.`, trimmed of trailing spaces,
+/// case-insensitively) is a Windows reserved device name (`CON`, `PRN`, `AUX`,
+/// `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`).
+pub(crate) fn is_windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    match stem.as_bytes() {
+        [a, b, c] => matches!(
+            [
+                a.to_ascii_lowercase(),
+                b.to_ascii_lowercase(),
+                c.to_ascii_lowercase()
+            ],
+            [b'c', b'o', b'n'] | [b'p', b'r', b'n'] | [b'a', b'u', b'x'] | [b'n', b'u', b'l']
+        ),
+        [a, b, c, d] => {
+            matches!(
+                [
+                    a.to_ascii_lowercase(),
+                    b.to_ascii_lowercase(),
+                    c.to_ascii_lowercase()
+                ],
+                [b'c', b'o', b'm'] | [b'l', b'p', b't']
+            ) && matches!(d, b'1'..=b'9')
+        }
+        _ => false,
+    }
+}
+
+/// Before one of the user's files is read: it may have been deleted since the
+/// page listed it, and the system's words for that ("os error 2") say nothing
+/// to a player.
+fn still_there(path: &std::path::Path, name: &str) -> Result<(), ApiError> {
+    match path.is_file() {
+        true => Ok(()),
+        false => Err(bad_request(format!("\"{name}\" is not there any more"))),
+    }
+}
+
+/// Deletes one of the user's files. One that is gone already is no fault.
+fn delete_file(path: &std::path::Path) -> Result<(), ApiError> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(bad_request(e.to_string())),
+        _ => Ok(()),
+    }
 }
 
 /// Human-readable panic payload (panics carry a `&str` or `String`).
@@ -133,6 +220,28 @@ fn pf_yield_to_waiters() {
     }
 }
 
+/// The same handoff for the two-player postflop solver: Browse is open while
+/// its solve runs. Handlers lock through `browse_lock`; the CPU solve gives
+/// way to them between rounds (`yield_to_browse`). Without it one node of a
+/// flop being solved on the CPU was answered only when the solve ended.
+static BROWSE_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn browse_lock(m: &Mutex<Solver>) -> std::sync::MutexGuard<'_, Solver> {
+    BROWSE_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let g = lock_unpoisoned(m);
+    BROWSE_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    g
+}
+
+fn yield_to_browse() {
+    for _ in 0..200 {
+        if BROWSE_WAITERS.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -140,11 +249,23 @@ fn pf_yield_to_waiters() {
 #[derive(Default)]
 struct AppState {
     session: Mutex<Option<Session>>,
+    /// How many two-player spots were opened, counted while `session` is held.
+    /// Practice names the open one by it: the place of a solve in memory would
+    /// not do, since the next solve often gets it.
+    opened: std::sync::atomic::AtomicU64,
+    /// Held by whoever ends a postflop solve until it has ended: a new spot
+    /// waits for that, as the solve still writes into the status they share.
+    /// It can take many seconds (one more accuracy check), so it is not
+    /// `session`, which every request needs for a moment, on one of the few
+    /// threads that answer the page.
+    ending: Mutex<()>,
     /// Set while the postflop session is being replaced: a solve stopped for
     /// that skips its last exploitability measurement, which nobody would read.
     discard_solve: AtomicBool,
     status: Mutex<StatusInfo>,
     preflop: Mutex<Option<PreflopSession>>,
+    #[cfg(test)]
+    pf_test_dir: std::sync::OnceLock<Arc<PfTestDir>>,
     report: Mutex<ReportStatus>,
     report_stop: Arc<AtomicBool>,
     /// The most recently queried reports' per-board line summaries, parsed
@@ -199,6 +320,17 @@ struct ReportStatus {
     /// Reports waiting for this one to end, next first. Filled in by
     /// `/api/reports/status` only.
     queue: Vec<report_queue::QueueEntry>,
+    /// Active size sweep's per-size variant report names (internal only).
+    #[serde(skip)]
+    variants: Vec<String>,
+}
+
+impl ReportStatus {
+    /// Whether the run described here writes the report called `name`: its
+    /// own, or the one of a size of a size sweep.
+    fn writes(&self, name: &str) -> bool {
+        same_report(name, &self.name) || self.variants.iter().any(|v| same_report(name, v))
+    }
 }
 
 struct PreflopSession {
@@ -229,9 +361,15 @@ impl PreflopSession {
 
 #[derive(Clone, Serialize, Default)]
 struct PreflopStatus {
+    #[serde(flatten)]
+    locks: PfLockState,
+    /// A pending lock edit or save reserves the current game.
+    #[serde(skip)]
+    writing: bool,
     /// "idle" | "running" | "done" | "stopped"
     state: String,
-    /// While running: "iterating", "publishing", "measuring" (the
+    /// While running: "waiting" (for a stopped solve to give the graphics
+    /// card back), "iterating", "publishing", "measuring" (the
     /// best-response accuracy pass — long on big trees; the UI explains the
     /// pause) or "final_check" (that pass as the last act of a stopped solve).
     #[serde(default)]
@@ -390,6 +528,8 @@ enum PfCard {
     Off,
     /// No CUDA device or runtime.
     Missing,
+    /// NVIDIA's driver is there, its runtime compiler (NVRTC) is not.
+    NoLibrary,
     /// What a solve may use right now and the card's size (MB).
     Ready { budget_mb: u64, total_mb: u64 },
 }
@@ -406,6 +546,7 @@ fn pf_card() -> PfCard {
                 budget_mb: gpu_budget().0,
                 total_mb,
             },
+            None if solver::gpu::only_nvrtc_missing() => PfCard::NoLibrary,
             None => PfCard::Missing,
         }
     }
@@ -456,6 +597,13 @@ fn pf_engine_plan_on(
         PfCard::Missing => {
             plan.card = "none";
             plan.reason = "no NVIDIA GPU found".into();
+            return plan;
+        }
+        PfCard::NoLibrary => {
+            plan.card = "no_library";
+            plan.reason = "the GPU cannot be used until NVIDIA's NVRTC library is installed \
+                           (see Quick start in the README)"
+                .into();
             return plan;
         }
         PfCard::Ready {
@@ -561,6 +709,12 @@ struct StatusInfo {
     solves: u32,
     exploit_chips: f64,
     exploit_pct: f64,
+    /// How accurate the strategies Browse reads are while a solve runs (% of
+    /// the pot, as last measured before they were copied for it). None until
+    /// this solve has some to show, and again once a lock or the trust level
+    /// changes: what is there then answers the game before.
+    #[serde(default)]
+    shown_pct: Option<f64>,
     elapsed_secs: f64,
     history: Vec<HistoryPoint>,
     tree: Option<TreeInfo>,
@@ -663,6 +817,14 @@ struct SpotRequest {
     /// Tournament payouts: terminals pay ICM prize-equity changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     icm: Option<solver::icm::postflop::PostflopIcm>,
+    /// A side game of the table: what each player gains when a given one wins
+    /// the pot, in bb (rows: the winner, first to act first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    side_gains: Option<solver::side_game::Gains>,
+    /// The seven-deuce prize: what winning the pot with 7-2 brings and what
+    /// the other player pays of it, in bb.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seven_deuce: Option<solver::seven_deuce::SevenDeucePrize>,
     /// The two players' position names, first to act first (e.g. BB, BTN).
     /// Labels only: the page shows them in place of OOP / IP. Kept in saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -768,7 +930,10 @@ fn default_max_raises() -> u8 {
     10
 }
 
-pub(crate) fn convert_sizing_for(player: &str, streets: &[SizesRequest]) -> Result<[StreetSizing; 3], String> {
+pub(crate) fn convert_sizing_for(
+    player: &str,
+    streets: &[SizesRequest],
+) -> Result<[StreetSizing; 3], String> {
     if streets.len() != 3 {
         return Err(format!("{player}: need sizing for exactly 3 streets"));
     }
@@ -807,6 +972,8 @@ impl SpotRequest {
                 max_raises: self.max_raises,
                 carry_aggressor_through_checks: None, // new build: Spot records Some(false)
                 icm: self.icm.clone(),
+                side_gains: self.side_gains.clone(),
+                seven_deuce: self.seven_deuce,
             },
         })
     }
@@ -826,14 +993,17 @@ fn gpu_enabled() -> bool {
 /// context, plan arrays and lock tables not counted in the estimate.
 const GPU_MARGIN_MB: u64 = 512;
 
+/// SOLVER_GPU_MEM_MB: the card's budget (MB) set by hand.
+fn gpu_manual_mb() -> Option<u64> {
+    std::env::var("SOLVER_GPU_MEM_MB").ok()?.parse().ok()
+}
+
 /// Effective GPU memory budget (MB) and whether the GPU is usable for this run.
 /// By default the budget is the card's *live free* VRAM minus a safety margin,
 /// so a spot uses as much VRAM as physically fits; SOLVER_GPU_MEM_MB overrides
 /// it with a fixed manual cap. Falls back to 20 GB if VRAM can't be queried.
 fn gpu_budget() -> (u64, bool) {
-    let manual = std::env::var("SOLVER_GPU_MEM_MB")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok());
+    let manual = gpu_manual_mb();
     #[cfg(feature = "gpu")]
     {
         if gpu_enabled() {
@@ -851,11 +1021,7 @@ fn gpu_budget() -> (u64, bool) {
 /// Build the tree-info summary returned to the UI, including the RAM (arena)
 /// and estimated VRAM footprint plus the live GPU budget and detailed layout
 /// analysis for this spot. Computed once per build/load (never on status polls).
-fn tree_info(
-    spot: &Spot,
-    arena_mb: f64,
-    input: &solver::gpu_plan::GpuAnalysisInput,
-) -> TreeInfo {
+fn tree_info(spot: &Spot, arena_mb: f64, input: &solver::gpu_plan::GpuAnalysisInput) -> TreeInfo {
     let (gpu_cap_mb, gpu_available) = gpu_budget();
     let vram_mb = spot.vram_estimate_bytes() as f64 / 1e6;
     let gpu_snap = if gpu_available {
@@ -1035,10 +1201,7 @@ fn old_arena_credit_mb(state: &AppState) -> f64 {
     if mem_cap_is_manual() {
         return 0.0;
     }
-    let old = state
-        .status
-        .lock()
-        .unwrap()
+    let old = lock_unpoisoned(&state.status)
         .tree
         .as_ref()
         .map(|t| t.arena_mb)
@@ -1146,6 +1309,8 @@ async fn line_preview(
         }
     };
     let tree_cfg = TreeConfig {
+        seven_deuce: Default::default(),
+        side_gains: Default::default(),
         starting_pot: req.starting_pot,
         effective_stack: req.effective_stack,
         rake_pct: req.rake_pct / 100.0,
@@ -1161,6 +1326,29 @@ async fn line_preview(
     let resp = solver::tree::preview_line_tree(&tree_cfg, root_street, &req.path, &req.lines)
         .map_err(bad_request)?;
     Ok(Json(resp))
+}
+
+static REPLACING: Mutex<()> = Mutex::new(());
+
+/// All postflop kinds share this short-lived replacement gate. Validation
+/// happens first. Teardown, allocation and installation run in one blocking
+/// task, even if the request is cancelled while waiting for the old worker.
+async fn replace_postflop<T: Send + 'static>(
+    app: Arc<AppState>,
+    install: impl FnOnce(&Arc<AppState>, Option<Session>) -> Result<T, String> + Send + 'static,
+) -> Result<Json<T>, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let _swap = lock_unpoisoned(&REPLACING);
+        let old = stop_current(&app, true);
+        multiway_api::drop_session();
+        multiway4_api::drop_session();
+        app.why.forget_aside();
+        install(&app, old)
+    })
+    .await
+    .map_err(|e| bad_request(e.to_string()))?
+    .map(Json)
+    .map_err(bad_request)
 }
 
 async fn build_spot(
@@ -1183,7 +1371,10 @@ async fn build_spot(
     // arenas); the new arenas are allocated only after the old session is
     // dropped below.
     let storage = storage_from_env();
-    let cap_mb = mem_cap_mb() + old_arena_credit_mb(&state) + multiway_api::arena_credit_mb();
+    let cap_mb = mem_cap_mb()
+        + old_arena_credit_mb(&state)
+        + multiway_api::arena_credit_mb()
+        + multiway4_api::arena_credit_mb();
     let node_cap = node_budget(cap_mb, &config, storage);
     let lines = req.lines.clone();
     let spot = tokio::task::spawn_blocking(move || {
@@ -1215,49 +1406,34 @@ async fn build_spot(
     .await
     .map_err(|e| bad_request(e.to_string()))?;
 
-    // The new spot is valid and fits: NOW stop any running solve and drop
-    // the old session, freeing its arena before the new one is allocated.
-    let st = state.clone();
-    let old = tokio::task::spawn_blocking(move || {
-        let old = stop_current(&st, true);
-        // One postflop spot at a time: a loaded 3-way spot goes too.
-        multiway_api::drop_session();
-        old
-    })
-    .await
-    .map_err(|e| bad_request(e.to_string()))?;
-
-    let room_mb = cap_mb - arena_mb - tree_mb;
-    let solver = tokio::task::spawn_blocking(move || {
+    #[cfg(test)]
+    let _mw = multiway_api::MW_TEST_LOCK.lock().await;
+    replace_postflop(state, move |app, old| {
+        let room_mb = cap_mb - arena_mb - tree_mb;
         let last = old.and_then(|old| last_answer(old, &spot, room_mb));
         let mut solver = Solver::with_storage(spot, storage);
+        solver.positions = req.positions.clone();
         if let Some(last) = last {
             if let Err(e) = solver.carry_regrets(&last) {
                 println!("the new spot starts from nothing: {e}");
             }
         }
-        solver
+        let session = Session {
+            solver: Arc::new(Mutex::new(solver)),
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            lock_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let status = StatusInfo {
+            state: "ready".to_string(),
+            tree: Some(info.clone()),
+            spot_request: Some(req),
+            ..Default::default()
+        };
+        install_session(app, session, status);
+        Ok(info)
     })
     .await
-    .map_err(|e| bad_request(e.to_string()))?;
-
-    let session = Session {
-        solver: Arc::new(Mutex::new(solver)),
-        stop: Arc::new(AtomicBool::new(false)),
-        worker: None,
-        lock_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-    };
-    let status = StatusInfo {
-        state: "ready".to_string(),
-        tree: Some(info.clone()),
-        spot_request: Some(req),
-        ..Default::default()
-    };
-    let st = state.clone();
-    tokio::task::spawn_blocking(move || install_session(&st, session, status))
-        .await
-        .map_err(|e| bad_request(e.to_string()))?;
-    Ok(Json(info))
 }
 
 /// What the replaced session learned, when the new spot is an edit of its
@@ -1323,19 +1499,45 @@ async fn start_solve(
             "a simplification solve is currently running".to_string(),
         ));
     }
-    let mut session_guard = state.session.lock().unwrap();
+    if lock_unpoisoned(&state.status).state != "running" {
+        // SAVE has the solver until its file is written. That is waited for
+        // here and not with the session in hand, which every request needs.
+        let (solver, _) = session_solver(&state)?;
+        let free = tokio::task::spawn_blocking(move || drop(lock_unpoisoned(&solver)));
+        free.await.map_err(|e| bad_request(e.to_string()))?;
+    }
+    start_solve_launch(&state, req)?;
+    let app = state.clone();
+    let _ = tokio::task::spawn_blocking(move || app.share.stand_down()).await;
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+fn start_solve_launch(state: &Arc<AppState>, req: SolveRequest) -> Result<(), ApiError> {
+    let mut session_guard = lock_unpoisoned(&state.session);
     let session = session_guard
         .as_mut()
         .ok_or_else(|| bad_request("no spot built yet"))?;
 
     {
-        let status = state.status.lock().unwrap();
+        let status = lock_unpoisoned(&state.status);
         if status.state == "running" {
             return Err((StatusCode::CONFLICT, "already running".to_string()));
         }
     }
 
-    {
+    // The dial and the sweep plan come first: the RAM gate below has to know
+    // whether this solve keeps a second, free villain.
+    let sweep_levels = req.sweep.as_ref().map(|levels| {
+        if levels.is_empty() {
+            DEFAULT_SWEEP.to_vec()
+        } else {
+            levels.clone()
+        }
+    });
+    let first_trust = sweep_levels.as_ref().map(|l| l[0]).or(req.trust);
+
+    // SOLVE once more goes on from the answer that is there
+    let goes_on = {
         let mut solver = lock_unpoisoned(&session.solver);
         // A loaded save can already select PCFR+ without prediction arenas.
         // Gate the effective algorithm even when the request omits it.
@@ -1352,7 +1554,16 @@ async fn start_solve(
         // grow 50% past it on the worker thread and take the server down.
         if algo == Algorithm::PcfrPlus && !solver.has_preds() {
             let storage = solver.storage;
-            let extra_mb = solver.spot.pred_bytes_for(storage, algo) as f64 / 1e6;
+            let will_use_rnr = sweep_levels
+                .as_ref()
+                .is_some_and(|ls| ls.iter().any(|&t| t < 1.0))
+                || first_trust.or(solver.trust()).is_some_and(|t| t < 1.0);
+            let free_pred_bytes = solver
+                .read_villain()
+                .filter(|_| will_use_rnr)
+                .map_or(0, |v| solver.regrets[v].bytes());
+            let extra_mb =
+                (solver.spot.pred_bytes_for(storage, algo) + free_pred_bytes) as f64 / 1e6;
             let have_mb = solver.arena_bytes() as f64 / 1e6;
             let tree_mb = solver.spot.tree_bytes() as f64 / 1e6;
             let cap_mb = mem_cap_mb();
@@ -1374,54 +1585,39 @@ async fn start_solve(
             }
             drop(solver);
             // the status readout's "RAM" must show what the solve will hold
-            if let Some(t) = state.status.lock().unwrap().tree.as_mut() {
+            if let Some(t) = lock_unpoisoned(&state.status).tree.as_mut() {
                 t.arena_mb = t.arena_mb.max(have_mb + extra_mb);
             }
             solver = lock_unpoisoned(&session.solver);
         }
-        solver.algo = algo;
-        // an edited spot starts from the last answer (see `last_answer`)
-        solver.begin_carried();
-    }
-
-    // the dial and the sweep plan, set before the worker reads its base
-    // iteration (a new trust level restarts the solver's count)
-    let sweep_levels = match &req.sweep {
-        None => None,
-        Some(levels) => {
-            let levels = if levels.is_empty() {
-                DEFAULT_SWEEP.to_vec()
-            } else {
-                levels.clone()
-            };
+        // everything that can refuse the request comes before the first change
+        // to the solver
+        if let Some(levels) = &sweep_levels {
             if levels.len() > 21 {
                 return Err(bad_request("a trust sweep takes at most 21 levels"));
             }
-            Some(levels)
-        }
-    };
-    let first_trust = sweep_levels.as_ref().map(|l| l[0]).or(req.trust);
-    {
-        let mut solver = lock_unpoisoned(&session.solver);
-        if sweep_levels.is_some() && solver.read_villain().is_none() {
-            return Err(bad_request(
-                "a trust sweep needs a villain profile lock: lock a villain first",
-            ));
-        }
-        if let Some(levels) = &sweep_levels {
-            if let Some(t) = levels
-                .iter()
-                .find(|t| !t.is_finite() || !(0.0..=1.0).contains(*t))
-            {
-                return Err(bad_request(format!(
-                    "trust must be between 0 and 1, got {t}"
-                )));
+            if solver.read_villain().is_none() {
+                return Err(bad_request(
+                    "a trust sweep needs a villain profile lock: lock a villain first",
+                ));
             }
         }
+        if let Some(t) = (sweep_levels.iter().flatten())
+            .chain(&first_trust)
+            .find(|t| !t.is_finite() || !(0.0..=1.0).contains(*t))
+        {
+            return Err(bad_request(format!(
+                "trust must be between 0 and 1, got {t}"
+            )));
+        }
+        solver.algo = algo;
+        // an edited spot starts from the last answer (see `last_answer`)
+        solver.begin_carried();
         if let Some(t) = first_trust {
             solver.set_trust(Some(t)).map_err(bad_request)?;
         }
-    }
+        solver.iteration > 0 && !solver.locks_moved()
+    };
 
     session.stop.store(false, Ordering::Relaxed);
     state.discard_solve.store(false, Ordering::Relaxed);
@@ -1432,14 +1628,15 @@ async fn start_solve(
 
     // the solve wants the memory, and WHY's private copy is of the old strategies
     state.why.forget_aside();
-    state.share.stand_down();
     {
-        let mut status = state.status.lock().unwrap();
+        let mut status = lock_unpoisoned(&state.status);
         status.state = "running".to_string();
         status.solves += 1;
         status.gpu = false;
         status.gpu_note = String::new();
         status.error = String::new();
+        // what Browse reads until there is something newer
+        status.shown_pct = (goes_on && status.exploit_pct > 0.0).then_some(status.exploit_pct);
         status.history.clear();
         status.fit_note = String::new();
         if let Some(t) = first_trust {
@@ -1461,16 +1658,19 @@ async fn start_solve(
         // "running" forever and every later /api/solve would 409 until a
         // rebuild. Catch it, record it, and always leave a resolvable state.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            app.share.stand_down();
             // Per-run iteration budget: the solver's counter is CUMULATIVE
             // (it survives stop/resume and save/load — DCFR discounting
             // needs it), so this run measures itself against max_iterations
             // from its own base. Without this, RE-SOLVE after a maxed-out or
             // loaded solve exits after one iteration and never adapts to new
             // locks.
-            let base = lock_unpoisoned(&solver).iteration;
+            #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+            let mut base = lock_unpoisoned(&solver).iteration;
+            // (stopped before its first round: nothing to load the card for)
             #[cfg(feature = "gpu")]
-            if gpu_enabled() {
-                match gpu_solve_loop(&solver, &stop, &lock_gen, &app, &req, base) {
+            if gpu_enabled() && !(base == 0 && stop.load(Ordering::Relaxed)) {
+                match gpu_solve_loop(&solver, &stop, &lock_gen, &app, &req, &mut base) {
                     Ok(()) => return,
                     Err(err) => {
                         // gpu_solve_loop leaves the CPU solver on a COHERENT
@@ -1481,7 +1681,7 @@ async fn start_solve(
                             "gpu solve unavailable ({err}); falling back to CPU \
                              (resuming from iteration {resume_it})"
                         );
-                        let mut st = app.status.lock().unwrap();
+                        let mut st = lock_unpoisoned(&app.status);
                         st.gpu = false;
                         st.gpu_note = format!("GPU unavailable: {err} — running on CPU");
                         // don't leave the counter/chart ahead of the state we
@@ -1545,7 +1745,7 @@ async fn start_solve(
         }
     });
     session.worker = Some(handle);
-    Ok(Json(serde_json::json!({"ok": true})))
+    Ok(())
 }
 
 /// Lock every running least-exploitable fit as one undoable edit (called
@@ -1591,7 +1791,7 @@ fn finish_level(
     iterations: u32,
     seconds: f64,
 ) -> bool {
-    let mut st = app.status.lock().unwrap();
+    let mut st = lock_unpoisoned(&app.status);
     st.trust_readout = readout.clone();
     let Some(sw) = st.trust_sweep.as_mut().filter(|w| w.running) else {
         return false;
@@ -1618,13 +1818,14 @@ fn finish_level(
     st.trust = Some(t);
     // each level converges from its own restart: a fresh chart per level
     st.history.clear();
+    st.shown_pct = None;
     true
 }
 
 /// A solve ended before its target (STOP, or a crash): a running sweep ends
 /// with the levels it finished.
 fn end_sweep(app: &AppState) {
-    if let Some(sw) = app.status.lock().unwrap().trust_sweep.as_mut() {
+    if let Some(sw) = lock_unpoisoned(&app.status).trust_sweep.as_mut() {
         sw.running = false;
     }
 }
@@ -1635,10 +1836,7 @@ fn end_sweep(app: &AppState) {
 fn measure_at_stop(app: &AppState, iteration: u32) -> bool {
     iteration > 0
         && !app.discard_solve.load(Ordering::Relaxed)
-        && app
-            .status
-            .lock()
-            .unwrap()
+        && lock_unpoisoned(&app.status)
             .history
             .last()
             .map(|h| h.iteration)
@@ -1655,6 +1853,7 @@ fn record_last_measurement(
     elapsed: f64,
 ) {
     let pct = exploit / pot * 100.0;
+    st.shown_pct = Some(pct);
     st.iteration = iteration;
     st.exploit_chips = exploit;
     st.exploit_pct = pct;
@@ -1717,7 +1916,7 @@ fn cpu_solve_loop(
                 (note, last)
             };
             end_sweep(app);
-            let mut st = app.status.lock().unwrap();
+            let mut st = lock_unpoisoned(&app.status);
             if let Some((it, e)) = last {
                 record_last_measurement(&mut st, it, e, pot, start.elapsed().as_secs_f64());
             }
@@ -1725,6 +1924,7 @@ fn cpu_solve_loop(
             st.state = "stopped".to_string();
             break;
         }
+        yield_to_browse();
         let (it, epoch) = {
             let mut s = lock_unpoisoned(solver);
             if s.locks_moved() {
@@ -1742,12 +1942,14 @@ fn cpu_solve_loop(
             base = it - 1;
             plan.restart(base);
             level_start = std::time::Instant::now();
-            app.status.lock().unwrap().history.clear();
+            let mut st = lock_unpoisoned(&app.status);
+            st.history.clear();
+            st.shown_pct = None;
         }
         let run_it = it.saturating_sub(base);
-        let timed_out = req
-            .max_seconds
-            .is_some_and(|lim| lim.is_finite() && lim > 0.0 && level_start.elapsed().as_secs_f64() >= lim);
+        let timed_out = req.max_seconds.is_some_and(|lim| {
+            lim.is_finite() && lim > 0.0 && level_start.elapsed().as_secs_f64() >= lim
+        });
         if plan.due(it) || run_it >= req.max_iterations || timed_out {
             let (e, fits, fit_err) = {
                 let s = lock_unpoisoned(solver);
@@ -1757,10 +1959,11 @@ fn cpu_solve_loop(
             };
             let pct = e / pot * 100.0;
             plan.measured(it, pct);
-            let mut st = app.status.lock().unwrap();
+            let mut st = lock_unpoisoned(&app.status);
             st.iteration = it;
             st.exploit_chips = e;
             st.exploit_pct = pct;
+            st.shown_pct = Some(pct);
             st.elapsed_secs = start.elapsed().as_secs_f64();
             st.history.push(HistoryPoint {
                 iteration: it,
@@ -1774,6 +1977,11 @@ fn cpu_solve_loop(
             {
                 drop(st);
                 let mut s = lock_unpoisoned(solver);
+                if s.locks_moved() || s.average_epoch != epoch {
+                    // a lock or the dial moved during this check: not in the
+                    // answer yet, so the solve is not over
+                    continue;
+                }
                 let readout = s.trust_readout().ok();
                 if finish_level(
                     &mut s,
@@ -1788,19 +1996,17 @@ fn cpu_solve_loop(
                     level_start = std::time::Instant::now();
                     continue;
                 }
-                let note = {
-                    let note = finish_fits(&mut s);
-                    s.ensure_symmetric();
-                    note
-                };
-                drop(s);
-                let mut st = app.status.lock().unwrap();
+                let note = finish_fits(&mut s);
+                s.ensure_symmetric();
+                // (the solver is held until it says so: the next lock finds a
+                // solve that is over)
+                let mut st = lock_unpoisoned(&app.status);
                 end_fits_status(&mut st, note);
                 st.state = "done".to_string();
                 break;
             }
         } else {
-            let mut st = app.status.lock().unwrap();
+            let mut st = lock_unpoisoned(&app.status);
             st.iteration = it;
             st.elapsed_secs = start.elapsed().as_secs_f64();
         }
@@ -1822,13 +2028,14 @@ fn cpu_solve_loop(
 #[cfg(feature = "gpu")]
 fn gpu_solve_loop(
     solver: &Arc<Mutex<Solver>>,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     lock_gen: &std::sync::atomic::AtomicU64,
     app: &Arc<AppState>,
     req: &SolveRequest,
-    base: u32,
+    base: &mut u32,
 ) -> Result<(), String> {
     use solver::gpu::GpuSolver;
+    let _card = card::take(stop, || {});
     let started = std::time::Instant::now();
     let budget = gpu_budget().0 * 1_000_000;
     let headstart = first_pass(solver, stop, app, req, budget, started);
@@ -1836,24 +2043,36 @@ fn gpu_solve_loop(
     if stop.load(Ordering::Relaxed) && app.discard_solve.load(Ordering::Relaxed) {
         // another spot takes its place: nobody will look at this one
         end_sweep(app);
-        app.status.lock().unwrap().state = "stopped".to_string();
+        lock_unpoisoned(&app.status).state = "stopped".to_string();
         return Ok(());
     }
-    let (mut gpu, pot, base) = {
-        let mut s = lock_unpoisoned(&solver);
+    let had_headstart = headstart.is_some();
+    let (mut gpu, pot, run_base) = {
+        let mut s = lock_unpoisoned(solver);
         // fits restart their node's average before the arenas are uploaded
         s.prepare_fits();
         // the normal layout whenever it fits; a tree too big for it is solved
         // in smaller numbers, or a part at a time, rather than sent to the
         // CPU (GpuSolver::new_auto)
-        let base = headstart.as_ref().map_or(base, |_| s.iteration);
-        let mut gpu = GpuSolver::new_auto_from(&s, budget, headstart)?;
+        let mut run_base = if had_headstart { s.iteration } else { *base };
+        let mut gpu = match GpuSolver::new_auto_from(&s, budget, headstart) {
+            Ok(g) => g,
+            Err(e) => {
+                if had_headstart && stop.load(Ordering::Relaxed) {
+                    // no round of the real game will follow the first pass:
+                    // that has no strategy to show
+                    s.reset_cold();
+                }
+                // (else the processor goes on from the first pass)
+                *base = s.iteration;
+                return Err(e);
+            }
+        };
         let pot = s.spot.tree.config.starting_pot;
-        let mut base = base;
         if s.iteration > solver::warm::WARM_CLOCK && s.locks_moved() {
             let pct = gpu.exploitability(&s)? / pot * 100.0;
             if restart_for_locks(&mut s, pct, req.target_exploit_pct) {
-                base = s.iteration;
+                run_base = s.iteration;
                 if gpu.groups().is_empty() {
                     gpu.update_locks(&s)?;
                 } else {
@@ -1864,23 +2083,26 @@ fn gpu_solve_loop(
                 }
             }
         }
-        (gpu, pot, base)
+        *base = run_base;
+        (gpu, pot, run_base)
     };
     if !gpu.groups().is_empty() || gpu.small_numbers().is_some() {
         println!("the tree does not fit the GPU as it is: {}", gpu.describe());
     }
     {
-        let mut st = app.status.lock().unwrap();
+        let mut st = lock_unpoisoned(&app.status);
         st.gpu = true;
         st.gpu_note = String::new();
     }
     println!("solving on GPU");
     // the time shown is the user's wait, so a first pass counts
     let start = started.unwrap_or_else(std::time::Instant::now);
-    let result = gpu_solve_inner(&mut gpu, solver, stop, lock_gen, app, req, base, pot, start);
+    let result = gpu_solve_inner(
+        &mut gpu, solver, stop, lock_gen, app, req, run_base, pot, start,
+    );
     if result.is_err() {
         // best-effort final sync — see the fallback guarantee above
-        let mut s = lock_unpoisoned(&solver);
+        let mut s = lock_unpoisoned(solver);
         let _ = gpu.sync_to_cpu(&mut s);
     }
     result
@@ -1906,7 +2128,13 @@ fn first_pass(
         let plan = Plan::of(&s, req.target_exploit_pct)?;
         (plan, FirstPass::new(&s, plan, budget).ok()?)
     };
-    app.status.lock().unwrap().gpu = true;
+    lock_unpoisoned(&app.status).gpu = true;
+    let reset_status = || {
+        let it = lock_unpoisoned(solver).iteration;
+        let mut st = lock_unpoisoned(&app.status);
+        st.gpu = false;
+        st.iteration = it;
+    };
     let mut rounds = 0;
     // STOP: go on with what it knows by now (`gpu_solve_inner` then plays one
     // round of the real game and measures that)
@@ -1914,14 +2142,29 @@ fn first_pass(
         match pass.round() {
             Ok(true) => rounds += 1,
             Ok(false) => break,
-            Err(_) => return None,
+            Err(_) => {
+                reset_status();
+                return None;
+            }
         }
-        let mut st = app.status.lock().unwrap();
+        let mut st = lock_unpoisoned(&app.status);
         st.iteration = plan.counts_as(rounds);
         st.elapsed_secs = started.elapsed().as_secs_f64();
     }
+    if rounds == 0 || app.discard_solve.load(Ordering::Relaxed) {
+        reset_status();
+        return None;
+    }
     let mut s = lock_unpoisoned(solver);
-    pass.hand_over(&mut s).ok()
+    match pass.hand_over(&mut s) {
+        Ok(ready) => Some(ready),
+        Err(_) => {
+            s.reset_cold();
+            drop(s);
+            reset_status();
+            None
+        }
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -1942,10 +2185,66 @@ fn gpu_solve_inner(
     let mut plan = CheckPlan::postflop(base, req.target_exploit_pct).every(base, req.check_every);
     let mut copies = CopyPace::new();
     loop {
-        // a warm start has no strategy to show before its first round
-        let bare = base == solver::warm::WARM_CLOCK && gpu.iteration == base;
-        if stop.load(Ordering::Relaxed) && !bare {
-            let mut s = lock_unpoisoned(&solver);
+        // locks that changed come before STOP: the accuracy on show for a
+        // stopped solve is that of the spot with them
+        let stopping = stop.load(Ordering::Relaxed);
+        let mut restarted = false;
+        let g = lock_gen.load(Ordering::Relaxed);
+        if g != seen_gen {
+            seen_gen = g;
+            let mut s = lock_unpoisoned(solver);
+            // keep the device's dual progress for fits that stay, then a fit
+            // added mid-solve restarts its node's average on both sides
+            gpu.download_fits(&mut s)?;
+            // (a solve that stops here keeps what it has learned: the next
+            // SOLVE restarts it, as on the processor)
+            let fresh = if stopping {
+                Vec::new()
+            } else {
+                s.prepare_fits()
+            };
+            let moved = s.locks_moved() && !stopping;
+            let grouped = !gpu.groups().is_empty();
+            if moved && !grouped {
+                // counted on the card: the copy here is of the last sync
+                s.restart_after_locks(gpu.iteration);
+            }
+            let prev_epoch = gpu.average_epoch();
+            if let Err(err) = gpu.update_locks(&s) {
+                // the last sync brings the card's old averages back: whatever
+                // restarted them here, a lock or a new trust level, has to
+                // restart them again on the processor
+                if moved || s.average_epoch != prev_epoch {
+                    s.mark_locks_moved();
+                }
+                return Err(err);
+            }
+            if moved && grouped {
+                s.accept_locks();
+            }
+            gpu.update_fits(&s, &fresh)?;
+            if gpu.average_epoch() != prev_epoch || gpu.iteration < base {
+                // a new trust level (POST /api/trust) or a lock restarted the
+                // averages: the budget and chart start again
+                base = gpu.iteration;
+                plan.restart(base);
+                copies = CopyPace::new();
+                level_start = std::time::Instant::now();
+                let mut st = lock_unpoisoned(&app.status);
+                st.history.clear();
+                st.shown_pct = None;
+                restarted = true;
+            } else if stopping {
+                // an accuracy measured in this very round is without the locks
+                let mut st = lock_unpoisoned(&app.status);
+                st.history.pop_if(|h| h.iteration == gpu.iteration);
+            }
+        }
+        // a warm start has no strategy to show before its first round, nor has
+        // a solve whose averages were just restarted
+        let bare = restarted || (base == solver::warm::WARM_CLOCK && gpu.iteration == base);
+        if stopping && !bare {
+            let mut s = lock_unpoisoned(solver);
             // the number shown for a stopped solve belongs to what it leaves
             // (best response on the device, as at every check)
             let last = if measure_at_stop(app, gpu.iteration) {
@@ -1959,7 +2258,7 @@ fn gpu_solve_inner(
             s.ensure_symmetric();
             drop(s);
             end_sweep(app);
-            let mut st = app.status.lock().unwrap();
+            let mut st = lock_unpoisoned(&app.status);
             if let Some((it, e)) = last {
                 record_last_measurement(&mut st, it, e, pot, start.elapsed().as_secs_f64());
             }
@@ -1967,45 +2266,24 @@ fn gpu_solve_inner(
             st.state = "stopped".to_string();
             return Ok(());
         }
-        let g = lock_gen.load(Ordering::Relaxed);
-        if g != seen_gen {
-            seen_gen = g;
-            let mut s = lock_unpoisoned(&solver);
-            // keep the device's dual progress for fits that stay, then a fit
-            // added mid-solve restarts its node's average on both sides
-            gpu.download_fits(&mut s)?;
-            let fresh = s.prepare_fits();
-            if s.locks_moved() {
-                if gpu.groups().is_empty() {
-                    // counted on the card: the copy here is of the last sync
-                    s.restart_after_locks(gpu.iteration);
-                }
-                s.accept_locks();
-            }
-            let prev_epoch = gpu.average_epoch();
-            gpu.update_locks(&s)?;
-            gpu.update_fits(&s, &fresh)?;
-            if gpu.average_epoch() != prev_epoch || gpu.iteration < base {
-                // a new trust level (POST /api/trust) or a lock restarted the
-                // averages: the budget and chart start again
-                base = gpu.iteration;
-                plan.restart(base);
-                level_start = std::time::Instant::now();
-                app.status.lock().unwrap().history.clear();
-            }
-        }
         gpu.iterate()?;
         let it = gpu.iteration;
         // per-run budget: cumulative counter, per-run termination (like the
         // CPU loop — RE-SOLVE must not exit after one iteration)
         let run_it = it.saturating_sub(base);
-        let timed_out = req
-            .max_seconds
-            .is_some_and(|lim| lim.is_finite() && lim > 0.0 && level_start.elapsed().as_secs_f64() >= lim);
+        let timed_out = req.max_seconds.is_some_and(|lim| {
+            lim.is_finite() && lim > 0.0 && level_start.elapsed().as_secs_f64() >= lim
+        });
         if plan.due(it) || run_it >= req.max_iterations || timed_out {
             let mut advanced = false;
             let (e, finished, fits, note) = {
-                let mut s = lock_unpoisoned(&solver);
+                let mut s = lock_unpoisoned(solver);
+                // locks or a trust level that changed meanwhile come first
+                if lock_gen.load(Ordering::Relaxed) != seen_gen
+                    || s.average_epoch != gpu.average_epoch()
+                {
+                    continue;
+                }
                 // best response runs on the GPU (~50ms); the full arena
                 // download is only paid now and then and when it ends
                 let e = gpu.exploitability(&s)?;
@@ -2037,7 +2315,10 @@ fn gpu_solve_inner(
                         run_it,
                         level_start.elapsed().as_secs_f64(),
                     ) {
-                        gpu.update_locks(&s)?;
+                        if let Err(err) = gpu.update_locks(&s) {
+                            s.mark_locks_moved(); // see above
+                            return Err(err);
+                        }
                         base = gpu.iteration;
                         plan.restart(base);
                         level_start = std::time::Instant::now();
@@ -2054,7 +2335,8 @@ fn gpu_solve_inner(
                 (e, finished, fits, note)
             };
             let pct = e / pot * 100.0;
-            let mut st = app.status.lock().unwrap();
+            copies.measured(pct);
+            let mut st = lock_unpoisoned(&app.status);
             st.iteration = it;
             st.exploit_chips = e;
             st.exploit_pct = pct;
@@ -2069,6 +2351,7 @@ fn gpu_solve_inner(
             st.fits = fits;
             end_fits_status(&mut st, note);
             if finished {
+                st.shown_pct = Some(pct);
                 st.state = "done".to_string();
                 return Ok(());
             }
@@ -2076,17 +2359,22 @@ fn gpu_solve_inner(
             if run_it % QUEUED_ROUNDS == 0 {
                 gpu.synchronize()?;
             }
-            if copies.due() {
+            let mut copied = false;
+            if copies.due_to_read() {
                 // FULL sync, not strategy-only: keeps mid-solve browsing
                 // fresh, and leaves a coherent regret+strategy checkpoint
                 // for the CPU fallback (a strategy-only sync would strand
                 // the CPU on fresh averages over stale regrets if the GPU
                 // dies)
                 gpu.synchronize()?;
-                let mut s = lock_unpoisoned(&solver);
+                let mut s = lock_unpoisoned(solver);
                 copies.copied(|| gpu.sync_to_cpu(&mut s))?;
+                copied = true;
             }
-            let mut st = app.status.lock().unwrap();
+            let mut st = lock_unpoisoned(&app.status);
+            if copied {
+                st.shown_pct = st.history.last().map(|h| h.exploit_pct);
+            }
             st.iteration = it;
             st.elapsed_secs = start.elapsed().as_secs_f64();
         }
@@ -2115,15 +2403,10 @@ async fn stop_solve(State(state): State<Arc<AppState>>) -> Json<serde_json::Valu
 /// first. Otherwise that worker ran on as an orphan, writing iteration and
 /// history into the NEW session's status, unstoppable until max_iterations.
 fn install_session(state: &Arc<AppState>, session: Session, status: StatusInfo) {
-    let mut guard = lock_unpoisoned(&state.session);
-    if let Some(old) = guard.as_mut() {
-        state.discard_solve.store(true, Ordering::Relaxed);
-        old.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = old.worker.take() {
-            let _ = handle.join();
-        }
-    }
+    let _ending = lock_unpoisoned(&state.ending);
+    let mut guard = without_solve(state);
     *guard = Some(session);
+    state.opened.fetch_add(1, Ordering::Relaxed);
     *lock_unpoisoned(&state.status) = status;
     state.session_gen.fetch_add(1, Ordering::SeqCst);
     // WHY's private copy belonged to the solve that is gone
@@ -2138,18 +2421,13 @@ pub(crate) fn install_session_if_gen(
     session: Session,
     status: StatusInfo,
 ) -> Result<(), u64> {
-    let mut guard = lock_unpoisoned(&state.session);
+    let _ending = lock_unpoisoned(&state.ending);
     let cur = state.session_gen.load(Ordering::SeqCst);
     if cur != expected_gen {
         return Err(cur);
     }
-    if let Some(old) = guard.as_mut() {
-        state.discard_solve.store(true, Ordering::Relaxed);
-        old.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = old.worker.take() {
-            let _ = handle.join();
-        }
-    }
+    let mut guard = without_solve(state);
+    state.opened.fetch_add(1, Ordering::Relaxed);
     *guard = Some(session);
     *lock_unpoisoned(&state.status) = status;
     state.session_gen.fetch_add(1, Ordering::SeqCst);
@@ -2157,34 +2435,53 @@ pub(crate) fn install_session_if_gen(
     Ok(())
 }
 
-/// Stop the running solve and wait for its end. With `drop_session` the
-/// session goes too: it is returned, to be dropped or learned from.
-fn stop_current(state: &Arc<AppState>, drop_session: bool) -> Option<Session> {
-    let mut guard = state.session.lock().unwrap();
-    if let Some(session) = guard.as_mut() {
-        if drop_session {
+/// The session with no solve in it, for a caller that holds `ending` and puts
+/// another one in its place. The session is free while this waits for a solve
+/// to end; one that begins in the meantime is ended too.
+fn without_solve(state: &AppState) -> std::sync::MutexGuard<'_, Option<Session>> {
+    loop {
+        let mut open = lock_unpoisoned(&state.session);
+        let worker = open.as_mut().and_then(|s| {
             state.discard_solve.store(true, Ordering::Relaxed);
-        }
-        session.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = session.worker.take() {
-            let _ = handle.join();
-        }
-        if drop_session {
-            state.session_gen.fetch_add(1, Ordering::SeqCst);
-            let old = guard.take();
-            let mut status = state.status.lock().unwrap();
-            *status = StatusInfo {
-                state: "idle".to_string(),
-                ..Default::default()
-            };
-            return old;
-        }
+            s.stop.store(true, Ordering::Relaxed);
+            s.worker.take()
+        });
+        let Some(worker) = worker else { return open };
+        drop(open);
+        let _ = worker.join();
     }
-    None
+}
+
+/// Stop the running solve and wait for its end; Browse can read the session
+/// meanwhile. With `drop_session` the session goes too: it is returned, to be
+/// dropped or learned from.
+fn stop_current(state: &Arc<AppState>, drop_session: bool) -> Option<Session> {
+    if drop_session {
+        // (for a solve that somebody else is stopping, too)
+        state.discard_solve.store(true, Ordering::Relaxed);
+    }
+    let _ending = lock_unpoisoned(&state.ending);
+    if !drop_session {
+        let worker = lock_unpoisoned(&state.session).as_mut().and_then(|s| {
+            s.stop.store(true, Ordering::Relaxed);
+            s.worker.take()
+        });
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+        return None;
+    }
+    let old = without_solve(state).take()?;
+    state.session_gen.fetch_add(1, Ordering::SeqCst);
+    *lock_unpoisoned(&state.status) = StatusInfo {
+        state: "idle".to_string(),
+        ..Default::default()
+    };
+    Some(old)
 }
 
 async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusInfo> {
-    Json(state.status.lock().unwrap().clone())
+    Json(lock_unpoisoned(&state.status).clone())
 }
 
 #[derive(Deserialize)]
@@ -2193,21 +2490,30 @@ struct NodeRequest {
     path: Vec<PathStep>,
 }
 
+/// A node as Browse shows it.
+#[derive(Serialize)]
+struct NodeReply {
+    #[serde(flatten)]
+    view: solver::query::NodeView,
+    /// PRACTICE can deal hands at this decision (`Solver::can_deal_at`).
+    drill: bool,
+    /// The solve it was read from, for the drill.
+    solve: String,
+}
+
 async fn get_node(
     State(state): State<Arc<AppState>>,
     Json(req): Json<NodeRequest>,
-) -> Result<Json<solver::query::NodeView>, ApiError> {
-    let solver = {
-        let guard = state.session.lock().unwrap();
-        guard
-            .as_ref()
-            .map(|s| s.solver.clone())
-            .ok_or_else(|| bad_request("no spot built yet"))?
-    };
+) -> Result<Json<NodeReply>, ApiError> {
+    let (solver, solve) = practice::named_solve(&state)?;
     let view = tokio::task::spawn_blocking(move || {
-        let mut s = lock_unpoisoned(&solver);
+        let mut s = browse_lock(&solver);
         s.ensure_symmetric();
-        s.node_view(&req.path)
+        Ok::<_, String>(NodeReply {
+            view: s.node_view(&req.path)?,
+            drill: s.can_deal_at(&req.path)?,
+            solve,
+        })
     })
     .await
     .map_err(|e| bad_request(e.to_string()))?
@@ -2223,8 +2529,25 @@ async fn get_node(
 fn preflop_equity() -> Arc<solver::preflop::equity::EquityTable> {
     static T: std::sync::OnceLock<Arc<solver::preflop::equity::EquityTable>> =
         std::sync::OnceLock::new();
-    T.get_or_init(|| Arc::new(solver::preflop::equity::EquityTable::standard()))
-        .clone()
+    T.get_or_init(|| {
+        #[cfg(test)]
+        {
+            let repo_exact = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../cache/preflop_eq169_exact.bin"
+            );
+            if std::path::Path::new(repo_exact).exists() {
+                Arc::new(solver::preflop::equity::EquityTable::load_or_build_exact(
+                    repo_exact,
+                ))
+            } else {
+                Arc::new(solver::preflop::equity::EquityTable::build(1000))
+            }
+        }
+        #[cfg(not(test))]
+        Arc::new(solver::preflop::equity::EquityTable::standard())
+    })
+    .clone()
 }
 
 /// Stop a running preflop solve AND reap its worker thread before the
@@ -2232,9 +2555,10 @@ fn preflop_equity() -> Arc<solver::preflop::equity::EquityTable> {
 /// current (possibly long) measuring pass, burning the shared rayon pool and
 /// holding its VRAM into the next session's build/solve. `halt` also skips
 /// the last accuracy check a plain STOP ends with.
-async fn pf_stop_and_join(state: &Arc<AppState>) -> Result<(), ApiError> {
+async fn pf_stop_and_join(state: &Arc<AppState>, expected: Option<&str>) -> Result<(), ApiError> {
     let old_worker = {
-        let mut guard = state.preflop.lock().unwrap();
+        let mut guard = lock_unpoisoned(&state.preflop);
+        pf_check_replace(&guard, expected)?;
         guard.as_mut().and_then(|s| {
             s.halt();
             s.worker.take()
@@ -2266,11 +2590,13 @@ async fn pf_stop_and_join(state: &Arc<AppState>) -> Result<(), ApiError> {
 async fn pf_install_session(
     state: &Arc<AppState>,
     session: PreflopSession,
+    expected: Option<&str>,
 ) -> Result<(), ApiError> {
     let mut session = Some(session);
     loop {
         let old_worker = {
-            let mut guard = state.preflop.lock().unwrap();
+            let mut guard = lock_unpoisoned(&state.preflop);
+            pf_check_replace(&guard, expected)?;
             let worker = guard.as_mut().and_then(|s| {
                 s.halt();
                 s.worker.take()
@@ -2296,6 +2622,7 @@ async fn pf_install_session(
 struct PfBuildOptions {
     #[serde(default)]
     multiway_model: Option<String>,
+    expected: Option<String>,
 }
 impl PfBuildOptions {
     fn model(&self) -> Result<&str, ApiError> {
@@ -2313,11 +2640,12 @@ async fn pf_build(
     Query(options): Query<PfBuildOptions>,
     Json(cfg): Json<solver::preflop::PreflopConfig>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    // Reject model selection before touching the old session or stop flag.
+    // Reject invalid model or config before touching the old session or stop flag.
     // JSON config is unchanged; saved-game load/RE-SOLVE never uses this option.
     let model = options.model()?.to_string();
+    solver::preflop::validate_config(&cfg).map_err(bad_request)?;
     // stop AND join a running preflop solve before replacing the session
-    pf_stop_and_join(&state).await?;
+    pf_stop_and_join(&state, options.expected.as_deref()).await?;
     let built = tokio::task::spawn_blocking(move || {
         let eq = preflop_equity();
         let mut built = solver::preflop::PreflopSolver::new(cfg, eq)?;
@@ -2343,6 +2671,7 @@ async fn pf_build(
         multiway_equity_model: multiway_equity_model.into(),
         ..Default::default()
     };
+    let lock_state = status.locks.clone();
     pf_install_session(
         &state,
         PreflopSession {
@@ -2352,10 +2681,12 @@ async fn pf_build(
             status: Arc::new(Mutex::new(status)),
             worker: None,
         },
+        options.expected.as_deref(),
     )
     .await?;
     Ok(Json(serde_json::json!({
         "nodes": nodes, "action_nodes": action_nodes, "arena_mb": arena_mb,
+        "lock_state": lock_state,
         "multiway_equity_model": multiway_equity_model, "icm": icm,
         "plan": size.plan()
     })))
@@ -2374,12 +2705,17 @@ async fn pf_estimate(
         );
         #[cfg(not(feature = "gpu"))]
         let gpu_need_mb = (0.0, f64::INFINITY);
-        Ok::<_, String>((est, gpu_need_mb))
+        // what a pot is worth in the side game, for the form to say
+        let side_gains = cfg
+            .side_game
+            .as_ref()
+            .and_then(|game| game.gains(cfg.positions.len()));
+        Ok::<_, String>((est, gpu_need_mb, side_gains))
     })
     .await
     .map_err(|e| bad_request(e.to_string()))?
     .map_err(bad_request)?;
-    let (est, (gpu_need_mb, gpu_large_mb)) = est;
+    let (est, (gpu_need_mb, gpu_large_mb), side_gains) = est;
     let arena_mb = est.arena_len as f64 * 8.0 / 1e6;
     let (limit_nodes, limit_mb) = (
         solver::preflop::limit_nodes(),
@@ -2395,12 +2731,14 @@ async fn pf_estimate(
         "limit_nodes": limit_nodes,
         "limit_arena_mb": limit_mb,
         "plan": pf_engine_plan(arena_mb, est.nodes as usize, gpu_need_mb, gpu_large_mb),
+        "side_gains": side_gains,
     })))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PfSolveRequest {
+    expected: Option<String>,
     #[serde(default = "pf_default_iterations")]
     iterations: u32,
     /// Measure the accuracy every so many rounds. Left out (the page does),
@@ -2443,7 +2781,7 @@ fn pf_publish_gpu_snapshot(
 ) -> Result<(), String> {
     download(s)?;
     s.iteration = iteration;
-    status.lock().unwrap().published_iteration = iteration;
+    lock_unpoisoned(status).published_iteration = iteration;
     Ok(())
 }
 
@@ -2455,6 +2793,22 @@ fn pf_measured_gaps(s: &mut solver::preflop::PreflopSolver) -> (Vec<f64>, Vec<f6
     let out = s.gaps_and_evs();
     s.leaf_measure_end();
     out
+}
+
+/// A preflop solve is about to go on after its point locks changed: restart
+/// it from its last answer, unless that still meets the target as it stands
+/// (`gap`) and there is next to nothing to relearn; a restart would cost it
+/// some 500 rounds. Returns what `PreflopSolver::restart_after_locks` does.
+fn pf_restart_for_locks(
+    s: &mut solver::preflop::PreflopSolver,
+    gap: f64,
+    target: f64,
+) -> Option<f32> {
+    if gap < target {
+        s.accept_locks();
+        return None;
+    }
+    s.restart_after_locks()
 }
 
 /// How a preflop solve ended.
@@ -2482,6 +2836,12 @@ fn pf_finish_preflop(
 ) {
     s.set_stop_flag(None);
     let mut st = lock_unpoisoned(status);
+    // The restart check may consume the solver's flag before the first
+    // round. Keep OLD SOLVE through that check and all running previews.
+    if end == PfEnd::Interrupted && st.locks.locks_moved {
+        s.defer_lock_check();
+    }
+    st.locks.locks_moved = s.locks_moved();
     if end == PfEnd::Interrupted {
         st.invalidate_accuracy(s.iteration);
         st.preview_note = "Snapshot may include an interrupted player sweep; accuracy has not been measured for this snapshot.".into();
@@ -2503,6 +2863,8 @@ fn pf_finish_preflop(
 
 #[derive(Clone, Serialize)]
 struct PfPublication {
+    #[serde(flatten)]
+    locks: PfLockState,
     multiway_model: String,
     published_iteration: u32,
     accuracy_iteration: Option<u32>,
@@ -2513,12 +2875,14 @@ struct PfPublication {
 impl PreflopStatus {
     fn publication(&self) -> PfPublication {
         PfPublication {
+            locks: self.locks.clone(),
             multiway_model: self.multiway_equity_model.clone(),
             published_iteration: self.published_iteration,
             accuracy_iteration: self.accuracy_iteration,
             gap_total: self.accuracy_iteration.map(|_| self.gap_total),
             target_gap: self.target_gap,
-            converged: self.stop_reason == "target_reached"
+            converged: !self.locks.locks_moved
+                && self.stop_reason == "target_reached"
                 && self.accuracy_iteration == Some(self.published_iteration),
         }
     }
@@ -2536,14 +2900,23 @@ impl PreflopStatus {
 
     /// Mirror the dial's engine state (hero, profiles and trust shape it).
     fn mirror_trust(&mut self, s: &solver::preflop::PreflopSolver) {
+        self.locks.locks_moved = s.locks_moved();
         self.trust = s.trust();
         self.trust_seats = s.trust_seats();
-        // profiles and the dial also change what a GPU solve needs
+        self.locks.rnr_active = self.trust.is_some() && !self.trust_seats.is_empty();
+        self.refresh_gpu_policy_size(s);
+    }
+
+    /// Recompute the policy-dependent part of the GPU memory estimate
+    /// (point locks, profiles, and the trust dial).
+    fn refresh_gpu_policy_size(&mut self, s: &solver::preflop::PreflopSolver) {
         #[cfg(feature = "gpu")]
         if let Some(size) = self.size.as_mut() {
             size.gpu_policy_mb = solver::preflop::gpu::policy_need_mb(s);
             size.gpu_large_policy_mb = solver::preflop::gpu::large_policy_need_mb(s);
         }
+        #[cfg(not(feature = "gpu"))]
+        let _ = s;
     }
 }
 #[derive(Serialize)]
@@ -2561,45 +2934,33 @@ type PfSessionHandles = (
 );
 
 fn pf_session(state: &AppState) -> Result<PfSessionHandles, ApiError> {
-    state
-        .preflop
-        .lock()
-        .unwrap()
+    lock_unpoisoned(&state.preflop)
         .as_ref()
         .map(|s| (s.solver.clone(), s.stop.clone(), s.status.clone()))
         .ok_or_else(|| bad_request("no preflop game built yet"))
 }
 
-/// Guard for solver mutations (table/hero/point locks): 409 while a preflop
-/// solve is RUNNING — a GPU solve snapshots the game at engine construction,
-/// so a mid-solve mutation would be silently ignored and then clobbered by
-/// the next checkpoint sync; a CPU solve would half-apply it mid-run.
-///
-/// Call with the SOLVER lock held (the worker's lock order is also
-/// solver → status): the check is then atomic with the mutation — the worker
-/// can't be mid-iteration, and a solve that flipped to "running" before we
-/// got the solver lock is seen. The worker leaves "running" only AFTER its
-/// final sync_to_cpu, right before exiting, so there is no spurious-409
-/// window during post-run bookkeeping (the frontend re-POSTs /hero as soon
-/// as status leaves "running").
+/// Read-only queries need an idle solver. Mutations reserve it with PfWrite
+/// before waiting, so a solve cannot start with the pre-edit stamp.
 fn pf_reject_if_running(status: &Mutex<PreflopStatus>) -> Result<(), ApiError> {
-    if status.lock().unwrap().state == "running" {
-        return Err((
-            StatusCode::CONFLICT,
-            "a solve is running — STOP it or let it finish before changing the table".to_string(),
-        ));
-    }
-    Ok(())
+    lock_unpoisoned(status).check_idle(None)
 }
 
 async fn pf_solve(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PfSolveRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    pf_solve_start(&state, req)?;
+    let app = state.clone();
+    let _ = tokio::task::spawn_blocking(move || app.share.stand_down()).await;
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+fn pf_solve_start(state: &Arc<AppState>, req: PfSolveRequest) -> Result<(), ApiError> {
     if !req.target_gap.is_finite() || req.target_gap < 0.0 {
         return Err(bad_request("target_gap must be finite and nonnegative"));
     }
-    let mut guard = state.preflop.lock().unwrap();
+    let mut guard = lock_unpoisoned(&state.preflop);
     let session = guard
         .as_mut()
         .ok_or_else(|| bad_request("no preflop game built yet"))?;
@@ -2612,18 +2973,19 @@ async fn pf_solve(
     {
         // check-and-set in ONE lock scope: a second POST while a solve runs
         // gets 409 instead of spawning a second thread over the same solver
-        let mut st = status.lock().unwrap();
+        let mut st = lock_unpoisoned(&status);
+        st.check_edit(req.expected.as_deref())?;
         if st.state == "running" {
             return Err((
                 StatusCode::CONFLICT,
                 "a preflop solve is already running".to_string(),
             ));
         }
-        state.share.stand_down();
         stop.store(false, Ordering::Relaxed);
         abandon.store(false, Ordering::Relaxed);
         st.plan = st.size.map(|size| size.plan());
         st.state = "running".into();
+        st.locks.revision += 1;
         st.stop_reason.clear();
         st.preview_note.clear();
         st.target_gap = Some(req.target_gap);
@@ -2635,6 +2997,7 @@ async fn pf_solve(
     if let Some(h) = session.worker.take() {
         let _ = h.join();
     }
+    let app = state.clone();
     let handle = std::thread::spawn(move || {
         // Unwind guard: like the postflop worker, state leaves "running"
         // only on the loop's normal exits — an uncaught panic would 409
@@ -2643,6 +3006,7 @@ async fn pf_solve(
         // instant too: even a panicked worker's last act is setting a
         // non-"running" state.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            app.share.stand_down();
             let max = req.iterations.max(1);
             let mut done = 0u32;
             // cooperative stop: the CPU traversal polls this at its fan-out
@@ -2666,6 +3030,20 @@ async fn pf_solve(
             // VRAM budget; anything else — including a mid-solve CUDA error —
             // falls back to the CPU + system RAM without losing progress.
             #[cfg(feature = "gpu")]
+            let _card = gpu_enabled().then(|| {
+                let waiting = std::cell::Cell::new(false);
+                let card = card::take(&stop, || {
+                    waiting.set(true);
+                    lock_unpoisoned(&status).phase = "waiting".into();
+                });
+                if waiting.get() {
+                    let mut st = lock_unpoisoned(&status);
+                    st.phase = "iterating".into();
+                    st.plan = st.size.map(|size| size.plan());
+                }
+                card
+            });
+            #[cfg(feature = "gpu")]
             // no card (or no CUDA runtime) is the processor's job, not an error
             let mut gpu: Option<solver::preflop::gpu::PreflopGpu> =
                 if gpu_enabled() && solver::gpu::vram_info_mb().is_some() {
@@ -2681,7 +3059,7 @@ async fn pf_solve(
                             // every sample, as the check below switches a running one.
                             // GTOPEN_FULL_SAMPLES=1 is for comparing against it.
                             let close = {
-                                let st = status.lock().unwrap();
+                                let st = lock_unpoisoned(&status);
                                 st.accuracy_iteration == Some(s.iteration)
                                     && st.gap_total < solver::preflop::gpu::ROTATE_ABOVE_GAP
                             };
@@ -2704,7 +3082,7 @@ async fn pf_solve(
                                     println!("preflop learning on every multiway sample: {why}")
                                 }
                             }
-                            let mut st = status.lock().unwrap();
+                            let mut st = lock_unpoisoned(&status);
                             st.gpu = true;
                             st.gpu_note = if selection.mode == "large_game" {
                                 "Large-game GPU mode".into()
@@ -2729,7 +3107,7 @@ async fn pf_solve(
                         }
                         Err(err) => {
                             println!("preflop gpu unavailable ({err}); solving on CPU");
-                            let mut st = status.lock().unwrap();
+                            let mut st = lock_unpoisoned(&status);
                             st.gpu = false;
                             // the plan's plain reason when it saw this coming
                             st.gpu_note = match st.size.map(|size| size.plan()) {
@@ -2762,12 +3140,20 @@ async fn pf_solve(
 
             // The solve's own round count plans the checks, so they fall on the
             // rounds Leafnet refreshes at, also when a stopped solve goes on.
-            let (start_round, mut plan) = {
+            let (mut start_round, mut plan) = {
                 let s = lock_unpoisoned(&solver);
                 let slow = s.leaf_terminals().is_some() && s.live_seats().iter().all(|l| *l);
                 let plan = CheckPlan::preflop(s.iteration, req.target_gap, slow)
                     .every(s.iteration, req.check_every);
                 (s.iteration, plan)
+            };
+            // The point locks changed: a check before the first round says
+            // whether the answer so far still holds (`pf_restart_for_locks`).
+            // A young solve never needs a restart. Its first completed
+            // iteration accepts the locks, so a STOP before it keeps them due.
+            let mut weigh_locks = {
+                let s = lock_unpoisoned(&solver);
+                s.locks_moved() && s.iteration > solver::warm::WARM_CLOCK
             };
 
             loop {
@@ -2806,7 +3192,7 @@ async fn pf_solve(
                                     "preflop gpu final sync failed ({err}); \
                                  CPU data is from the last checkpoint"
                                 );
-                                let mut st = status.lock().unwrap();
+                                let mut st = lock_unpoisoned(&status);
                                 st.gpu = false;
                                 st.gpu_note = format!(
                                     "GPU final sync failed: {err} — browse/save show \
@@ -2814,7 +3200,7 @@ async fn pf_solve(
                                 );
                                 s.iteration = st.published_iteration;
                             } else {
-                                status.lock().unwrap().published_iteration = s.iteration;
+                                lock_unpoisoned(&status).published_iteration = s.iteration;
                                 let _ = g.leaf_settle_on_gpu(&mut s, gpu_iteration);
                             }
                         } else {
@@ -2831,7 +3217,7 @@ async fn pf_solve(
                 let mut s = lock_unpoisoned(&solver);
                 // an accuracy check answers to `abandon` alone (see below)
                 s.set_stop_flag(Some(stop.clone()));
-                if !stopping {
+                if !stopping && !weigh_locks {
                     // false: the pass was cut short by STOP, some seats swept
                     #[cfg(feature = "gpu")]
                     let completed = {
@@ -2846,6 +3232,9 @@ async fn pf_solve(
                                 let result = g.try_iterate_counter(&mut gpu_iteration, Some(&stop));
                                 s = lock_unpoisoned(&solver);
                                 completed = matches!(result, Ok(true));
+                                if completed {
+                                    s.accept_locks();
+                                }
                                 match result {
                                     Err(err) => failed = Some(err),
                                     // learned realization: refresh the flop
@@ -2968,7 +3357,7 @@ async fn pf_solve(
                                 }
                             }
                             {
-                                let mut st = status.lock().unwrap();
+                                let mut st = lock_unpoisoned(&status);
                                 st.gpu = false;
                                 st.gpu_note =
                                     format!("GPU failed mid-solve: {err} — continuing on CPU");
@@ -3013,7 +3402,7 @@ async fn pf_solve(
                                 copies.fresh();
                                 true
                             } else if pf_preview_due(done, req.early_preview, &copies) {
-                                status.lock().unwrap().phase = "publishing".into();
+                                lock_unpoisoned(&status).phase = "publishing".into();
                                 match copies.copied(|| {
                                     pf_publish_gpu_snapshot(&mut s, &status, gpu_iteration, |s| {
                                         g.sync_to_cpu(s)?;
@@ -3025,7 +3414,7 @@ async fn pf_solve(
                                         true
                                     }
                                     Err(err) => {
-                                        status.lock().unwrap().preview_note = format!(
+                                        lock_unpoisoned(&status).preview_note = format!(
                                     "Early preview unavailable ({err}); keeping the previous snapshot.");
                                         false
                                     }
@@ -3038,7 +3427,7 @@ async fn pf_solve(
                         }; // CPU arenas already contain the completed pass.
                         #[cfg(not(feature = "gpu"))]
                         let published = true;
-                        let mut st = status.lock().unwrap();
+                        let mut st = lock_unpoisoned(&status);
                         st.iteration = iteration;
                         st.phase = "iterating".into();
                         if published {
@@ -3062,7 +3451,7 @@ async fn pf_solve(
                     // Announce accuracy work before it runs. GPU measurement leaves
                     // the published host snapshot available; CPU work holds it.
                     {
-                        let mut st = status.lock().unwrap();
+                        let mut st = lock_unpoisoned(&status);
                         st.iteration = iteration;
                         st.phase = if stopping { "final_check" } else { "measuring" }.into();
                     }
@@ -3206,7 +3595,7 @@ async fn pf_solve(
                                     );
                                 }
                             }
-                            let mut st = status.lock().unwrap();
+                            let mut st = lock_unpoisoned(&status);
                             st.gpu = false;
                             st.gpu_note = format!("GPU failed: {err} — continuing on CPU");
                             drop(st);
@@ -3244,7 +3633,7 @@ async fn pf_solve(
                     let iteration = s.iteration;
                     // Update the snapshot tag while holding the same solver lock as
                     // its arenas. Node/export cannot observe mixed generations.
-                    status.lock().unwrap().published_iteration = s.iteration;
+                    lock_unpoisoned(&status).published_iteration = s.iteration;
                     if abandon.load(Ordering::Relaxed) {
                         // the accuracy pass was cut short — its numbers are
                         // partial; the loop head ends the solve without them
@@ -3276,8 +3665,33 @@ async fn pf_solve(
                         }
                         copies.fresh();
                     }
+                    // (a STOP here leaves the question to the next solve)
+                    if weigh_locks && !stopping {
+                        weigh_locks = false;
+                        if let Some(keep) = pf_restart_for_locks(&mut s, total, req.target_gap) {
+                            start_round = s.iteration;
+                            plan.restart(start_round);
+                            lock_unpoisoned(&status).invalidate_accuracy(start_round);
+                            #[cfg(feature = "gpu")]
+                            if let Some(g) = gpu.as_mut() {
+                                gpu_iteration = start_round;
+                                // the check left host and card with the same averages
+                                gpu_synced_iter = Some(gpu_iteration);
+                                if let Err(err) = g.scale_averages(keep) {
+                                    println!("preflop gpu: restart after the locks failed ({err}); continuing on CPU");
+                                    gpu = None;
+                                    let mut st = lock_unpoisoned(&status);
+                                    st.gpu = false;
+                                    st.gpu_note = format!("GPU failed: {err} — continuing on CPU");
+                                }
+                            }
+                            #[cfg(not(feature = "gpu"))]
+                            let _ = keep;
+                        }
+                        continue;
+                    }
                     plan.measured(start_round + done, total);
-                    let mut st = status.lock().unwrap();
+                    let mut st = lock_unpoisoned(&status);
                     st.iteration = iteration;
                     st.phase = "iterating".into();
                     st.accuracy_iteration = Some(iteration);
@@ -3287,7 +3701,10 @@ async fn pf_solve(
                     st.evs = evs;
                     st.trust_readout = trust_readout;
                     if total < req.target_gap || done >= max || stopping {
-                        let (reason, end) = if total < req.target_gap {
+                        let (reason, end) = if stopping && done == 0 && st.locks.locks_moved {
+                            s.defer_lock_check();
+                            ("stopped", PfEnd::Stopped)
+                        } else if total < req.target_gap {
                             ("target_reached", PfEnd::Done)
                         } else if done >= max {
                             ("iteration_limit", PfEnd::Done)
@@ -3325,23 +3742,29 @@ async fn pf_solve(
         }
     });
     session.worker = Some(handle);
-    Ok(Json(serde_json::json!({"ok": true})))
+    Ok(())
 }
 
-async fn pf_stop(State(state): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, ApiError> {
-    let (_, stop, _) = pf_session(&state)?;
-    stop.store(true, Ordering::Relaxed);
+async fn pf_stop(
+    State(state): State<Arc<AppState>>,
+    Query(guard): Query<PfExpected>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // Check and signal the same run under the locks used by pf_solve_start.
+    let session = lock_unpoisoned(&state.preflop);
+    let game = session
+        .as_ref()
+        .ok_or_else(|| bad_request("no preflop game built yet"))?;
+    let st = lock_unpoisoned(&game.status);
+    st.check_edit(guard.expected.as_deref())?;
+    game.stop.store(true, Ordering::Relaxed);
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
 async fn pf_status(State(state): State<Arc<AppState>>) -> Json<PreflopStatus> {
-    let mut st = state
-        .preflop
-        .lock()
-        .unwrap()
+    let mut st = lock_unpoisoned(&state.preflop)
         .as_ref()
         .map(|s| {
-            let mut st = s.status.lock().unwrap().clone();
+            let mut st = lock_unpoisoned(&s.status).clone();
             st.stopping = st.state == "running" && s.stop.load(Ordering::Relaxed);
             st
         })
@@ -3354,6 +3777,7 @@ async fn pf_status(State(state): State<Arc<AppState>>) -> Json<PreflopStatus> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PfPathRequest {
     path: Vec<usize>,
 }
@@ -3372,6 +3796,7 @@ struct PfSeatModel {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PfTableRequest {
+    expected: Option<String>,
     seats: Vec<PfSeatModel>,
     /// Keep the learned strategy sums (evaluate a strategy solved against
     /// one table against another). Default false: a changed table resets.
@@ -3406,10 +3831,9 @@ async fn pf_table(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PfTableRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (solver, _, status) = pf_session(&state)?;
-    let overrides = tokio::task::spawn_blocking(move || {
-        let mut s = pf_solver_lock(&solver);
-        pf_reject_if_running(&status)?;
+    let write = PfWrite::begin(&state, req.expected.as_deref())?;
+    let out = tokio::task::spawn_blocking(move || {
+        let mut s = write.solver()?;
         let frozen = req.seats.iter().map(|x| x.frozen).collect();
         let profiles = req.seats.into_iter().map(|x| x.profile).collect();
         if req.keep_learned {
@@ -3418,18 +3842,19 @@ async fn pf_table(
             s.set_table(frozen, profiles).map_err(bad_request)?;
         }
         // mirror engine truth (set_table clears hero and may reset learning)
-        let mut st = status.lock().unwrap();
+        let mut st = lock_unpoisoned(&write.status);
         st.hero = s.hero;
         st.frozen = s.seat_frozen.clone();
         st.invalidate_accuracy(s.iteration);
+        st.locks.revision += 1;
         st.mirror_trust(&s);
-        Ok::<bool, ApiError>(s.has_overrides())
+        Ok::<_, ApiError>(serde_json::json!({
+            "ok": true, "overrides": s.has_overrides(), "hero": s.hero, "lock_state": st.locks,
+        }))
     })
     .await
     .map_err(|e| bad_request(e.to_string()))??;
-    Ok(Json(
-        serde_json::json!({"ok": true, "overrides": overrides}),
-    ))
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -3573,7 +3998,7 @@ async fn profile_locks(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (solver, lock_gen) = session_solver(&state)?;
     let (summary, history) = tokio::task::spawn_blocking(move || {
-        let mut s = lock_unpoisoned(&solver);
+        let mut s = browse_lock(&solver);
         let who = if req.player == 0 { "OOP" } else { "IP" };
         let label = match req.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
             Some(name) => format!("Profile locks · {who} = {name}"),
@@ -3602,7 +4027,7 @@ async fn profile_locks_clear(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (solver, lock_gen) = session_solver(&state)?;
     let (n, history) = tokio::task::spawn_blocking(move || {
-        let mut s = lock_unpoisoned(&solver);
+        let mut s = browse_lock(&solver);
         let n = s.record_lock_edit(|s| {
             Ok((s.clear_profile_locks(), "Clear profile locks".to_string()))
         })?;
@@ -3631,10 +4056,7 @@ async fn set_trust(
     State(state): State<Arc<AppState>>,
     Json(req): Json<TrustRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if state
-        .status
-        .lock()
-        .unwrap()
+    if lock_unpoisoned(&state.status)
         .trust_sweep
         .as_ref()
         .is_some_and(|w| w.running)
@@ -3646,7 +4068,7 @@ async fn set_trust(
     }
     let (solver, lock_gen) = session_solver(&state)?;
     let villain = tokio::task::spawn_blocking(move || {
-        let mut s = lock_unpoisoned(&solver);
+        let mut s = browse_lock(&solver);
         s.set_trust(req.trust)?;
         Ok::<_, String>(s.read_villain())
     })
@@ -3655,64 +4077,105 @@ async fn set_trust(
     .map_err(bad_request)?;
     // the GPU loop re-reads the dial with the locks
     lock_gen.fetch_add(1, Ordering::Relaxed);
-    let mut st = state.status.lock().unwrap();
+    let mut st = lock_unpoisoned(&state.status);
     st.trust = req.trust;
-    // the readout describes the old level until the next solve ends
+    // the readout describes the old level until the next solve ends, and so
+    // does the accuracy of what Browse reads until the next check
     st.trust_readout = None;
+    st.shown_pct = None;
     Ok(Json(
         serde_json::json!({"trust": req.trust, "villain": villain}),
     ))
 }
 
-/// Locks changed under the readout: it no longer describes the solve, and
-/// the last sweep curve no longer describes the read. (A plain solve keeps
-/// the curve: pick a level on it, then RE-SOLVE.)
+/// Locks changed under the readout: it no longer describes the solve, nor
+/// does the accuracy of what Browse reads, and the last sweep curve no longer
+/// describes the read. (A plain solve keeps the curve: pick a level on it,
+/// then RE-SOLVE.)
 fn clear_trust_readout(state: &AppState) {
-    let mut st = state.status.lock().unwrap();
+    let mut st = lock_unpoisoned(&state.status);
     st.trust_readout = None;
+    st.shown_pct = None;
     if st.trust_sweep.as_ref().is_some_and(|w| !w.running) {
         st.trust_sweep = None;
     }
 }
 
-fn pf_game_path(name: &str) -> Result<std::path::PathBuf, String> {
+// Each test state owns its saves. Tests that simulate a restart can share
+// the directory explicitly, and the last owner cleans it up.
+#[cfg(test)]
+#[derive(Debug)]
+struct PfTestDir(std::path::PathBuf);
+
+#[cfg(test)]
+impl PfTestDir {
+    fn new() -> Arc<Self> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("gtopen-pf-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Arc::new(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("cannot create test save directory: {e}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for PfTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl AppState {
+    fn pf_games_dir(&self) -> &std::path::Path {
+        #[cfg(not(test))]
+        {
+            std::path::Path::new("saves/preflop")
+        }
+        #[cfg(test)]
+        {
+            &self.pf_test_dir.get_or_init(PfTestDir::new).0
+        }
+    }
+}
+
+fn pf_game_path(dir: &std::path::Path, name: &str) -> Result<std::path::PathBuf, String> {
     let clean: String = name
         .chars()
         .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_')
         .collect();
-    if clean.trim().is_empty() {
+    let clean = clean.trim();
+    if clean.is_empty() {
         return Err("give the save a name".into());
     }
-    Ok(std::path::PathBuf::from("saves/preflop").join(format!("{}.gtop", clean.trim())))
+    named_file(dir, clean, "gtop")
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PfGameName {
     name: String,
+    expected: Option<String>,
 }
 
 async fn pf_save_game(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PfGameName>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (solver, _, status) = pf_session(&state)?;
-    if status.lock().unwrap().state == "running" {
-        return Err(bad_request("stop the solve first, then save"));
-    }
-    let path = pf_game_path(&req.name).map_err(bad_request)?;
-    std::fs::create_dir_all("saves/preflop").map_err(|e| bad_request(e.to_string()))?;
+    let write = PfWrite::begin(&state, req.expected.as_deref())?;
+    let path = pf_game_path(state.pf_games_dir(), &req.name).map_err(bad_request)?;
     let iteration = tokio::task::spawn_blocking(move || {
-        let s = pf_solver_lock(&solver);
-        if status.lock().unwrap().state == "running" {
-            return Err("stop the solve first, then save".to_string());
-        }
-        s.save_game(path.to_str().unwrap())?;
-        Ok::<u32, String>(s.iteration)
+        let s = write.solver()?;
+        std::fs::create_dir_all(state.pf_games_dir()).map_err(|e| bad_request(e.to_string()))?;
+        s.save_game(path.to_str().unwrap()).map_err(bad_request)?;
+        Ok::<u32, ApiError>(s.iteration)
     })
     .await
-    .map_err(|e| bad_request(e.to_string()))?
-    .map_err(bad_request)?;
+    .map_err(|e| bad_request(e.to_string()))??;
     Ok(Json(
         serde_json::json!({ "ok": true, "iteration": iteration }),
     ))
@@ -3722,19 +4185,24 @@ async fn pf_load_game(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PfGameName>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // Validate the name and file existence before stopping a running solve so
+    // a typo or missing save never kills active work.
+    let path = pf_game_path(state.pf_games_dir(), &req.name).map_err(bad_request)?;
+    still_there(&path, &req.name)?;
+    std::fs::File::open(&path).map_err(|e| bad_request(format!("{}: {e}", path.display())))?;
     // stop AND join a running preflop solve before replacing the session
-    pf_stop_and_join(&state).await?;
-    let path = pf_game_path(&req.name).map_err(bad_request)?;
+    pf_stop_and_join(&state, req.expected.as_deref()).await?;
     let loaded = tokio::task::spawn_blocking(move || {
         let loaded =
             solver::preflop::PreflopSolver::load_game(path.to_str().unwrap(), preflop_equity())?;
         let size = PfSize::of(&loaded);
-        Ok::<_, String>((loaded, size))
+        let locks = loaded.point_locks_view();
+        Ok::<_, String>((loaded, size, locks))
     })
     .await
     .map_err(|e| bad_request(e.to_string()))?
     .map_err(bad_request)?;
-    let (loaded, size) = loaded;
+    let (loaded, size, locks) = loaded;
     let seats: Vec<serde_json::Value> = (0..loaded.cfg.positions.len())
         .map(|i| {
             serde_json::json!({
@@ -3743,7 +4211,7 @@ async fn pf_load_game(
             })
         })
         .collect();
-    let out = serde_json::json!({
+    let mut out = serde_json::json!({
         "config": loaded.cfg,
         "multiway_equity_model": loaded.multiway_equity_model(),
         "icm": loaded.icm_summary(),
@@ -3751,10 +4219,13 @@ async fn pf_load_game(
         "action_nodes": loaded.nodes.iter().filter(|n| n.kind == 0).count(),
         "arena_mb": loaded.arena_mb(),
         "iteration": loaded.iteration,
+        "hero": loaded.hero,
+        "table_frozen": loaded.table_frozen(),
         "seats": seats,
+        "locks": locks,
         "plan": size.plan(),
     });
-    let status = PreflopStatus {
+    let mut status = PreflopStatus {
         size: Some(size),
         state: "stopped".into(),
         iteration: loaded.iteration,
@@ -3765,6 +4236,9 @@ async fn pf_load_game(
         multiway_equity_model: loaded.multiway_equity_model().into(),
         ..Default::default()
     };
+    status.mirror_trust(&loaded);
+    status.locks.lock_count = locks.len();
+    out["lock_state"] = serde_json::json!(status.locks);
     pf_install_session(
         &state,
         PreflopSession {
@@ -3774,6 +4248,7 @@ async fn pf_load_game(
             status: Arc::new(Mutex::new(status)),
             worker: None,
         },
+        req.expected.as_deref(),
     )
     .await?;
     Ok(Json(out))
@@ -3789,7 +4264,7 @@ async fn pf_session_info(
     let (solver, _, status) = pf_session(&state)?;
     let out = tokio::task::spawn_blocking(move || {
         let s = pf_solver_lock(&solver);
-        let st = status.lock().unwrap();
+        let st = lock_unpoisoned(&status);
         let seats: Vec<serde_json::Value> = (0..s.n)
             .map(|i| {
                 serde_json::json!({
@@ -3807,7 +4282,10 @@ async fn pf_session_info(
             "iteration": s.iteration,
             "publication": st.publication(),
             "seats": seats,
+            "locks": s.point_locks_view(),
+            "lock_state": st.locks,
             "hero": s.hero,
+            "table_frozen": s.table_frozen(),
             "frozen": s.seat_frozen,
             "realization_note": s.realization_note,
             "multiway_equity_model": s.multiway_equity_model(),
@@ -3820,9 +4298,9 @@ async fn pf_session_info(
     Ok(Json(out))
 }
 
-async fn pf_list_games() -> Json<serde_json::Value> {
+async fn pf_list_games(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let mut entries: Vec<(String, std::time::SystemTime)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir("saves/preflop") {
+    if let Ok(rd) = std::fs::read_dir(state.pf_games_dir()) {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) == Some("gtop") {
@@ -3917,20 +4395,52 @@ fn report_path(name: &str) -> Result<std::path::PathBuf, String> {
         .chars()
         .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_')
         .collect();
-    if clean.trim().is_empty() {
+    let clean = clean.trim();
+    if clean.is_empty() {
         return Err("give the report a name".into());
     }
-    Ok(std::path::PathBuf::from("saves/reports").join(format!("{}.json", clean.trim())))
+    named_file("saves/reports", clean, "json")
+}
+
+/// Whether two names are kept in one file. Windows and macOS take names that
+/// differ in upper and lower case only for the same one, so they are the same
+/// everywhere (the page's `fileKey`).
+fn same_report(a: &str, b: &str) -> bool {
+    let file = |name: &str| report_path(name).map(|p| p.to_string_lossy().to_lowercase());
+    matches!((file(a), file(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// A report's file as it was written; `None` when there is none to read.
+fn kept_report(path: &std::path::Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// Deletes the per-size reports of the size sweep kept at `path`, if it is
+/// one: they go with it, and when another report takes its place.
+fn delete_variants(path: &std::path::Path) {
+    let Some(v) = kept_report(path).filter(|v| v["kind"] == "sweep") else {
+        return;
+    };
+    for name in sweep::variant_names(&v) {
+        if let (Ok(p), Ok(dir)) = (report_path(&name), report_lines_dir(&name)) {
+            // (one the user has written over with a report of its own stays)
+            if kept_report(&p).is_some_and(|r| r["sweep_parent"] != v["name"]) {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(dir);
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// Per-player EV/EQ aggregates (weighted by reach x valid, the convention
 /// used everywhere else — per-hand EVs are normalized by the card-removal-
 /// adjusted opponent mass, so only the pair mass aggregates them back to a
-/// true range EV with EV_OOP + EV_IP = pot) + reach-weighted action
+/// true range EV) + reach-weighted action
 /// frequencies at a node.
 fn report_node_stats(
     view: &solver::query::NodeView,
-    pot: f64,
+    chip_ev: bool,
 ) -> (Vec<serde_json::Value>, Option<serde_json::Value>) {
     let mut players = Vec::new();
     for player in &view.players {
@@ -3948,7 +4458,7 @@ fn report_node_stats(
         } else {
             (0.0, 0.0)
         };
-        let eqr = if eq > 0.02 { ev / (pot * eq) } else { 0.0 };
+        let eqr = chip_ev.then(|| if eq > 0.02 { ev / (view.pot * eq) } else { 0.0 });
         players.push(serde_json::json!({"ev": ev, "eq": eq, "eqr": eqr}));
     }
     let strat = view.player.map(|actor| {
@@ -3982,7 +4492,9 @@ async fn report_run(
     Json(req): Json<ReportRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let flops = report_check(&req)?;
-    report_launch(state, req, flops)
+    tokio::task::spawn_blocking(move || report_launch(state, req, flops))
+        .await
+        .map_err(|e| bad_request(e.to_string()))?
 }
 
 /// Everything a report request must pass before it may run or wait in the
@@ -4049,21 +4561,25 @@ fn report_launch(
     flops: Vec<(String, u32)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let path = report_path(&req.name).map_err(bad_request)?;
-    if state.report.lock().unwrap().running {
-        return Err((StatusCode::CONFLICT, "a report is already running".into()));
-    }
     std::fs::create_dir_all("saves/reports").map_err(|e| bad_request(e.to_string()))?;
     if req.sweep.is_some() {
         return sweep::start(state, req, path, flops);
     }
     let lines_dir = report_lines_dir(&req.name).map_err(bad_request)?;
-    if state.report.lock().unwrap().running {
-        return Err((StatusCode::CONFLICT, "a report is already running".into()));
-    }
-    // a re-run must not inherit boards from an older run of the same name
-    let _ = std::fs::remove_dir_all(&lines_dir);
-    std::fs::create_dir_all(&lines_dir).map_err(|e| bad_request(e.to_string()))?;
     claim_report(&state, &req.name, flops.len())?;
+    // a re-run must not inherit boards from an older run of the same name,
+    // nor the per-size reports of a size sweep it is written over
+    delete_variants(&path);
+    let _ = std::fs::remove_dir_all(&lines_dir);
+    if let Err(e) = std::fs::create_dir_all(&lines_dir) {
+        {
+            let mut r = lock_unpoisoned(&state.report);
+            r.running = false;
+            r.variants.clear();
+        }
+        report_queue::start_next(&state);
+        return Err(bad_request(e.to_string()));
+    }
     let app = state.clone();
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
@@ -4120,7 +4636,7 @@ fn report_launch(
                 |i| board_set_up(&job, &flops[i].0, None),
                 |i, ready| {
                     {
-                        let mut r = app.report.lock().unwrap();
+                        let mut r = lock_unpoisoned(&app.report);
                         r.board = flops[i].0.clone();
                         r.seconds = t0.elapsed().as_secs_f64();
                     }
@@ -4149,12 +4665,12 @@ fn report_launch(
                     rows.push(row);
                     solved_flops.push(board.clone());
                     {
-                        let mut r = app.report.lock().unwrap();
+                        let mut r = lock_unpoisoned(&app.report);
                         r.done = rows.len();
                         r.seconds = t0.elapsed().as_secs_f64();
                     }
                     // a report that was open in the tab must not serve stale boards
-                    app.report_cache.lock().unwrap().clear();
+                    lock_unpoisoned(&app.report_cache).clear();
                     if rows.len().is_multiple_of(8) {
                         let _ = write_report(&path, &req, &rows, false);
                     }
@@ -4180,6 +4696,7 @@ fn report_launch(
         }));
         let mut r = lock_unpoisoned(&app.report);
         r.running = false;
+        r.variants.clear();
         r.seconds = t0.elapsed().as_secs_f64();
         match outcome {
             Ok((done, err)) => {
@@ -4236,7 +4753,16 @@ fn report_boards(req: &ReportRequest) -> Result<Vec<(String, u32)>, String> {
 /// POSTs can't both pass the running check and spawn two workers over the
 /// same status/file).
 fn claim_report(state: &AppState, name: &str, total: usize) -> Result<(), ApiError> {
-    let mut r = state.report.lock().unwrap();
+    claim_report_with_variants(state, name, total, Vec::new())
+}
+
+fn claim_report_with_variants(
+    state: &AppState,
+    name: &str,
+    total: usize,
+    variants: Vec<String>,
+) -> Result<(), ApiError> {
+    let mut r = lock_unpoisoned(&state.report);
     if r.running {
         return Err((StatusCode::CONFLICT, "a report is already running".into()));
     }
@@ -4259,6 +4785,7 @@ fn claim_report(state: &AppState, name: &str, total: usize) -> Result<(), ApiErr
         running: true,
         name: name.to_string(),
         total,
+        variants,
         ..Default::default()
     };
     drop(r);
@@ -4476,7 +5003,7 @@ fn board_play<'a>(
             #[cfg(feature = "gpu")]
             {
                 if gpu_enabled() {
-                    match card.go(&solver) {
+                    match card.go(&solver, gpu_budget().0.saturating_mul(1_000_000)) {
                         Ok(mut gpu) => {
                             let base = solver.iteration;
                             match gpu_run_loop(
@@ -4605,9 +5132,14 @@ fn board_play<'a>(
                             Ok(p2) => adapted_on_gpu = Some(p2),
                             Err(e) => {
                                 // Restore regrets if baseline only synced strat so
-                                // the CPU fallback starts from the exact baseline.
+                                // the CPU fallback starts from the exact baseline,
+                                // while preserving hero regrets cleared by
+                                // `restart_after_locks` (`kept.forgot`).
                                 if !baseline_need_regrets {
                                     let _ = gpu.sync_regrets(&mut solver);
+                                    if let Some(p) = solver.forgot_regrets() {
+                                        solver.regrets[p].clear();
+                                    }
                                 }
                                 drop(gpu);
                                 println!(
@@ -4709,7 +5241,7 @@ fn board_read(
     let t0 = std::time::Instant::now();
     solver.ensure_symmetric();
     let view = solver.node_view(&[]).map_err(BoardErr::Failed)?;
-    let pot = job.spot.starting_pot;
+    let chip_ev = solver.spot.tree.config.chip_ev();
     // SHARE SOLVES may give this flop's solve, as it is, to the pool (never
     // one against a villain: that is his play, not the solve of the spot)
     if let (Some(share), None) = (job.share, villain) {
@@ -4726,12 +5258,12 @@ fn board_read(
             },
         );
     }
-    let (players, root_strat) = report_node_stats(&view, pot);
+    let (players, root_strat) = report_node_stats(&view, chip_ev);
     // IP's response after a root check, when the root has one
     let mut vs_check = serde_json::Value::Null;
     if let Some(ci) = view.actions.iter().position(|a| a.kind == "check") {
         if let Ok(v2) = solver.node_view(&[solver::query::PathStep::Action { index: ci }]) {
-            let (_, st2) = report_node_stats(&v2, pot);
+            let (_, st2) = report_node_stats(&v2, chip_ev);
             if let Some(st2) = st2 {
                 vs_check = st2;
             }
@@ -4861,10 +5393,13 @@ fn board_why(
     };
     let from = copy.as_ref().unwrap_or(solver);
     let side = match &copy {
-        Some(c) => Some(
-            c.reasons_plan(path, Some(shown.base), Some(shown.target))
-                .map_err(BoardErr::Failed)?,
-        ),
+        Some(c) => {
+            let mut p = c
+                .reasons_plan(path, Some(shown.base), Some(shown.target))
+                .map_err(BoardErr::Failed)?;
+            p.mark_solved(true, true);
+            Some(p)
+        }
         None => None,
     };
     let plan = side.as_ref().unwrap_or(&shown);
@@ -4906,7 +5441,7 @@ const REPORT_CACHE_SIZE: usize = 2;
 /// Load (or reuse) a report's per-board line summaries.
 fn load_report_lines(state: &AppState, name: &str) -> Result<Arc<LoadedReport>, String> {
     {
-        let mut cache = state.report_cache.lock().unwrap();
+        let mut cache = lock_unpoisoned(&state.report_cache);
         if let Some(i) = cache.iter().position(|r| r.name == name) {
             let r = cache.remove(i);
             cache.push(r.clone());
@@ -4914,6 +5449,7 @@ fn load_report_lines(state: &AppState, name: &str) -> Result<Arc<LoadedReport>, 
         }
     }
     let path = report_path(name)?;
+    still_there(&path, name).map_err(|(_, gone)| gone)?;
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     if v.get("kind").and_then(|x| x.as_str()) == Some("sweep") {
@@ -4956,7 +5492,7 @@ fn load_report_lines(state: &AppState, name: &str) -> Result<Arc<LoadedReport>, 
         name: name.to_string(),
         flops,
     });
-    let mut cache = state.report_cache.lock().unwrap();
+    let mut cache = lock_unpoisoned(&state.report_cache);
     cache.retain(|r| r.name != name);
     if cache.len() >= REPORT_CACHE_SIZE {
         cache.remove(0);
@@ -5108,11 +5644,8 @@ impl CardStart {
     }
 
     #[cfg(feature = "gpu")]
-    fn go(self, solver: &Solver) -> Result<solver::gpu::GpuSolver, String> {
-        match self.ready {
-            Some(ready) => solver::gpu::GpuSolver::from_ready(solver, ready),
-            None => solver::gpu::GpuSolver::new(solver),
-        }
+    fn go(self, solver: &Solver, budget_bytes: u64) -> Result<solver::gpu::GpuSolver, String> {
+        solver::gpu::GpuSolver::new_auto_from(solver, budget_bytes, self.ready)
     }
 }
 
@@ -5295,17 +5828,19 @@ fn gpu_solve_with_sync(
     let base = solver.iteration;
     // Both fresh and profile-adaptation solves can run on the GPU. New
     // devices upload the current arenas and locks, preserving the baseline.
-    let mut gpu = match card.go(solver) {
+    let mut gpu = match card.go(solver, gpu_budget().0.saturating_mul(1_000_000)) {
         Ok(gpu) => gpu,
         Err(e) => return GpuRun::Failed(format!("it does not fit the card: {e}")),
     };
     match gpu_run_loop(&mut gpu, solver, base, max_iterations, target, stop, seen) {
-        GpuRun::Done(it, pct) | GpuRun::TimedOut(it, pct) => match gpu_sync_solver(&mut gpu, solver, sync_regrets) {
-            Ok(_) => GpuRun::Done(it, pct),
-            Err(e) => GpuRun::Failed(format!(
-                "the result could not be read back from the card: {e}"
-            )),
-        },
+        GpuRun::Done(it, pct) | GpuRun::TimedOut(it, pct) => {
+            match gpu_sync_solver(&mut gpu, solver, sync_regrets) {
+                Ok(_) => GpuRun::Done(it, pct),
+                Err(e) => GpuRun::Failed(format!(
+                    "the result could not be read back from the card: {e}"
+                )),
+            }
+        }
         GpuRun::Stopped(it) => {
             let _ = gpu_sync_solver(&mut gpu, solver, sync_regrets);
             GpuRun::Stopped(it)
@@ -5422,7 +5957,9 @@ fn report_solve_inner(
             sync_regrets,
             card,
         ) {
-            GpuRun::Done(iterations, pct) | GpuRun::TimedOut(iterations, pct) => return (iterations, pct, "gpu"),
+            GpuRun::Done(iterations, pct) | GpuRun::TimedOut(iterations, pct) => {
+                return (iterations, pct, "gpu")
+            }
             GpuRun::Stopped(iterations) => return (iterations, -1.0, "gpu"),
             // LOUD fallback: a report silently crawling on CPU because the
             // trees don't fit VRAM is the worst way to lose an afternoon
@@ -5534,13 +6071,22 @@ fn mark_report_failed(path: &std::path::Path, error: &str) {
 }
 
 async fn report_status(State(state): State<Arc<AppState>>) -> Json<ReportStatus> {
-    let mut status = state.report.lock().unwrap().clone();
+    let mut status = lock_unpoisoned(&state.report).clone();
     status.queue = state.report_queue.entries();
     Json(status)
 }
 
-async fn report_stop_run(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    state.report_stop.store(true, Ordering::Relaxed);
+/// STOP names the report it stands beside: when that one has just ended, the
+/// next of the queue is running and is not to be stopped for it. Without a
+/// name (an older page, a script) it is the running one.
+async fn report_stop_run(
+    State(state): State<Arc<AppState>>,
+    report: Result<Json<ReportName>, axum::extract::rejection::JsonRejection>,
+) -> Json<serde_json::Value> {
+    let run = lock_unpoisoned(&state.report);
+    if report.map_or(true, |Json(report)| same_report(&report.name, &run.name)) {
+        state.report_stop.store(true, Ordering::Relaxed);
+    }
     Json(serde_json::json!({"ok": true}))
 }
 
@@ -5832,32 +6378,39 @@ struct ReportName {
 
 async fn report_get(Json(req): Json<ReportName>) -> Result<Json<serde_json::Value>, ApiError> {
     let path = report_path(&req.name).map_err(bad_request)?;
+    still_there(&path, &req.name)?;
     let text = std::fs::read_to_string(&path).map_err(|e| bad_request(e.to_string()))?;
     Ok(Json(
         serde_json::from_str(&text).map_err(|e| bad_request(e.to_string()))?,
     ))
 }
 
-async fn report_delete(Json(req): Json<ReportName>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn report_delete(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ReportName>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let path = report_path(&req.name).map_err(bad_request)?;
-    // a size sweep owns its per-size variant reports
-    if let Some(v) = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-    {
-        if v.get("kind").and_then(|k| k.as_str()) == Some("sweep") {
-            for name in sweep::variant_names(&v) {
-                if let (Ok(p), Ok(dir)) = (report_path(&name), report_lines_dir(&name)) {
-                    let _ = std::fs::remove_dir_all(dir);
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
+    // the run that writes a report needs its folder to the end, and a size
+    // sweep those of its sizes too: without one it would stop with an error
+    let kept = kept_report(&path);
+    let parent = kept.as_ref().and_then(|v| v["sweep_parent"].as_str());
+    let written = {
+        let run = lock_unpoisoned(&state.report);
+        run.running && (run.writes(&req.name) || parent.is_some_and(|p| run.writes(p)))
+    };
+    if written {
+        return Err((
+            StatusCode::CONFLICT,
+            "this report is still running: stop it before you delete it".into(),
+        ));
     }
+    delete_variants(&path);
     if let Ok(dir) = report_lines_dir(&req.name) {
         let _ = std::fs::remove_dir_all(dir);
     }
-    std::fs::remove_file(&path).map_err(|e| bad_request(e.to_string()))?;
+    delete_file(&path)?;
+    // a deleted report, or one of a size of it, is not to be opened from memory
+    lock_unpoisoned(&state.report_cache).clear();
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
@@ -5965,6 +6518,7 @@ async fn pf_archetypes() -> Json<serde_json::Value> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PfHeroRequest {
+    expected: Option<String>,
     seat: Option<usize>,
 }
 
@@ -5972,26 +6526,34 @@ async fn pf_hero(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PfHeroRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (solver, _, status) = pf_session(&state)?;
-    tokio::task::spawn_blocking(move || {
-        let mut s = pf_solver_lock(&solver);
-        pf_reject_if_running(&status)?;
+    let write = PfWrite::begin(&state, req.expected.as_deref())?;
+    let locks = tokio::task::spawn_blocking(move || {
+        let mut s = write.solver()?;
+        let back_to_table = s.hero.is_some() && req.seat.is_none();
         s.set_hero(req.seat).map_err(bad_request)?;
+        // learned realization: the table's play is back, but the flop
+        // corrections are still the ones the hero's solve ended with
+        if back_to_table {
+            s.leaf_settle(true);
+        }
         // mirror engine truth (hero mode rewrites the frozen mask)
-        let mut st = status.lock().unwrap();
+        let mut st = lock_unpoisoned(&write.status);
         st.hero = s.hero;
         st.frozen = s.seat_frozen.clone();
         st.invalidate_accuracy(s.iteration);
+        st.locks.revision += 1;
         st.mirror_trust(&s);
-        Ok::<(), ApiError>(())
+        Ok::<_, ApiError>(st.locks.clone())
     })
     .await
     .map_err(|e| bad_request(e.to_string()))??;
-    Ok(Json(serde_json::json!({"ok": true})))
+    Ok(Json(serde_json::json!({"ok": true, "lock_state": locks})))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PfTrustRequest {
+    expected: Option<String>,
     /// 0..1, or null to unset the dial (plain hero mode).
     trust: Option<f32>,
 }
@@ -6003,21 +6565,22 @@ async fn pf_trust(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PfTrustRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (solver, _, status) = pf_session(&state)?;
+    let write = PfWrite::begin(&state, req.expected.as_deref())?;
     let out = tokio::task::spawn_blocking(move || {
-        let mut s = pf_solver_lock(&solver);
-        pf_reject_if_running(&status)?;
-        let before = s.trust().unwrap_or(1.0);
+        let mut s = write.solver()?;
+        let before = s.trust();
         s.set_trust(req.trust).map_err(bad_request)?;
-        let mut st = status.lock().unwrap();
-        // a new level restarts the hero's average (iteration 0)
-        if s.trust().unwrap_or(1.0) != before {
+        let mut st = lock_unpoisoned(&write.status);
+        // Even None <-> 100% changes which seats learn and contribute to
+        // the gap, though the hero's average and iteration survive it.
+        if s.trust() != before {
             st.invalidate_accuracy(s.iteration);
+            st.locks.revision += 1;
         }
         st.trust_readout = None;
         st.mirror_trust(&s);
         Ok::<_, ApiError>(serde_json::json!({
-            "ok": true, "trust": s.trust(), "seats": s.trust_seats(), "hero": s.hero,
+            "ok": true, "trust": s.trust(), "seats": s.trust_seats(), "hero": s.hero, "lock_state": st.locks,
         }))
     })
     .await
@@ -6025,29 +6588,38 @@ async fn pf_trust(
     Ok(Json(out))
 }
 
+/// Writes one of the user's files. The one it replaces stays until the new one
+/// is there whole: on a full disk it would be lost otherwise.
+fn replace_file(path: &std::path::Path, v: &serde_json::Value) -> Result<(), ApiError> {
+    let text = serde_json::to_string_pretty(v).map_err(|e| bad_request(e.to_string()))?;
+    hands::write_whole(path, &text).map_err(bad_request)
+}
+
+/// The files of a folder of such ones (a write that a crash ended leaves
+/// another beside them).
+fn json_files(dir: &str) -> impl Iterator<Item = std::path::PathBuf> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+}
+
 fn profile_path(name: &str) -> Result<std::path::PathBuf, String> {
     let clean: String = name
         .chars()
         .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_')
         .collect();
-    if clean.trim().is_empty() {
+    let clean = clean.trim();
+    if clean.is_empty() {
         return Err("profile needs a name".into());
     }
-    Ok(std::path::PathBuf::from("saves/profiles").join(format!("{}.json", clean.trim())))
+    named_file("saves/profiles", clean, "json")
 }
 
 async fn pf_profiles_list() -> Json<serde_json::Value> {
-    let mut names: Vec<String> = std::fs::read_dir("saves/profiles")
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| {
-                    e.path()
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut names: Vec<String> = json_files("saves/profiles")
+        .filter_map(|p| Some(p.file_stem()?.to_string_lossy().to_string()))
+        .collect();
     names.sort();
     Json(serde_json::json!(names))
 }
@@ -6068,11 +6640,7 @@ async fn pf_profile_save(
     serde_json::from_value::<solver::preflop::SeatProfile>(req.profile.clone())
         .map_err(|e| bad_request(format!("not a valid profile: {e}")))?;
     std::fs::create_dir_all("saves/profiles").map_err(|e| bad_request(e.to_string()))?;
-    std::fs::write(
-        &path,
-        serde_json::to_vec_pretty(&req.profile).map_err(|e| bad_request(e.to_string()))?,
-    )
-    .map_err(|e| bad_request(e.to_string()))?;
+    replace_file(&path, &req.profile)?;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
@@ -6085,6 +6653,7 @@ async fn pf_profile_get(
     Json(req): Json<PfProfileGet>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let path = profile_path(&req.name).map_err(bad_request)?;
+    still_there(&path, &req.name)?;
     let bytes = std::fs::read(&path).map_err(|e| bad_request(e.to_string()))?;
     let v: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| bad_request(e.to_string()))?;
@@ -6109,24 +6678,18 @@ fn scenario_path(name: &str) -> Result<std::path::PathBuf, String> {
         })
         .filter(|c| c.is_alphanumeric() || " -_.,:%$+()".contains(*c))
         .collect();
-    if clean.trim().is_empty() {
+    let clean = clean.trim();
+    if clean.is_empty() {
         return Err("scenario needs a name".into());
     }
-    Ok(std::path::PathBuf::from("saves/scenarios").join(format!("{}.json", clean.trim())))
+    named_file("saves/scenarios", clean, "json")
 }
 
 /// Every saved scenario, name + the field values the lab form holds.
 async fn pf_scenarios_list() -> Json<serde_json::Value> {
-    let mut out: Vec<serde_json::Value> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir("saves/scenarios") {
-        for e in rd.flatten() {
-            if let Ok(text) = std::fs::read_to_string(e.path()) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    out.push(v);
-                }
-            }
-        }
-    }
+    let mut out: Vec<serde_json::Value> = json_files("saves/scenarios")
+        .filter_map(|p| hands::read_json(&p))
+        .collect();
     out.sort_by(|a, b| {
         a.get("name")
             .and_then(|x| x.as_str())
@@ -6158,11 +6721,7 @@ async fn pf_scenario_save(
     let mut v = req.scenario;
     v["name"] = serde_json::Value::String(req.name.trim().to_string());
     std::fs::create_dir_all("saves/scenarios").map_err(|e| bad_request(e.to_string()))?;
-    std::fs::write(
-        &path,
-        serde_json::to_vec_pretty(&v).map_err(|e| bad_request(e.to_string()))?,
-    )
-    .map_err(|e| bad_request(e.to_string()))?;
+    replace_file(&path, &v)?;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
@@ -6175,52 +6734,8 @@ async fn pf_scenario_delete(
     Json(req): Json<PfScenarioName>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let path = scenario_path(&req.name).map_err(bad_request)?;
-    std::fs::remove_file(&path).map_err(|e| bad_request(e.to_string()))?;
+    delete_file(&path)?;
     Ok(Json(serde_json::json!({"ok": true})))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PfPointLockRequest {
-    path: Vec<usize>,
-    #[serde(default)]
-    policy: Option<solver::preflop::BucketPolicy>,
-}
-
-async fn pf_lock(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<PfPointLockRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let (solver, _, status) = pf_session(&state)?;
-    tokio::task::spawn_blocking(move || {
-        let mut s = pf_solver_lock(&solver);
-        pf_reject_if_running(&status)?;
-        s.lock_point(&req.path, req.policy).map_err(bad_request)?;
-        status.lock().unwrap().invalidate_accuracy(s.iteration);
-        Ok::<(), ApiError>(())
-    })
-    .await
-    .map_err(|e| bad_request(e.to_string()))??;
-    Ok(Json(serde_json::json!({"ok": true})))
-}
-
-async fn pf_unlock(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<PfPathRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let (solver, _, status) = pf_session(&state)?;
-    let removed = tokio::task::spawn_blocking(move || {
-        let mut s = pf_solver_lock(&solver);
-        pf_reject_if_running(&status)?;
-        let removed = s.unlock_point(&req.path).map_err(bad_request)?;
-        if removed {
-            status.lock().unwrap().invalidate_accuracy(s.iteration);
-        }
-        Ok::<_, ApiError>(removed)
-    })
-    .await
-    .map_err(|e| bad_request(e.to_string()))??;
-    Ok(Json(serde_json::json!({"ok": true, "removed": removed})))
 }
 
 async fn pf_node(
@@ -6235,8 +6750,9 @@ async fn pf_node(
             result.strategy_note = Some(note);
             result.strategy = None;
             result.exportable = false;
+            result.exportable3 = false;
         }
-        let publication = status.lock().unwrap().publication();
+        let publication = lock_unpoisoned(&status).publication();
         Ok::<_, String>(PfPublished {
             result,
             publication,
@@ -6286,7 +6802,7 @@ async fn pf_export(
         // with SHARE SOLVES on, remember what the Lab handed over: only a
         // spot built from it, untouched, is ever shared
         share::note_export(&app.share, &s, &req.path);
-        let publication = status.lock().unwrap().publication();
+        let publication = lock_unpoisoned(&status).publication();
         Ok(PfPublished {
             result,
             publication,
@@ -6305,8 +6821,12 @@ async fn pf_export3(
     let (solver, _, status) = pf_session(&state)?;
     let out = tokio::task::spawn_blocking(move || {
         let s = pf_solver_lock(&solver);
+        let view = s.node_view(&req.path)?;
+        if let Some(note) = view.history.iter().find_map(|h| h.strategy_note.clone()) {
+            return Err(note);
+        }
         let result = s.export_spot_3way(&req.path)?;
-        let publication = status.lock().unwrap().publication();
+        let publication = lock_unpoisoned(&status).publication();
         Ok::<_, String>(PfPublished {
             result,
             publication,
@@ -6331,14 +6851,14 @@ async fn exploit_view(
     Json(req): Json<ExploitRequest>,
 ) -> Result<Json<solver::query::ExploitView>, ApiError> {
     let solver = {
-        let guard = state.session.lock().unwrap();
+        let guard = lock_unpoisoned(&state.session);
         guard
             .as_ref()
             .map(|s| s.solver.clone())
             .ok_or_else(|| bad_request("no spot built yet"))?
     };
     let view = tokio::task::spawn_blocking(move || {
-        let s = lock_unpoisoned(&solver);
+        let s = browse_lock(&solver);
         s.exploit_view(&req.path, req.exploiter as usize)
     })
     .await
@@ -6370,7 +6890,7 @@ struct LockRequest {
 fn session_solver(
     state: &AppState,
 ) -> Result<(Arc<Mutex<Solver>>, Arc<std::sync::atomic::AtomicU64>), ApiError> {
-    let guard = state.session.lock().unwrap();
+    let guard = lock_unpoisoned(&state.session);
     guard
         .as_ref()
         .map(|s| (s.solver.clone(), s.lock_gen.clone()))
@@ -6403,7 +6923,7 @@ async fn lock_node(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (solver, lock_gen) = session_solver(&state)?;
     let (frozen, history) = tokio::task::spawn_blocking(move || {
-        let mut s = lock_unpoisoned(&solver);
+        let mut s = browse_lock(&solver);
         let at = if req.label.is_empty() {
             s.path_description(&req.path)?
         } else {
@@ -6456,7 +6976,7 @@ async fn start_fit(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (solver, lock_gen) = session_solver(&state)?;
     let (frozen, fits, history) = tokio::task::spawn_blocking(move || {
-        let mut s = lock_unpoisoned(&solver);
+        let mut s = browse_lock(&solver);
         let at = if req.label.is_empty() {
             s.path_description(&req.path)?
         } else {
@@ -6485,7 +7005,7 @@ async fn start_fit(
     .map_err(|e| bad_request(e.to_string()))?
     .map_err(bad_request)?;
     lock_gen.fetch_add(1, Ordering::Relaxed);
-    state.status.lock().unwrap().fits = fits.clone();
+    lock_unpoisoned(&state.status).fits = fits.clone();
     Ok(Json(
         serde_json::json!({"ok": true, "frozen": frozen, "fits": fits, "history": history}),
     ))
@@ -6505,7 +7025,7 @@ async fn cancel_fit(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (solver, lock_gen) = session_solver(&state)?;
     let (removed, fits) = tokio::task::spawn_blocking(move || {
-        let mut s = lock_unpoisoned(&solver);
+        let mut s = browse_lock(&solver);
         let removed = match &req.path {
             Some(p) => s.remove_fit(p)? as usize,
             None => s.clear_fits(),
@@ -6516,7 +7036,7 @@ async fn cancel_fit(
     .map_err(|e| bad_request(e.to_string()))?
     .map_err(bad_request)?;
     lock_gen.fetch_add(1, Ordering::Relaxed);
-    state.status.lock().unwrap().fits = fits.clone();
+    lock_unpoisoned(&state.status).fits = fits.clone();
     Ok(Json(
         serde_json::json!({"ok": true, "removed": removed, "fits": fits}),
     ))
@@ -6526,7 +7046,7 @@ async fn list_fits(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<solver::fit::FitView>>, ApiError> {
     let (solver, _) = session_solver(&state)?;
-    let fits = tokio::task::spawn_blocking(move || lock_unpoisoned(&solver).fits_view())
+    let fits = tokio::task::spawn_blocking(move || browse_lock(&solver).fits_view())
         .await
         .map_err(|e| bad_request(e.to_string()))?;
     Ok(Json(fits))
@@ -6538,7 +7058,7 @@ async fn unlock_node(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (solver, lock_gen) = session_solver(&state)?;
     let (removed, history) = tokio::task::spawn_blocking(move || {
-        let mut s = lock_unpoisoned(&solver);
+        let mut s = browse_lock(&solver);
         let label = format!("Unlock · {}", s.path_description(&req.path)?);
         let removed = s.record_lock_edit(|s| Ok((s.unlock_node(&req.path)?, label)))?;
         Ok::<_, String>((removed, s.lock_history()))
@@ -6557,7 +7077,7 @@ async fn lock_history(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<solver::LockHistoryView>, ApiError> {
     let (solver, _) = session_solver(&state)?;
-    let view = tokio::task::spawn_blocking(move || lock_unpoisoned(&solver).lock_history())
+    let view = tokio::task::spawn_blocking(move || browse_lock(&solver).lock_history())
         .await
         .map_err(|e| bad_request(e.to_string()))?;
     Ok(Json(view))
@@ -6571,7 +7091,7 @@ async fn lock_history_step(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (solver, lock_gen) = session_solver(&state)?;
     let (label, history) = tokio::task::spawn_blocking(move || {
-        let mut s = lock_unpoisoned(&solver);
+        let mut s = browse_lock(&solver);
         let label = if undo {
             s.undo_lock_edit()
         } else {
@@ -6612,7 +7132,7 @@ async fn list_locks_detail(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<solver::LocksView>, ApiError> {
     let (solver, _) = session_solver(&state)?;
-    let view = tokio::task::spawn_blocking(move || lock_unpoisoned(&solver).locks_view())
+    let view = tokio::task::spawn_blocking(move || browse_lock(&solver).locks_view())
         .await
         .map_err(|e| bad_request(e.to_string()))?;
     Ok(Json(view))
@@ -6624,7 +7144,7 @@ async fn clear_locks(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (solver, lock_gen) = session_solver(&state)?;
     let (removed, fits, history) = tokio::task::spawn_blocking(move || {
-        let mut s = lock_unpoisoned(&solver);
+        let mut s = browse_lock(&solver);
         let removed =
             s.record_lock_edit(|s| Ok((s.clear_all_locks(), "Clear all locks".to_string())))?;
         Ok::<_, String>((removed, s.fits_view(), s.lock_history()))
@@ -6633,7 +7153,7 @@ async fn clear_locks(
     .map_err(|e| bad_request(e.to_string()))?
     .map_err(bad_request)?;
     lock_gen.fetch_add(1, Ordering::Relaxed);
-    state.status.lock().unwrap().fits = fits;
+    lock_unpoisoned(&state.status).fits = fits;
     clear_trust_readout(&state);
     Ok(Json(
         serde_json::json!({"ok": true, "removed": removed, "history": history}),
@@ -6642,14 +7162,14 @@ async fn clear_locks(
 
 async fn list_locks(State(state): State<Arc<AppState>>) -> Result<Json<Vec<String>>, ApiError> {
     let solver = {
-        let guard = state.session.lock().unwrap();
+        let guard = lock_unpoisoned(&state.session);
         guard
             .as_ref()
             .map(|s| s.solver.clone())
             .ok_or_else(|| bad_request("no spot built yet"))?
     };
     let locks = tokio::task::spawn_blocking(move || {
-        let s = lock_unpoisoned(&solver);
+        let s = browse_lock(&solver);
         s.list_locks()
     })
     .await
@@ -6662,14 +7182,14 @@ async fn runouts(
     Json(req): Json<NodeRequest>,
 ) -> Result<Json<solver::query::RunoutsReport>, ApiError> {
     let solver = {
-        let guard = state.session.lock().unwrap();
+        let guard = lock_unpoisoned(&state.session);
         guard
             .as_ref()
             .map(|s| s.solver.clone())
             .ok_or_else(|| bad_request("no spot built yet"))?
     };
     let report = tokio::task::spawn_blocking(move || {
-        let mut s = lock_unpoisoned(&solver);
+        let mut s = browse_lock(&solver);
         s.ensure_symmetric();
         s.runouts(&req.path)
     })
@@ -6712,15 +7232,23 @@ fn saves_dir() -> std::path::PathBuf {
     dir
 }
 
-fn sanitize_name(name: &str) -> Result<String, ApiError> {
+/// The name of a postflop save, for two players or for three, without the
+/// characters a file name cannot have. Letters are letters in any alphabet.
+fn clean_save_name(name: &str) -> String {
     let clean: String = name
         .chars()
         .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || *c == ' ' || *c == '.')
         .collect();
-    let clean = clean.trim().to_string();
+    // (dots stay: the page asks "overwrite it?" by this very name)
+    clean.trim().to_string()
+}
+
+fn sanitize_name(name: &str) -> Result<String, ApiError> {
+    let clean = clean_save_name(name);
     if clean.is_empty() {
         return Err(bad_request("invalid save name"));
     }
+    named_file(saves_dir(), &clean, "gto").map_err(bad_request)?;
     Ok(clean)
 }
 
@@ -6771,18 +7299,30 @@ async fn set_positions(
     Json(req): Json<PositionsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let positions = clean_positions(req.positions);
-    let mut status = state.status.lock().unwrap();
-    let spot = status
-        .spot_request
-        .as_mut()
-        .ok_or_else(|| bad_request("no spot built yet"))?;
-    spot.positions = positions.clone();
+    let solver = {
+        let mut status = lock_unpoisoned(&state.status);
+        let spot = status
+            .spot_request
+            .as_mut()
+            .ok_or_else(|| bad_request("no spot built yet"))?;
+        spot.positions = positions.clone();
+        drop(status);
+        lock_unpoisoned(&state.session)
+            .as_ref()
+            .map(|s| s.solver.clone())
+    };
+    if let Some(solver) = solver {
+        let pos = positions.clone();
+        tokio::task::spawn_blocking(move || {
+            browse_lock(&solver).positions = pos;
+        })
+        .await
+        .map_err(|e| bad_request(e.to_string()))?;
+    }
     Ok(Json(serde_json::json!({ "positions": positions })))
 }
 
-async fn get_save_status(
-    State(state): State<Arc<AppState>>,
-) -> Json<save_dispatch::SaveStatus> {
+async fn get_save_status(State(state): State<Arc<AppState>>) -> Json<save_dispatch::SaveStatus> {
     let mut st = lock_unpoisoned(&state.save_status).clone();
     if st.state.is_empty() {
         st.state = "idle".to_string();
@@ -6790,9 +7330,7 @@ async fn get_save_status(
     Json(st)
 }
 
-async fn get_load_status(
-    State(state): State<Arc<AppState>>,
-) -> Json<save_dispatch::LoadStatus> {
+async fn get_load_status(State(state): State<Arc<AppState>>) -> Json<save_dispatch::LoadStatus> {
     let mut st = lock_unpoisoned(&state.load_status).clone();
     if st.state.is_empty() {
         st.state = "idle".to_string();
@@ -6807,31 +7345,31 @@ async fn save_solve(
     // While a GPU solve is running, the CPU-side arenas hold the last full
     // checkpoint (they refresh every 4th check), so a save now would
     // checkpoint stale data. Stop first to force a final sync.
-    if state.status.lock().unwrap().state == "running" {
+    if lock_unpoisoned(&state.status).state == "running" {
         return Err((
             StatusCode::CONFLICT,
             "stop the solve before saving (mid-solve saves can checkpoint stale data)".to_string(),
         ));
     }
     let mode = save_dispatch::DispatchSaveMode::parse(req.mode.as_deref()).map_err(bad_request)?;
-    let path_str = if let Some(custom) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    {
-        custom.to_string()
-    } else {
-        let name = sanitize_name(&req.name)?;
-        let ext = mode.extension();
-        let filename = if name.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
-            name
+    let path_str =
+        if let Some(custom) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            custom.to_string()
         } else {
-            format!("{name}.{ext}")
+            let name = sanitize_name(&req.name)?;
+            let ext = mode.extension();
+            let filename = if name.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
+                name
+            } else {
+                format!("{name}.{ext}")
+            };
+            let path = saves_dir().join(filename);
+            path.to_str()
+                .ok_or_else(|| bad_request("bad path"))?
+                .to_string()
         };
-        let path = saves_dir().join(filename);
-        path.to_str()
-            .ok_or_else(|| bad_request("bad path"))?
-            .to_string()
-    };
     let solver = {
-        let guard = state.session.lock().unwrap();
+        let guard = lock_unpoisoned(&state.session);
         guard
             .as_ref()
             .map(|s| s.solver.clone())
@@ -6866,28 +7404,40 @@ async fn save_solve(
         };
     }
     // the position names live with the session's spot request
-    let positions = (state.status.lock().unwrap().spot_request.as_ref())
-        .and_then(|spot| spot.positions.clone());
-
+    let (positions, measured) = {
+        let st = lock_unpoisoned(&state.status);
+        let names = (st.spot_request.as_ref()).and_then(|spot| spot.positions.clone());
+        (
+            names,
+            st.history.last().map(|h| (h.iteration, h.exploit_pct)),
+        )
+    };
     let save_status = state.save_status.clone();
     let path_for_worker = path_str.clone();
     let work = move || -> Result<u64, String> {
         let t0 = std::time::Instant::now();
         let mut s = lock_unpoisoned(&solver);
         s.positions = positions;
-        let res = save_dispatch::save_with_progress(&mut s, &path_for_worker, mode, |p| {
-            let mut st = lock_unpoisoned(&save_status);
-            st.phase = p.phase.to_string();
-            st.bytes_written = p.bytes_written;
-            st.nodes_done = p.nodes_done;
-            st.nodes_total = p.nodes_total;
-            st.percent = if p.nodes_total > 0 {
-                (p.nodes_done as f64 / p.nodes_total as f64 * 100.0).clamp(0.0, 100.0)
-            } else {
-                0.0
-            };
-            st.elapsed_secs = t0.elapsed().as_secs_f64();
-        });
+        let res = if mode == save_dispatch::DispatchSaveMode::PackedGto {
+            let accuracy = measured
+                .filter(|m| m.0 == s.iteration && !s.locks_moved())
+                .map(|m| m.1);
+            save_dispatch::save_packed(&s, &path_for_worker, accuracy)
+        } else {
+            save_dispatch::save_with_progress(&mut s, &path_for_worker, mode, |p| {
+                let mut st = lock_unpoisoned(&save_status);
+                st.phase = p.phase.to_string();
+                st.bytes_written = p.bytes_written;
+                st.nodes_done = p.nodes_done;
+                st.nodes_total = p.nodes_total;
+                st.percent = if p.nodes_total > 0 {
+                    (p.nodes_done as f64 / p.nodes_total as f64 * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                st.elapsed_secs = t0.elapsed().as_secs_f64();
+            })
+        };
         let elapsed = t0.elapsed().as_secs_f64();
         let mut st = lock_unpoisoned(&save_status);
         st.elapsed_secs = elapsed;
@@ -6935,16 +7485,16 @@ async fn save_solve(
 /// Mirrors solver::save's on-disk magic so a save can be validated without
 /// loading it (the full loader stays in solver::save and remains the single
 /// authority on the format).
-const SAVE_MAGIC: &[u8] = b"GTOSOLVE2\n";
-/// Tournament (ICM) saves.
-const SAVE_MAGIC_ICM: &[u8] = b"GTOSOLVE3\n";
-/// Compact v4 (quantized + zstd, Small or Full) saves.
 const SAVE_MAGIC_V4: &[u8] = b"GTOSOLVE4\n";
 
 /// Match the loader's known header fields before replacing a live session;
 /// unknown future fields are still ignored.
 #[derive(Deserialize)]
 struct SaveHeaderPeek {
+    #[serde(default)]
+    lines: Vec<solver::tree::LineOp>,
+    #[serde(default)]
+    mode: Option<String>,
     config: SpotConfig,
     #[allow(dead_code)]
     iteration: u32,
@@ -6960,8 +7510,26 @@ struct SaveHeaderPeek {
     #[serde(default)]
     locks: Vec<(u32, Vec<f32>)>,
     #[serde(default)]
-    #[allow(dead_code)]
     lock_labels: Vec<(u32, String)>,
+    #[serde(default)]
+    trust: Option<solver::save::SavedTrust>,
+    #[serde(default)]
+    free_villain: Option<usize>,
+    /// Small saves only.
+    #[serde(default)]
+    exploit_pct: Option<f64>,
+    #[serde(default)]
+    shape: Option<[u64; 3]>,
+}
+
+/// A vetted save: its rebuilt spot, the player whose free version ("trust the
+/// read") the file holds beside the play of the two, and what only a small one
+/// has: the accuracy it was saved with, percent of the pot.
+struct PeekedSave {
+    spot: Spot,
+    free_villain: Option<usize>,
+    small: bool,
+    exploit_pct: Option<f64>,
 }
 
 /// Validate a .gto save WITHOUT allocating solver arenas: file exists, magic
@@ -6970,16 +7538,17 @@ struct SaveHeaderPeek {
 /// pre-fix saves with a raise-only token in a bet list still pass), the lock
 /// section is well-formed for that tree, every arena section's recorded
 /// length matches the rebuilt tree, and the file actually contains all the
-/// bytes. Returns the rebuilt spot so the caller can size-check it against
-/// the memory cap. The real load re-reads the file afterwards.
-fn peek_save(path: &str, cap_mb: f64, storage: Storage) -> Result<Spot, String> {
+/// bytes (a small save: that every block is there and undamaged). Returns the
+/// rebuilt spot so the caller can size-check it against the memory cap. The
+/// real load re-reads the file afterwards.
+fn peek_save(path: &str, cap_mb: f64, storage: Storage) -> Result<PeekedSave, String> {
     use std::io::{Read, Seek, SeekFrom};
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     let mut r = std::io::BufReader::new(file);
     let mut magic = [0u8; 10];
     r.read_exact(&mut magic).map_err(|e| e.to_string())?;
-    if magic != SAVE_MAGIC && magic != SAVE_MAGIC_ICM && magic != SAVE_MAGIC_V4 {
+    if !solver::save::known_magic(&magic) {
         return Err("not a solver save file".to_string());
     }
     let mut header_line = Vec::new();
@@ -7007,25 +7576,47 @@ fn peek_save(path: &str, cap_mb: f64, storage: Storage) -> Result<Spot, String> 
         .tree
         .carry_aggressor_through_checks
         .get_or_insert(true);
-    let spot = Spot::new_lenient_with_limit(config, Some(node_cap))?;
+    let spot = Spot::new_with_lines_lenient(config, &header.lines, Some(node_cap))?;
     // Malformed lock entries would panic at the first query once installed:
     // refuse them HERE, while the current session (and its unsaved solve)
     // still exists — load_with_storage validates too, but by then the old
     // session is already gone.
     solver::save::validate_locks(&spot, &header.locks)
         .map_err(|e| format!("bad lock section: {e}"))?;
-    // v4 saves store quantized/zstd payloads (and optional Small Save without river
-    // arenas); validate header + tree + locks here, and let load_with_storage
-    // stream-decode the compressed payload.
-    if magic == SAVE_MAGIC_V4 {
-        return Ok(spot);
+    if magic == SAVE_MAGIC_V4 && header.mode.is_some() {
+        return Ok(PeekedSave {
+            spot,
+            free_villain: None,
+            small: false,
+            exploit_pct: None,
+        });
     }
-    // Four arena sections (regrets x2, strategy x2), each length-prefixed:
+    solver::save::validate_lock_labels(&spot, &header.locks, &header.lock_labels)
+        .map_err(|e| format!("bad lock_labels section: {e}"))?;
+    let free_villain = solver::save::validate_trust(
+        &magic,
+        &spot,
+        &header.lock_labels,
+        header.trust,
+        header.free_villain,
+    )
+    .map_err(|e| format!("bad header: {e}"))?;
+    if solver::save::is_small(&magic) {
+        solver::save::check_small(&spot, header.shape, free_villain.is_some(), &mut r)?;
+        return Ok(PeekedSave {
+            spot,
+            free_villain,
+            small: true,
+            exploit_pct: header.exploit_pct,
+        });
+    }
+    // Four arena sections (regrets x2, strategy x2) and the free villain's two
+    // if the file has him, each length-prefixed:
     // verify the recorded lengths and the total file size, so a truncated or
     // config-mismatched save is refused BEFORE the current session is lost.
     let mut pos = r.stream_position().map_err(|e| e.to_string())?;
-    for arena in 0..4usize {
-        let p = arena % 2;
+    let sections = [0, 1, 0, 1].into_iter();
+    for p in sections.chain(free_villain.into_iter().flat_map(|v| [v, v])) {
         let mut len_bytes = [0u8; 8];
         r.read_exact(&mut len_bytes)
             .map_err(|_| "file truncated (missing arena)".to_string())?;
@@ -7044,7 +7635,12 @@ fn peek_save(path: &str, cap_mb: f64, storage: Storage) -> Result<Spot, String> 
             "file truncated ({file_len} bytes, arenas need {pos})"
         ));
     }
-    Ok(spot)
+    Ok(PeekedSave {
+        spot,
+        free_villain,
+        small: false,
+        exploit_pct: None,
+    })
 }
 
 fn load_progress_percent(p: &save_dispatch::DispatchLoadProgress) -> f64 {
@@ -7085,27 +7681,27 @@ async fn load_solve(
         ));
     }
 
-    let path_str = if let Some(custom) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    {
-        custom.to_string()
-    } else {
-        let name = sanitize_name(&req.name)?;
-        let lower = name.to_ascii_lowercase();
-        let path = if lower.ends_with(".gto") || lower.ends_with(".cfr") {
-            saves_dir().join(&name)
+    let path_str =
+        if let Some(custom) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            custom.to_string()
         } else {
-            let gto = saves_dir().join(format!("{name}.gto"));
-            let cfr = saves_dir().join(format!("{name}.cfr"));
-            if gto.exists() || !cfr.exists() {
-                gto
+            let name = sanitize_name(&req.name)?;
+            let lower = name.to_ascii_lowercase();
+            let path = if lower.ends_with(".gto") || lower.ends_with(".cfr") {
+                saves_dir().join(&name)
             } else {
-                cfr
-            }
+                let gto = saves_dir().join(format!("{name}.gto"));
+                let cfr = saves_dir().join(format!("{name}.cfr"));
+                if gto.exists() || !cfr.exists() {
+                    gto
+                } else {
+                    cfr
+                }
+            };
+            path.to_str()
+                .ok_or_else(|| bad_request("bad path"))?
+                .to_string()
         };
-        path.to_str()
-            .ok_or_else(|| bad_request("bad path"))?
-            .to_string()
-    };
 
     let file_size = std::fs::metadata(&path_str).map(|m| m.len()).unwrap_or(0);
     {
@@ -7137,6 +7733,7 @@ async fn load_solve(
         let t0 = std::time::Instant::now();
         let load_status = state_worker.load_status.clone();
         let res = (|| -> Result<TreeInfo, String> {
+            let mut exploit_pct = None;
             let is_cfr = save_dispatch::is_cfr_file(&path_for_worker);
             if is_cfr {
                 if !std::path::Path::new(&path_for_worker).exists() {
@@ -7149,11 +7746,29 @@ async fn load_solve(
                 // unsaved work.
                 let cap_mb = mem_cap_mb()
                     + old_arena_credit_mb(&state_worker)
-                    + multiway_api::arena_credit_mb();
+                    + multiway_api::arena_credit_mb()
+                    + multiway4_api::arena_credit_mb();
                 let probe = peek_save(&path_for_worker, cap_mb, storage)?;
-                let probe_arena_mb = probe.arena_bytes_for(storage) as f64 / 1e6;
-                let staging_mb =
-                    probe.tree.data_size[0].max(probe.tree.data_size[1]) as f64 * 4.0 / 1e6;
+                let entries = probe.spot.tree.data_size;
+                let arenas_mb = probe.spot.arena_bytes_for(storage) as f64 / 1e6;
+                // the free villain's two arenas are as large as that player's own
+                let free_mb = (probe.free_villain).map_or(0.0, |v| {
+                    arenas_mb * entries[v] as f64 / (entries[0] + entries[1]).max(1) as f64
+                });
+                let probe_arena_mb = arenas_mb + free_mb;
+                // Gate on the loader's true PEAK, not the steady-state arena size:
+                // load_with_storage allocates all the arenas up front, then decodes each
+                // section through a transient vec![0f32; data_size[p]] staging buffer
+                // while the arenas are fully resident, so the peak is arenas + the larger
+                // player's section as f32 (worst under Compressed, where one section's
+                // staging is roughly half the whole arena footprint). Gating the steady
+                // state alone admits saves that thrash into swap mid-load — after the old
+                // session is already gone. (A small save is unpacked into the arenas.)
+                let staging_mb = match probe.small {
+                    true => 0.0,
+                    false => entries[0].max(entries[1]) as f64 * 4.0 / 1e6,
+                };
+                exploit_pct = probe.exploit_pct;
                 let peak_mb = probe_arena_mb + staging_mb;
                 if peak_mb > cap_mb {
                     return Err(format!(
@@ -7167,9 +7782,11 @@ async fn load_solve(
             // The save is vetted: now stop any running solve and drop the old
             // session (a disk race between the peek and this load remains possible
             // but the cheap failure modes are all caught above).
+            let _swap = lock_unpoisoned(&REPLACING);
             stop_current(&state_worker, true);
             // One postflop spot at a time: a loaded 3-way spot goes too.
             multiway_api::drop_session();
+            multiway4_api::drop_session();
 
             let (solver, _is_small_save) =
                 save_dispatch::load_any_with_progress(&path_for_worker, storage, |p| {
@@ -7193,6 +7810,7 @@ async fn load_solve(
             }
 
             let spot = &solver.spot;
+            let spot_pot = spot.config.tree.starting_pot;
             let input = solver::gpu_plan::GpuAnalysisInput::from_solver(&solver);
             let info = tree_info(spot, solver.arena_bytes() as f64 / 1e6, &input);
             let iteration = solver.iteration;
@@ -7210,6 +7828,15 @@ async fn load_solve(
             let status = StatusInfo {
                 state: "done".to_string(),
                 iteration,
+                exploit_pct: exploit_pct.unwrap_or_default(),
+                exploit_chips: exploit_pct.unwrap_or_default() / 100.0 * spot_pot,
+                history: exploit_pct
+                    .map(|exploit_pct| HistoryPoint {
+                        iteration,
+                        exploit_pct,
+                    })
+                    .into_iter()
+                    .collect(),
                 tree: Some(info.clone()),
                 spot_request,
                 ..Default::default()
@@ -7255,7 +7882,9 @@ async fn load_solve(
         .await
         .map_err(|e| bad_request(e.to_string()))?
         .map_err(bad_request)?;
-    Ok(Json(serde_json::to_value(info).map_err(|e| bad_request(e.to_string()))?))
+    Ok(Json(
+        serde_json::to_value(info).map_err(|e| bad_request(e.to_string()))?,
+    ))
 }
 
 fn sizes_to_string(sizes: &[solver::tree::BetSize]) -> String {
@@ -7295,26 +7924,64 @@ fn spot_request_from_config(config: &SpotConfig) -> Option<SpotRequest> {
         oop: conv(&t.oop),
         ip: conv(&t.ip),
         icm: t.icm.clone(),
+        side_gains: t.side_gains.clone(),
+        seven_deuce: t.seven_deuce,
         positions: None, // names are not part of the config; the caller adds them
         lines: Vec::new(),
     })
 }
 
-async fn list_saves() -> Json<Vec<String>> {
-    let mut names = Vec::new();
+#[derive(Serialize)]
+struct SavedSolve {
+    name: String,
+    players: u8,
+}
+
+async fn list_saves() -> Result<Json<Vec<SavedSolve>>, ApiError> {
+    // Listing a three-player save also reads its header.
+    tokio::task::spawn_blocking(saved_solves)
+        .await
+        .map(Json)
+        .map_err(|e| bad_request(e.to_string()))
+}
+
+fn saved_solves() -> Vec<SavedSolve> {
+    let mut saves = Vec::new();
     if let Ok(entries) = std::fs::read_dir(saves_dir()) {
-        for e in entries.flatten() {
-            if let Some(name) = e.file_name().to_str() {
-                if let Some(stem) = name.strip_suffix(".gto") {
-                    names.push(stem.to_string());
-                } else if name.to_ascii_lowercase().ends_with(".cfr") {
-                    names.push(name.to_string());
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            let players = match path.extension().and_then(|e| e.to_str()) {
+                Some("cfr") => {
+                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        saves.push(SavedSolve {
+                            name: name.into(),
+                            players: 2,
+                        });
+                    }
+                    continue;
                 }
+                Some("gto") => 2,
+                Some("gto4") => 4,
+                _ => continue,
+            };
+            if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
+                saves.push(SavedSolve {
+                    name: name.into(),
+                    players,
+                });
             }
         }
     }
-    names.sort();
-    Json(names)
+    saves.extend(
+        multiway_api::saved_names()
+            .into_iter()
+            .map(|name| SavedSolve { name, players: 3 }),
+    );
+    saves.sort_by(|a, b| (a.players, &a.name).cmp(&(b.players, &b.name)));
+    saves
 }
 
 async fn get_presets() -> Json<serde_json::Value> {
@@ -7356,17 +8023,23 @@ async fn get_presets() -> Json<serde_json::Value> {
 
 // ---------------------------------------------------------------------------
 
+/// SMT hurts this memory-bound workload, so solve with one thread per physical
+/// core, and never with more than this process may use (a container or an
+/// affinity mask can allow fewer). A processor without SMT, such as Apple
+/// silicon, uses every core.
+fn default_threads(physical: usize, available: usize) -> usize {
+    physical.min(available).max(1)
+}
+
 fn init_rayon() {
     let threads = std::env::var("SOLVER_THREADS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or_else(|| {
-            // SMT hurts this memory-bound workload; default to physical cores.
-            (std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(8)
-                / 2)
-            .max(1)
+            default_threads(
+                num_cpus::get_physical(),
+                std::thread::available_parallelism().map_or(8, |n| n.get()),
+            )
         });
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
@@ -7407,12 +8080,16 @@ async fn main() {
     init_rayon();
     let state = Arc::new(AppState {
         session: Mutex::new(None),
+        opened: Default::default(),
+        ending: Mutex::new(()),
         discard_solve: AtomicBool::new(false),
         status: Mutex::new(StatusInfo {
             state: "idle".to_string(),
             ..Default::default()
         }),
         preflop: Mutex::new(None),
+        #[cfg(test)]
+        pf_test_dir: Default::default(),
         report: Mutex::new(ReportStatus::default()),
         report_stop: Arc::new(AtomicBool::new(false)),
         report_cache: Mutex::new(Vec::new()),
@@ -7444,7 +8121,10 @@ async fn main() {
 
     let app = Router::new()
         .route("/api/version", get(version::get_version))
-        .route("/api/setup-configs", get(setup_configs::list).post(setup_configs::save))
+        .route(
+            "/api/setup-configs",
+            get(setup_configs::list).post(setup_configs::save),
+        )
         .route("/api/setup-configs/load", post(setup_configs::load))
         .route("/api/setup-configs/delete", post(setup_configs::delete))
         .route("/api/spot", post(build_spot))
@@ -7531,6 +8211,7 @@ async fn main() {
             "/api/hands/save",
             post(hands::save).layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
         )
+        .route("/api/hands/note", post(hands::note))
         .route("/api/hands/delete", post(hands::delete))
         .route(
             "/api/hands/run",
@@ -7581,6 +8262,10 @@ async fn main() {
         .route("/api/preflop/scenarios/delete", post(pf_scenario_delete))
         .route("/api/preflop/lock", post(pf_lock))
         .route("/api/preflop/unlock", post(pf_unlock))
+        .route("/api/preflop/locks", get(pf_locks))
+        .route("/api/preflop/locks/clear", post(pf_locks_clear))
+        .route("/api/preflop/locks/undo", post(pf_locks_undo))
+        .route("/api/preflop/locks/redo", post(pf_locks_redo))
         // Aggregate research artifacts share the app's local-only listener.
         .nest_service(
             "/research/preflop-evolution",
@@ -7596,8 +8281,10 @@ async fn main() {
         )
         .nest_service("/docs", tower_http::services::ServeDir::new("docs"))
         .merge(multiway_api::routes())
+        .merge(multiway4_api::routes())
         .fallback_service(serve_dir)
         .layer(axum::middleware::map_response(no_cache))
+        .layer(axum::middleware::from_fn(other_sites::refuse))
         .with_state(state);
 
     let port: u16 = std::env::var("PORT")
@@ -7635,7 +8322,48 @@ async fn main() {
 
 #[cfg(test)]
 mod report_summary_tests {
-    use super::{report_summary, report_title};
+    use super::{report_node_stats, report_summary, report_title, Solver, Spot, SpotRequest};
+    use serde_json::json;
+
+    #[test]
+    fn report_root_uses_equity_realization_only_for_chip_ev() {
+        let read = |icm, side_gains, seven_deuce| {
+            let menus = vec![json!({"bet": "", "raise": "", "donk": ""}); 3];
+            let req: SpotRequest = serde_json::from_value(json!({
+                "board": "2c3d7h8sKh", "range_oop": "AsAd", "range_ip": "QhQc",
+                "starting_pot": 10., "effective_stack": 20.,
+                "oop": menus, "ip": menus, "icm": icm, "side_gains": side_gains,
+                "seven_deuce": seven_deuce,
+            }))
+            .unwrap();
+            let spot = Spot::new(req.to_spot_config().unwrap()).unwrap();
+            let chip_ev = spot.tree.config.chip_ev();
+            let view = Solver::new(spot.into()).node_view(&[]).unwrap();
+            let (players, _) = report_node_stats(&view, chip_ev);
+            assert_eq!(players[0]["eq"], 1.0);
+            players[0].clone()
+        };
+        let chips = read(json!(null), json!(null), json!(null));
+        assert!(chips["eqr"].as_f64().unwrap() > 0.0);
+        let wta = read(
+            json!({"payouts": [100], "others": [30]}),
+            json!(null),
+            json!(null),
+        );
+        assert_eq!(chips, wta);
+        for p in [
+            read(
+                json!({"payouts": [50, 50], "others": [30]}),
+                json!(null),
+                json!(null),
+            ),
+            read(json!(null), json!([[3, -3], [-3, 3]]), json!(null)),
+            read(json!(null), json!(null), json!({"gain": 15, "pay": 5})),
+        ] {
+            assert!(p["ev"].as_f64().unwrap() > 0.0);
+            assert!(p["eqr"].is_null());
+        }
+    }
 
     #[test]
     fn game_block_and_run_id_leave_a_readable_title() {
@@ -7757,6 +8485,51 @@ mod scenario_filename_tests {
             "8-max 150bb $2-2- limps + 10%, 9 cap rake.json"
         );
         assert!(!path.file_name().unwrap().to_str().unwrap().contains(':'));
+    }
+
+    /// Saved over an older one, a player model or a scenario takes its place at
+    /// once: the old file is never emptied first, which on a full disk would
+    /// leave neither. What reads the old one reads it to its end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_model_or_a_scenario_is_replaced_whole() {
+        use super::*;
+        let name = format!("unit whole {}", std::process::id());
+        let paths = [profile_path(&name).unwrap(), scenario_path(&name).unwrap()];
+        let save = |note: &'static str| {
+            let name = name.clone();
+            async move {
+                let profile = serde_json::json!({"name": name, "buckets": [], "note": note});
+                let scenario = serde_json::json!({ "note": note });
+                let (a, b) = (name.clone(), name);
+                let _ = pf_profile_save(Json(PfProfileSave { name: a, profile })).await?;
+                pf_scenario_save(Json(PfScenarioSave { name: b, scenario })).await
+            }
+        };
+        let _ = save("old").await.unwrap();
+        let open = paths.each_ref().map(|p| std::fs::File::open(p).unwrap());
+        let _ = save("new").await.unwrap();
+        let old = open.map(|f| std::io::read_to_string(f).unwrap());
+        let new = paths
+            .each_ref()
+            .map(|p| hands::read_json(p).unwrap()["note"].clone());
+        // what a crash in the middle of a write leaves is in no list
+        let left = paths.each_ref().map(|p| p.with_extension("tmp1-1"));
+        for path in &left {
+            std::fs::write(path, "{}").unwrap();
+        }
+        let Json(models) = pf_profiles_list().await;
+        let Json(scenarios) = pf_scenarios_list().await;
+        for path in paths.iter().chain(&left) {
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(old.iter().all(|t| t.contains("\"old\"")), "{old:?}");
+        assert_eq!(new, ["new", "new"]);
+        let of = |list: &serde_json::Value, own: fn(&serde_json::Value) -> &serde_json::Value| {
+            let all = list.as_array().unwrap().iter();
+            all.filter(|v| *own(v) == name).count()
+        };
+        assert_eq!((of(&models, |v| v), of(&scenarios, |v| &v["name"])), (1, 1));
     }
 }
 
@@ -8420,15 +9193,23 @@ mod allin_threshold_tests {
         assert_eq!(st, StatusCode::OK, "{mod_resp}");
         let mod_info: serde_json::Value = serde_json::from_str(&mod_resp).unwrap();
         assert!(mod_info["nodes"].as_u64().unwrap() < base_info["nodes"].as_u64().unwrap());
-        assert!(mod_info["action_nodes"].as_u64().unwrap() < base_info["action_nodes"].as_u64().unwrap());
+        assert!(
+            mod_info["action_nodes"].as_u64().unwrap()
+                < base_info["action_nodes"].as_u64().unwrap()
+        );
         assert!(mod_info["arena_mb"].as_f64().unwrap() < base_info["arena_mb"].as_f64().unwrap());
 
         // /api/node at root should only have Check and Bet 50
-        let (st, node_resp) = post_json(app.clone(), "/api/node", serde_json::json!({"path": []})).await;
+        let (st, node_resp) =
+            post_json(app.clone(), "/api/node", serde_json::json!({"path": []})).await;
         assert_eq!(st, StatusCode::OK, "{node_resp}");
         let node: serde_json::Value = serde_json::from_str(&node_resp).unwrap();
         let actions = node["actions"].as_array().unwrap();
-        assert_eq!(actions.len(), 2, "expected only Check + Bet 50: {actions:?}");
+        assert_eq!(
+            actions.len(),
+            2,
+            "expected only Check + Bet 50: {actions:?}"
+        );
 
         // Status echoes spot_request.lines
         let status = get_status_json(app.clone()).await;
@@ -8673,5 +9454,387 @@ mod batch_storage_tests {
         assert_eq!(report_f32_factor(None, false, true), 2.0);
         assert_eq!(report_f32_factor(Some(&villain), false, true), 2.5);
         assert_eq!(report_f32_factor(Some(&trusted), false, true), 3.0);
+    }
+}
+
+#[cfg(test)]
+mod server_stability_tests {
+    use super::*;
+
+    #[test]
+    fn windows_reserved_and_overlong_names_rejected_across_sanitizers() {
+        for reserved in [
+            "CON", "con", "Con", "PRN", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt9", "CON.test",
+            "NUL.json", "COM1.gto", "CON .txt",
+        ] {
+            assert!(is_windows_reserved(reserved), "{reserved}");
+        }
+        for ok in ["COM0", "LPT0", "CON1", "CONSOLE", "normal", "😀", "", "..."] {
+            assert!(!is_windows_reserved(ok), "{ok}");
+        }
+
+        for bad in [
+            "CON", "con", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9", "CON.",
+        ] {
+            assert!(sanitize_name(bad).is_err(), "sanitize_name({bad})");
+            assert!(
+                pf_game_path(std::path::Path::new("."), bad).is_err(),
+                "pf_game_path({bad})"
+            );
+            assert!(report_path(bad).is_err(), "report_path({bad})");
+            assert!(profile_path(bad).is_err(), "profile_path({bad})");
+            assert!(scenario_path(bad).is_err(), "scenario_path({bad})");
+        }
+        for dotted in ["CON.test", "NUL.json", "COM1.gto"] {
+            assert!(sanitize_name(dotted).is_err(), "sanitize_name({dotted})");
+            assert!(scenario_path(dotted).is_err(), "scenario_path({dotted})");
+        }
+
+        let too_long = "a".repeat(MAX_SAVE_NAME_CHARS + 1);
+        let at_limit = "a".repeat(MAX_SAVE_NAME_CHARS);
+        assert!(sanitize_name(&too_long).is_err());
+        assert!(pf_game_path(std::path::Path::new("."), &too_long).is_err());
+        assert!(report_path(&too_long).is_err());
+        assert!(profile_path(&too_long).is_err());
+        assert!(scenario_path(&too_long).is_err());
+
+        assert!(sanitize_name(&at_limit).is_ok());
+        assert!(pf_game_path(std::path::Path::new("."), &at_limit).is_ok());
+        assert!(report_path(&at_limit).is_ok());
+        assert!(profile_path(&at_limit).is_ok());
+        assert!(scenario_path(&at_limit).is_ok());
+    }
+
+    /// There was no limit once: what was saved under a longer name can
+    /// still be opened, saved over and deleted.
+    #[test]
+    fn a_file_with_a_longer_name_stays_within_reach() {
+        let name = format!("long {} {}", std::process::id(), "a".repeat(110));
+        let path = report_path(&name[..90])
+            .unwrap()
+            .with_file_name(format!("{name}.json"));
+        assert!(report_path(&name).is_err());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        let found = report_path(&name);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(found, Ok(path));
+    }
+
+    /// The page asks before it saves over a file, by the name with its dots. A
+    /// name that lost them here would replace another save without a question.
+    #[test]
+    fn a_name_keeps_its_dots() {
+        for name in ["BTN v BB 2.5x.", ".old", "a..b", "..."] {
+            assert_eq!(sanitize_name(name).unwrap(), name);
+            let file = scenario_path(name).unwrap();
+            assert_eq!(file.file_name().unwrap(), format!("{name}.json").as_str());
+        }
+    }
+
+    fn minimal_report_req(name: &str, with_sweep: bool) -> ReportRequest {
+        let mut body = serde_json::json!({
+            "name": name,
+            "boards": ["AhKs2d"],
+            "spot": {
+                "board": "AhKs2d",
+                "range_oop": "AA,KK",
+                "range_ip": "QQ,JJ",
+                "starting_pot": 20.0,
+                "effective_stack": 90.0,
+                "oop": [
+                    {"bet": "50", "raise": "", "donk": ""},
+                    {"bet": "50", "raise": "", "donk": ""},
+                    {"bet": "50", "raise": "", "donk": ""}
+                ],
+                "ip": [
+                    {"bet": "50", "raise": "", "donk": ""},
+                    {"bet": "50", "raise": "", "donk": ""},
+                    {"bet": "50", "raise": "", "donk": ""}
+                ]
+            }
+        });
+        if with_sweep {
+            body["sweep"] = serde_json::json!({
+                "player": 0,
+                "sizes": [50],
+                "refine": 0,
+                "max_iterations": 10,
+                "keep_variants": true
+            });
+        }
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn report_lines_dir_preserved_on_409_during_hands_run() {
+        let pid = std::process::id();
+        let rep_name = format!("pr7_preserve_rep_{pid}");
+        let sw_name = format!("pr7_preserve_sw_{pid}");
+        let sw_var_name = format!("{sw_name} size 50");
+
+        let rep_lines = report_lines_dir(&rep_name).unwrap();
+        let sw_lines = report_lines_dir(&sw_name).unwrap();
+        let sw_var_lines = report_lines_dir(&sw_var_name).unwrap();
+        std::fs::create_dir_all(&rep_lines).unwrap();
+        std::fs::create_dir_all(&sw_lines).unwrap();
+        std::fs::create_dir_all(&sw_var_lines).unwrap();
+        let rep_sentinel = rep_lines.join("AhKs2d.json");
+        let sw_sentinel = sw_lines.join("keep.json");
+        let sw_var_sentinel = sw_var_lines.join("AhKs2d.json");
+        std::fs::write(&rep_sentinel, "{}").unwrap();
+        std::fs::write(&sw_sentinel, "{}").unwrap();
+        std::fs::write(&sw_var_sentinel, "{}").unwrap();
+
+        let state = Arc::new(AppState::default());
+        state.hands.set_running_for_test(true);
+
+        // Ordinary report launch returns 409 and MUST NOT wipe .lines/.
+        let req = minimal_report_req(&rep_name, false);
+        let flops = report_check(&req).unwrap();
+        let err = report_launch(state.clone(), req, flops).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(rep_sentinel.exists(), "report .lines/ was wiped on 409");
+
+        // Size sweep launch returns 409 and MUST NOT wipe parent or variant .lines/.
+        let req = minimal_report_req(&sw_name, true);
+        let flops = report_check(&req).unwrap();
+        let err = report_launch(state.clone(), req, flops).unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(sw_sentinel.exists(), "sweep .lines/ was wiped on 409");
+        assert!(
+            sw_var_sentinel.exists(),
+            "sweep variant .lines/ was wiped on 409"
+        );
+
+        state.hands.set_running_for_test(false);
+        let _ = std::fs::remove_dir_all(&rep_lines);
+        let _ = std::fs::remove_dir_all(&sw_lines);
+        let _ = std::fs::remove_dir_all(&sw_var_lines);
+    }
+
+    #[tokio::test]
+    async fn report_delete_refuses_running_report_or_sweep_variant_and_evicts_cache() {
+        let pid = std::process::id();
+        let name = format!("pr7_del_{pid}");
+        let path = report_path(&name).unwrap();
+        let lines_dir = report_lines_dir(&name).unwrap();
+        std::fs::create_dir_all("saves/reports").unwrap();
+        std::fs::create_dir_all(&lines_dir).unwrap();
+        std::fs::write(&path, r#"{"name":"x","flops":[]}"#).unwrap();
+
+        let state = Arc::new(AppState::default());
+        lock_unpoisoned(&state.report_cache).push(Arc::new(LoadedReport {
+            name: name.clone(),
+            flops: Vec::new(),
+        }));
+
+        // 1) Refuses 409 when this report is directly running.
+        {
+            let mut r = lock_unpoisoned(&state.report);
+            r.running = true;
+            r.name = name.clone();
+        }
+        let err = report_delete(
+            State(state.clone()),
+            Json(ReportName { name: name.clone() }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(path.exists());
+        assert_eq!(lock_unpoisoned(&state.report_cache).len(), 1);
+
+        // 2) Refuses 409 when this report is an active sweep variant.
+        {
+            let mut r = lock_unpoisoned(&state.report);
+            r.running = true;
+            r.name = format!("pr7_parent_sw_{pid}");
+            r.variants = vec![name.clone()];
+        }
+        let err = report_delete(
+            State(state.clone()),
+            Json(ReportName { name: name.clone() }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert!(path.exists());
+
+        // 3) Succeeds once idle, deletes files, and evicts report_cache entry.
+        {
+            let mut r = lock_unpoisoned(&state.report);
+            r.running = false;
+            r.variants.clear();
+        }
+        let _ = report_delete(
+            State(state.clone()),
+            Json(ReportName { name: name.clone() }),
+        )
+        .await
+        .unwrap();
+        assert!(!path.exists());
+        assert!(!lines_dir.exists());
+        assert!(lock_unpoisoned(&state.report_cache).is_empty());
+    }
+
+    #[tokio::test]
+    async fn build_spot_and_set_positions_keep_solver_positions_synced() {
+        let state = Arc::new(AppState::default());
+        let req: SpotRequest = serde_json::from_value(serde_json::json!({
+            "board": "Ks9h5d3c2s",
+            "range_oop": "AA",
+            "range_ip": "KK",
+            "starting_pot": 10.0,
+            "effective_stack": 20.0,
+            "positions": ["BB", "BTN"],
+            "oop": [
+                {"bet": "", "raise": "", "donk": ""},
+                {"bet": "", "raise": "", "donk": ""},
+                {"bet": "50", "raise": "", "donk": ""}
+            ],
+            "ip": [
+                {"bet": "", "raise": "", "donk": ""},
+                {"bet": "", "raise": "", "donk": ""},
+                {"bet": "50", "raise": "", "donk": ""}
+            ]
+        }))
+        .unwrap();
+        let _ = build_spot(State(state.clone()), Json(req)).await.unwrap();
+
+        let (solver, _) = session_solver(&state).unwrap();
+        assert_eq!(
+            lock_unpoisoned(&solver).positions,
+            Some(["BB".into(), "BTN".into()])
+        );
+        assert_eq!(
+            lock_unpoisoned(&state.status)
+                .spot_request
+                .as_ref()
+                .and_then(|r| r.positions.clone()),
+            Some(["BB".into(), "BTN".into()])
+        );
+
+        // Renaming via set_positions updates both status and solver.
+        let _ = set_positions(
+            State(state.clone()),
+            Json(PositionsRequest {
+                positions: Some(["SB".into(), "CO".into()]),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            lock_unpoisoned(&solver).positions,
+            Some(["SB".into(), "CO".into()])
+        );
+        assert_eq!(
+            lock_unpoisoned(&state.status)
+                .spot_request
+                .as_ref()
+                .and_then(|r| r.positions.clone()),
+            Some(["SB".into(), "CO".into()])
+        );
+
+        // Clearing positions clears both.
+        let _ = set_positions(
+            State(state.clone()),
+            Json(PositionsRequest { positions: None }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lock_unpoisoned(&solver).positions, None);
+        assert_eq!(
+            lock_unpoisoned(&state.status)
+                .spot_request
+                .as_ref()
+                .and_then(|r| r.positions.clone()),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn pf_build_and_pf_load_validate_before_stopping_running_session() {
+        let cfg: solver::preflop::PreflopConfig = serde_json::from_value(serde_json::json!({
+            "positions": ["SB", "BB"],
+            "posts": [0.5, 1.0],
+            "stack": 10.0,
+            "open_raises": [2.5],
+            "raise_mults": [],
+            "max_raises": 1,
+            "realization": "raw"
+        }))
+        .unwrap();
+        let solver = solver::preflop::PreflopSolver::new(cfg, preflop_equity()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let abandon = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(AppState::default());
+        pf_install_session(
+            &state,
+            PreflopSession {
+                solver: Arc::new(Mutex::new(solver)),
+                stop: stop.clone(),
+                abandon: abandon.clone(),
+                status: Arc::new(Mutex::new(PreflopStatus {
+                    state: "running".into(),
+                    ..Default::default()
+                })),
+                worker: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Invalid config in pf_build must NOT halt the running session.
+        let bad_cfg: solver::preflop::PreflopConfig = serde_json::from_value(serde_json::json!({
+            "positions": ["OnlyOne"],
+            "posts": [1.0],
+            "stack": 10.0,
+            "open_raises": [2.5],
+            "raise_mults": [],
+            "max_raises": 1,
+            "realization": "raw"
+        }))
+        .unwrap();
+        let err = pf_build(
+            State(state.clone()),
+            Query(PfBuildOptions::default()),
+            Json(bad_cfg),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(!stop.load(Ordering::Relaxed));
+        assert!(!abandon.load(Ordering::Relaxed));
+
+        // Reserved or missing save name in pf_load_game must NOT halt the running session.
+        for bad_name in ["CON", "pr7_nonexistent_save_999999"] {
+            let err = pf_load_game(
+                State(state.clone()),
+                Json(PfGameName {
+                    name: bad_name.into(),
+                    expected: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "{bad_name}");
+            assert!(!stop.load(Ordering::Relaxed), "{bad_name}");
+            assert!(!abandon.load(Ordering::Relaxed), "{bad_name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::default_threads;
+
+    #[test]
+    fn one_thread_per_physical_core() {
+        assert_eq!(default_threads(16, 32), 16); // SMT: Ryzen 5950X
+        assert_eq!(default_threads(10, 10), 10); // no SMT: Apple M1 Max
+        assert_eq!(default_threads(16, 4), 4); // limited to four
+        assert_eq!(default_threads(0, 1), 1);
     }
 }

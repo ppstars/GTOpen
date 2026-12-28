@@ -1,6 +1,7 @@
 // Position names of a two-player postflop spot (web/js/positions.js): the
 // page shows BB / BTN when the spot knows them and OOP / IP when it does not.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { cleanName, cleanPositions, positionLabel, tabLabel, samePositions, withPositions }
   from '../web/js/positions.js';
 
@@ -8,6 +9,10 @@ import { cleanName, cleanPositions, positionLabel, tabLabel, samePositions, with
 assert.equal(cleanName('  BB '), 'BB');
 assert.equal(cleanName('UTG+1'), 'UTG+1');
 assert.equal(cleanName('<b>BTN</b>'), 'bBTN/b');
+assert.equal(cleanName('<img src=x onerror=alert(1)>'), 'img src=x on');
+assert.equal(cleanName('  "CO" & \'x\' `y`  '), 'CO  x y');
+assert.equal(cleanName('hello world !'), 'hello world');
+assert.equal(cleanName('<>&"\'`'), '');
 assert.equal(cleanName('a-very-long-seat-name'), 'a-very-long-');
 for (const none of [null, undefined, '', '   ']) assert.equal(cleanName(none), '');
 
@@ -56,6 +61,24 @@ assert.deepEqual(withPositions(null, null), {});
   assert.equal(sweepDecision(rep(0)), "OOP's first flop bet");
   assert.equal(sweepDecision(rep(1)), "IP's flop bet after a check");
   assert.equal(sweepDecision(rep(1, ['BB', ''])), "IP's flop bet after a check");
+}
+
+// the SPOT line at the top: the names of the spot that is open, whatever SETUP holds by now
+{
+  const { sidesText } = await import('../web/js/positions.js');
+  assert.deepEqual([['BB', 'BTN'], ['', 'BTN'], null].map(sidesText), ['OOP BB · IP BTN', 'OOP · IP BTN', 'OOP · IP']);
+  const app = readFileSync(new URL('../web/js/app.js', import.meta.url), 'utf8');
+  const from = app.indexOf('function renderStrip()'), to = app.indexOf('  const amount = x =>', from);
+  assert.ok(from > 0 && to > from);
+  const line = {}, open = { board: 'Ks7h2d', positions: ['BB', 'BTN'] };
+  const state = { built: true, builtSpot: open }, typed = ['SB', 'CO'];
+  const render = new Function('stripSource', 'renderStripBoard', 'isThreeWay', '$', 'state', 'browser', 'positionNames', 'sidesText', 'SEAT_DEFAULTS',
+    `${app.slice(from, to)} } return renderStrip;`)(() => open, () => {}, spot => Array.isArray(spot.ranges), () => line, state, { positions: ['BB', 'BTN'] }, () => typed, sidesText, []);
+  render();
+  assert.equal(line.textContent, 'OOP BB · IP BTN');
+  state.built = false; // nothing open: the line describes the spot on the page
+  render();
+  assert.equal(line.textContent, 'OOP SB · IP CO');
 }
 
 console.log('positions: ok');

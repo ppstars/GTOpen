@@ -32,7 +32,7 @@ assert.equal(last(), 'GET /api/locks');
 await api.solve({ max_iterations: 10, engine: 'gpu', algorithm: 'dcfr' });
 assert.equal(last(), 'POST /api/solve');
 
-// a three-player spot uses its own, and asks for no locks
+// a three-player spot uses its own endpoints, including node locks
 await api.buildSpot(THREE);
 assert.equal(last(), 'POST /api/mw/spot');
 assert.equal(spotPlayers(), 3);
@@ -43,15 +43,27 @@ for (const [fn, url] of [
   [() => api.stop(), 'POST /api/mw/stop'],
   [() => api.status(), 'GET /api/mw/status'],
   [() => api.save('x'), 'POST /api/mw/save'],
+  [() => api.lock([], { kind: 'freeze' }, 'root', 'own'), 'POST /api/mw/lock'],
+  [() => api.unlock([]), 'POST /api/mw/unlock'],
+  [() => api.locks(), 'GET /api/mw/locks'],
+  [() => api.locksList(), 'GET /api/mw/locks/list'],
+  [() => api.locksClear(), 'POST /api/mw/locks/clear'],
+  [() => api.lockHistory(), 'GET /api/mw/locks/history'],
+  [() => api.lockUndo(), 'POST /api/mw/locks/undo'],
+  [() => api.lockRedo(), 'POST /api/mw/locks/redo'],
 ]) {
   await fn();
   assert.equal(last(), url);
 }
-const before = calls.length;
+// older servers without 3-way locks (404) degrade read calls to empty defaults
+replies = {
+  '/api/mw/locks': new Error('gone'),
+  '/api/mw/locks/history': new Error('gone'),
+  '/api/mw/locks/list': new Error('gone'),
+};
 assert.deepEqual(await api.locks(), []);
 assert.deepEqual(await api.lockHistory(), { undo: [], redo: [] });
 assert.deepEqual(await api.locksList(), { locks: [], profile: [0, 0] });
-assert.equal(calls.length, before, 'no lock requests for three players');
 
 // one list of saved solves holds both kinds
 replies = { '/api/saves': ['btn-vs-bb'], '/api/mw/saves': [{ name: 'three', board: 'Ks7h2d9h', iteration: 100 }] };
@@ -89,5 +101,389 @@ assert.equal(st.tree.vram_mb, 300);
 // a current status passes through untouched
 replies = { '/api/mw/status': { state: 'done', elapsed_secs: 3, gpu: false, history: [], tree: { arena_mb: 7 } } };
 assert.deepEqual(await api.status(), replies['/api/mw/status']);
+
+// Three-player seat sanitization, HTML escaping at innerHTML sinks, and
+// folded-player EXPLOIT guard (web/js/browse.js).
+{
+  const { Browser, solvesEnded } = await import('../web/js/browse.js');
+  const prevDoc = globalThis.document;
+  const mkEl = tag => ({
+    tag, className: '', innerHTML: '', textContent: '', dataset: {},
+    style: {}, children: [], _listeners: {},
+    classList: {
+      _s: new Set(),
+      toggle(k, v) {
+        if (v === undefined) { if (this._s.has(k)) this._s.delete(k); else this._s.add(k); }
+        else if (v) this._s.add(k);
+        else this._s.delete(k);
+      },
+      contains(k) { return this._s.has(k); },
+    },
+    appendChild(c) { this.children.push(c); return c; },
+    append(...cs) { this.children.push(...cs); },
+    prepend(...cs) { this.children.unshift(...cs); },
+    addEventListener(ev, fn) { this._listeners[ev] = fn; },
+    contains() { return false; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  });
+  globalThis.document = {
+    activeElement: null,
+    createElement: mkEl,
+    getElementById: () => ({ textContent: '', className: '', classList: { add() {}, remove() {}, toggle() {} } }),
+  };
+  try {
+    const mkCell = () => {
+      const bars = { innerHTML: '', style: {} };
+      const fill = { style: {} };
+      const sub = { textContent: '' };
+      const classes = new Set();
+      return {
+        classList: {
+          toggle(k, v) { if (v) classes.add(k); else classes.delete(k); },
+          contains(k) { return classes.has(k); },
+        },
+        querySelector(s) { return s === '.bars' ? bars : s === '.fill' ? fill : s === '.sub' ? sub : null; },
+        setAttribute() {},
+      };
+    };
+    const emptyHands = [];
+    const mkBrowser = (over = {}) => Object.assign(Object.create(Browser.prototype), {
+      seats: ['BB', 'CO', 'BTN'],
+      positions: null,
+      player: 1,
+      mode: 'exploit',
+      path: [],
+      exploit: null,
+      _exploitLoading: false,
+      _exploitGen: 0,
+      view: {
+        node_type: 'action',
+        player: 0,
+        pot: 10,
+        board: ['Ks', '7h', '2d'],
+        actions: [{ kind: 'check', label: 'Check' }],
+        players: [{ hands: emptyHands }, { hands: emptyHands }, { hands: emptyHands }],
+        live: [true, false, true],
+      },
+      els: {
+        matrix: { style: { opacity: '.45' }, classList: { contains: () => false, toggle: () => {} }, children: [] },
+        legend: mkEl('div'),
+        eqStats: mkEl('div'),
+      },
+      cells: Array.from({ length: 169 }, mkCell),
+      handIdx: [new Map(), new Map(), new Map()],
+      boardSet: new Set(),
+      filterPreview: null,
+      filterMode: 'include',
+      filterCats: new Set(),
+      filterSuits: new Set(),
+      lockSel: new Set(),
+      actionColors: () => ['#5ca75f'],
+      renderStaleNote() {},
+      renderFilterState() {},
+      lockNodeLabel: () => '',
+      lockSummary: () => null,
+      lockedCellsAt: () => new Set(),
+      live: {},
+      ...over,
+    });
+
+    // 3-way posLabel sanitizes raw seat names via cleanName
+    const xss = mkBrowser({ seats: ['<img src=x onerror=alert(1)>', '<b>CO</b>', '<>"\'`'] });
+    assert.equal(xss.posLabel(0), 'img src=x on');
+    assert.equal(xss.posLabel(1), 'bCO/b');
+    assert.equal(xss.posLabel(2), 'P3', 'markup-only seat falls back to default label');
+
+    // innerHTML sinks escape even if a label somehow carries raw HTML characters
+    const raw = mkBrowser({ posLabel: () => '<img src=x onerror=alert(1)>' });
+    const bannerHost = mkEl('div');
+    raw.renderExploitBanner(bannerHost);
+    assert.doesNotMatch(bannerHost.children[0].innerHTML, /<img\b/i);
+    assert.match(bannerHost.children[0].innerHTML, /&lt;img src=x onerror=alert\(1\)&gt;/);
+
+    raw.renderEqStats();
+    assert.doesNotMatch(raw.els.eqStats.innerHTML, /<img\b/i);
+    assert.match(raw.els.eqStats.innerHTML, /&lt;img src=x onerror=alert\(1\)&gt;/);
+
+    const cmpHost = mkEl('div');
+    raw.renderComparePanel(cmpHost);
+    assert.doesNotMatch(cmpHost.innerHTML, /<img\b/i);
+    assert.match(cmpHost.innerHTML, /&lt;img src=x onerror=alert\(1\)&gt;/);
+
+    const blk = mkBrowser({
+      player: 0,
+      posLabel: () => '<img src=x onerror=alert(1)>',
+      view: {
+        node_type: 'action',
+        player: 0,
+        pot: 10,
+        board: ['Ks', '7h', '2d'],
+        actions: [{ kind: 'check', label: '<b>Check</b>' }],
+        players: [{ hands: [{ c1: 0, c2: 4, reach: 1, strategy: [1] }] }, { hands: emptyHands }, { hands: emptyHands }],
+        live: [true, false, true],
+      },
+    });
+    const blkHost = mkEl('div');
+    blk.renderBlockersPanel(blkHost);
+    assert.doesNotMatch(blkHost.innerHTML, /<img\b|<b>Check<\/b>/i);
+    assert.match(blkHost.innerHTML, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(blkHost.innerHTML, /&lt;b&gt;Check&lt;\/b&gt;/);
+
+    const liveLegend = mkBrowser({
+      player: 2,
+      posLabel: p => (p === 0 ? '<script>0</script>' : '<img src=x>'),
+    });
+    liveLegend.renderLegend();
+    assert.doesNotMatch(liveLegend.els.legend.children[0].innerHTML, /<script|<img/i);
+    assert.match(liveLegend.els.legend.children[0].innerHTML, /<b style="color:var\(--ink\)">&lt;script&gt;0&lt;\/script&gt; acts here<\/b>/);
+
+    // Folded player in 3-way EXPLOIT mode: never calls /api/mw/exploit, clears opacity, concise legend
+    let exploitLoads = 0;
+    const folded = mkBrowser({
+      player: 1, // live[1] === false
+      loadExploit() { exploitLoads++; },
+    });
+    assert.equal(folded.exploitUnavailable(), true);
+    folded.renderMatrix();
+    assert.equal(exploitLoads, 0, 'folded player must not trigger loadExploit');
+    assert.equal(folded.els.matrix.style.opacity, '', 'matrix opacity cleared for folded player');
+
+    const beforeFetch = calls.length;
+    await Browser.prototype.loadExploit.call(folded);
+    assert.equal(calls.length, beforeFetch, 'loadExploit itself is a no-op for a folded player');
+
+    folded.renderLegend();
+    assert.equal(folded.els.legend.children.length, 1);
+    assert.equal(folded.els.legend.children[0].textContent,
+      'EXPLOIT: CO has folded on this line, so there is no reply to work out.');
+    assert.doesNotMatch(folded.els.legend.children[0].textContent, /best reply gains/i);
+
+    const foldedBanner = mkEl('div');
+    folded.renderExploitBanner(foldedBanner);
+    assert.equal(foldedBanner.children[0].innerHTML,
+      '<b>EXPLOIT</b> CO has folded on this line, so there is no reply to work out.');
+
+    // Live player in 3-way EXPLOIT mode still triggers loadExploit and dims while loading
+    const live = mkBrowser({
+      player: 2, // live[2] === true
+      loadExploit() { exploitLoads++; },
+    });
+    assert.equal(live.exploitUnavailable(), false);
+    live.renderMatrix();
+    assert.equal(exploitLoads, 1, 'live player still loads exploit');
+    assert.equal(live.els.matrix.style.opacity, '.45');
+
+    // 2-player spot is never marked exploitUnavailable
+    const hu = mkBrowser({
+      seats: null,
+      player: 1,
+      view: {
+        node_type: 'action', player: 0, pot: 10, board: ['Ks', '7h', '2d'],
+        actions: [{ kind: 'check', label: 'Check' }],
+        players: [{ hands: emptyHands }, { hands: emptyHands }],
+      },
+    });
+    assert.equal(hu.exploitUnavailable(), false);
+
+    // 3-way canPickHands() requires serverLevel >= 44 and viewing the acting player
+    const picker3 = mkBrowser({ player: 0, serverLevel: 44 });
+    assert.equal(picker3.canPickHands(), true, '3-way acting player can pick hands on server level 44');
+    const oldServer3 = mkBrowser({ player: 0, serverLevel: 43 });
+    assert.equal(oldServer3.threeWayLocksSupported(), false, 'server level 43 disables 3-way lock editing');
+    assert.equal(oldServer3.canPickHands(), false, 'server level 43 disables 3-way hand picking');
+    const nonActor3 = mkBrowser({ player: 2, serverLevel: 44 });
+    assert.equal(nonActor3.canPickHands(), false, '3-way non-acting player cannot pick hands');
+
+    // 3-way keepsOwnOnly() stays true even before /api/version resolves (null/0)
+    assert.equal(mkBrowser({ serverLevel: null }).keepsOwnOnly(), true);
+    assert.equal(mkBrowser({ serverLevel: 0 }).keepsOwnOnly(), true);
+
+    // solvesEnded uses `solves` so stale-solve note clears after lock restart (iter 100 -> 45)
+    assert.equal(solvesEnded({ state: 'done', iteration: 100, solves: 1 }), 1);
+    assert.equal(solvesEnded({ state: 'running', iteration: 20, solves: 2 }), 1);
+    assert.equal(solvesEnded({ state: 'done', iteration: 45, solves: 2 }), 2);
+
+    // clearPendingAfterSolve syncs server locks_moved on every 3-way refresh
+    // (loaded saves, multi-tab edits, stopped solves, and completed solves),
+    // and reset() invalidates in-flight noteLockEdit() baselines from an old session.
+    {
+      let statusResp = { state: 'done', iteration: 100, solves: 1, locks_moved: false };
+      const origStatus = api.status;
+      api.status = async () => statusResp;
+      try {
+        const b = mkBrowser({
+          pendingLockEdits: 0,
+          _pendingBase: null,
+          _pendingGen: 0,
+          _refreshGen: 1,
+          renderLocksBar: () => {},
+        });
+        // Initial clean sync
+        b.clearPendingAfterSolve();
+        await Promise.resolve();
+        assert.equal(b.pendingLockEdits, 0);
+
+        // Multi-tab edit flips server locks_moved=true AFTER clean initial sync
+        statusResp = { state: 'done', iteration: 100, solves: 1, locks_moved: true };
+        b.clearPendingAfterSolve();
+        await Promise.resolve();
+        assert.equal(b.pendingLockEdits, 1, 'multi-tab locks_moved=true turns on stale warning');
+
+        // Stopped solve increments solves but leaves locks_moved=true -> keep warning
+        statusResp = { state: 'stopped', iteration: 100, solves: 2, locks_moved: true };
+        b.clearPendingAfterSolve();
+        await Promise.resolve();
+        assert.equal(b.pendingLockEdits, 1, 'stopped solve leaving locks_moved=true keeps warning');
+
+        // Completed solve with locks_moved=false -> clears warning even if solves reset
+        statusResp = { state: 'done', iteration: 45, solves: 1, locks_moved: false };
+        b.clearPendingAfterSolve();
+        await Promise.resolve();
+        assert.equal(b.pendingLockEdits, 0, 'completed solve with locks_moved=false clears warning');
+
+        // Late noteLockEdit() status response from session A ignored after reset()
+        let resolveLate;
+        api.status = () => new Promise(r => { resolveLate = r; });
+        const b2 = mkBrowser({
+          pendingLockEdits: 0,
+          _pendingBase: null,
+          _pendingGen: 0,
+          _refreshGen: 1,
+          _exploitGen: 0,
+          lockSel: new Set(),
+          lockCells: new Map(),
+          saveLockCells: () => {},
+          dropWhy: () => {},
+          renderLocksBar: () => {},
+        });
+        b2.noteLockEdit();
+        b2.reset();
+        resolveLate({ state: 'done', iteration: 100, solves: 7, locks_moved: true });
+        await Promise.resolve();
+        assert.equal(b2._pendingBase, null, 'stale session A baseline must not leak into session B');
+      } finally {
+        api.status = origStatus;
+      }
+    }
+
+    // R3-02: lock button rendered for root stays bound to root viewPath and
+    // ignores clicks while navigation to a child node is in flight.
+    {
+      const sent = [];
+      const origLock = api.lock;
+      api.lock = async (path, mode, label) => {
+        sent.push({ path, mode, label });
+        return { ok: true, frozen: 0, history: { undo: [], redo: [], profile_players: [], locked_nodes: 1 } };
+      };
+      try {
+        const footNav = mkEl('div');
+        const navBrowser = mkBrowser({
+          player: 0,
+          serverLevel: 44,
+          path: [{ type: 'action', index: 0 }], // user already started navigating to P1
+          viewPath: [], // rendered view is still P0 at root
+          loadingNode: true,
+          lockSel: new Set(),
+          lockCells: new Map(),
+          forgetLockCells: () => {},
+          setLockHistory: () => {},
+          noteLockEdit: () => {},
+          refresh: () => {},
+          view: {
+            node_type: 'action',
+            player: 0,
+            pot: 10,
+            board: ['Ks', '9d', '4c'],
+            actions: [{ kind: 'check', label: 'Check' }],
+            players: [{ hands: emptyHands }, { hands: emptyHands }, { hands: emptyHands }],
+            live: [true, true, true],
+            history: [],
+          },
+        });
+        navBrowser.appendLockFooter(footNav, 'Ks9d4c root', []);
+        const freezeBtn = footNav.children[footNav.children.length - 1];
+        await freezeBtn._listeners.click();
+        assert.equal(sent.length, 0, 'mid-navigation click on stale lock button must be ignored');
+        navBrowser.loadingNode = false;
+        await freezeBtn._listeners.click();
+        assert.equal(sent.length, 1);
+        assert.deepEqual(sent[0].path, [], 'lock button stays bound to rendered nodePath, not mutated this.path');
+
+        // After reset() (e.g. LOAD of a new session), old rendered lock buttons ignore clicks
+        navBrowser._refreshGen = 1;
+        const footReset = mkEl('div');
+        navBrowser.appendLockFooter(footReset, 'Ks9d4c root', [], 1);
+        const oldBtn = footReset.children[footReset.children.length - 1];
+        navBrowser.saveLockCells = () => {};
+        navBrowser.dropWhy = () => {};
+        navBrowser.renderLocksBar = () => {};
+        navBrowser.reset();
+        await oldBtn._listeners.click();
+        assert.equal(sent.length, 1, 'lock button from previous session must ignore clicks after reset()');
+      } finally {
+        api.lock = origLock;
+      }
+    }
+
+    // R2-04 & R3-07: app.js checks api.locks() whenever state.built on LOAD/BUILD
+    // (treating fetch failure as null -> confirm, never silently []), and marks
+    // state.saved = false on lock edit.
+    const appSrc = await import('node:fs').then(fs => fs.readFileSync(new URL('../web/js/app.js', import.meta.url), 'utf8'));
+    assert.match(appSrc, /async function loadPicked\([\s\S]{0,600}const locks = state\.built \? await api\.locks\(\)\.catch\(\(\) => null\)/);
+    assert.match(appSrc, /locks === null[\s\S]{0,200}Could not check whether the current spot has node locks/);
+    assert.match(appSrc, /browser\.onLockEdit\s*=\s*\(\)\s*=>\s*\{\s*state\.saved\s*=\s*false;/);
+
+    // actorCombos excludes combos blocked by current board cards
+    const { cardFromString, comboIndex } = await import('../web/js/cards.js');
+    const ks = cardFromString('Ks');
+    const as = cardFromString('As');
+    const ah = cardFromString('Ah');
+    const kh = cardFromString('Kh');
+    const map0 = new Map([
+      [comboIndex(as, ks), 0], // blocked by Ks on board
+      [comboIndex(ah, kh), 1], // legal
+    ]);
+    const blkCombos = mkBrowser({
+      player: 0,
+      serverLevel: 44,
+      boardSet: new Set([ks]),
+      handIdx: [map0, new Map(), new Map()],
+    });
+    // AKs is row 0 (A), col 1 (K)
+    const akSuited = blkCombos.actorCombos(0, 1);
+    assert.deepEqual(akSuited.map(c => c.name), ['AhKh'], 'board-blocked AsKs excluded');
+
+    // 3-way appendLockFooter names BOTH opponents cleanly for player 2 (never 1 - 2 = -1)
+    const foot3 = mkEl('div');
+    const prevCreateTextNode = globalThis.document.createTextNode;
+    globalThis.document.createTextNode = text => ({ text });
+    const footerBrowser = mkBrowser({
+      player: 2,
+      serverLevel: 44,
+      freezeLine: true,
+      path: [{ type: 'action', index: 0 }, { type: 'action', index: 0 }, { type: 'action', index: 0 }],
+      pathLabels: ['Check', 'Check', 'Check'],
+      view: {
+        node_type: 'action',
+        player: 2,
+        pot: 10,
+        board: ['Ks', '7h', '2d'],
+        actions: [{ kind: 'check', label: 'Check' }],
+        players: [{ hands: emptyHands }, { hands: emptyHands }, { hands: emptyHands }],
+        live: [true, true, true],
+        history: [{ player: 0 }, { player: 1 }, { player: 2 }],
+      },
+    });
+    footerBrowser.rootBoard = () => 'Ks7h2d';
+    footerBrowser.appendLockFooter(foot3, 'Ks7h2d Check > Check > Check');
+    globalThis.document.createTextNode = prevCreateTextNode;
+    assert.match(foot3.children[0].dataset.tip, /BB and CO's earlier play stays free/, '3-way keep-earlier tooltip names both opponents');
+    assert.match(foot3.children[0].dataset.tip, /everyone may change/);
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+}
 
 console.log('two or three players: ok');

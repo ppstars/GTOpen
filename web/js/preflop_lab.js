@@ -6,6 +6,7 @@
 import { api } from './api.js';
 import { createPositionSizing, usesSituationalSizes } from './preflop_sizing.js';
 import { positionsFor, seatNameAt, straddleLabel } from './seat_names.js';
+import { writtenOver } from './file_name.js';
 import { unsupportedPreflopFeatures } from './version.js';
 import { createSeatStacks } from './preflop_stacks.js';
 import { createIcmControls } from './preflop_icm.js';
@@ -13,18 +14,21 @@ import { RARE_STEP, HOW_LABEL, frequencyText, frequencyDetail, lineStatus, lineN
 import { studyTarget, studyGuide, studyEditorHint } from './preflop_study.js';
 import { publishedIteration, publicationKey, publicationLabel, showsPublicationBanner, supportsEarlyPreview, earlyPreviewRequest } from './preflop_preview.js';
 import { cellInfo } from './cards.js';
+import { initRangeCopy, classEntries } from './range_copy.js';
 import { paintGridText } from './cell_text.js';
 import { actionText, formatPreflopView } from './preflop_actions.js';
+import { classAt, createPreflopLocks, discardMessage, lockStamp, LOCK_SERVER_LEVEL } from './preflop_locks.js';
 import { blindSizes, blindPosts, smallBlindBb, unraisedWinner } from './preflop_blinds.js';
 import { createStraddle, preflopOrder, straddleConfig, straddleSeats } from './preflop_straddle.js';
 import { renderModelEvidence, renderEvidenceLink } from './model_evidence.js';
-import { editPostflopBoxes, hasContextualBetting, postflopBoxes } from './postflop_context.js';
+import { editPostflopBoxes, hasContextualBetting, postflopBoxes, usualFoldToPot } from './postflop_context.js';
 import { defaultGame } from './rangelab_ref.js';
 import { initPreflopTrust } from './preflop_trust.js';
 import { createLeafNet, NEW_GAME_MODEL, valueTip } from './preflop_leafnet.js';
 import { blockersConfig, blockersOf } from './preflop_blockers.js';
 import { anteBy, anteConfig, anteOf, sameAnte, usesBbAnte } from './preflop_ante.js';
 import { createSplashBox, sameSplash, usesSplash } from './preflop_splash.js';
+import { createSideGame, sameSideGame, usesSevenDeuce, usesSideGame } from './preflop_side_game.js';
 import { JAM_PCT_DEFAULT, jamConfig, jamPct, jamPctOf, sameJam, scenarioJamPct } from './preflop_jam.js';
 import { BRUSH_ACTIONS, DRAW_ORDER, pureBrush, setShare, brushParts, handBrush, brushText, rangeTotals, copyChart, pasteChart,
   wheelActions, nudgeHand, rememberMix, mixBrush, sameMix } from './preflop_brush.js';
@@ -120,19 +124,33 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
   const seatStacks = createSeatStacks(els, positionsFor, () => estSoon());
   const straddle = createStraddle(els, positionsFor, () => estSoon());
   localStorage.removeItem(OLD_LEARNED_STORE);
-  // The splash box gives way to tournament payouts: no splash pot in a tournament.
+  // The splash box and the side game give way to tournament payouts: a tournament has neither.
   const splashBox = createSplashBox(els.splash);
-  const syncSplash = () => splashBox.hold('icm' in icmControls.scenario());
-  const icmControls = createIcmControls(els, positionsFor, () => { syncSplash(); estSoon(); }, seatStacks);
-  syncSplash();
+  const sideGame = createSideGame({ select: els.sideGame, box: els.sideGameBox, players: els.players }, positionsFor, () => estSoon());
+  const syncCashOnly = () => {
+    const payouts = 'icm' in icmControls.scenario();
+    splashBox.hold(payouts);
+    sideGame.hold(payouts);
+  };
+  const icmControls = createIcmControls(els, positionsFor, () => { syncCashOnly(); estSoon(); }, seatStacks, () => leafNets.three());
+  syncCashOnly();
   const leafNets = createLeafNet();
   // a new game prices three-player flops with the three-player net only on a server that knows it
   // and has blockers in a tournament game only on one that takes the two together
   let serverLevel = 0;
-  const onServer = info => { serverLevel = info?.server_level ?? 0; leafNets.server(info); };
-  api.version().then(onServer).catch(() => onServer(null));
+  const legacyServer = () => serverLevel > 0 && serverLevel < LOCK_SERVER_LEVEL;
+  const onServer = info => { serverLevel = info?.server_level ?? 0; leafNets.server(info); icmControls.server(info); };
+  const versionReady = api.version().then(onServer).catch(() => onServer(null));
   // hero mode's trust dial, fed by every status poll
-  const trustDial = els.trust ? initPreflopTrust(els.trust, { toast, positions: () => S.positions || [] }) : null;
+  const trustDial = els.trust ? initPreflopTrust(els.trust, {
+    toast, positions: () => S.positions || [],
+    applyTrust: async (t, requiredStamp = null) => {
+      if (heroBusy) throw new Error('Wait for the table change to finish.');
+      heroBusy++;
+      try { await modelWrite(expected => api.pfTrust(t, expected), requiredStamp); }
+      finally { heroBusy--; startPolling(); }
+    },
+  }) : null;
   // Range source: this game's solve, or the pre-solved GTO charts walked
   // as a tree (no build or solve). Each source keeps its own line.
   const canon = { on: false, summary: null, tag: null, variant: null, depth: null, lines: {} };
@@ -162,6 +180,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     '<path d="M8 6.2v3.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
     '<circle cx="8" cy="11.7" r=".85" fill="currentColor"/></svg>';
   els.nodeTitle.before(reachWarning);
+  let refreshCopyMenu = () => {}; // an open "copy range" menu follows the chart
   const nodeEvidence = document.createElement('div');
   nodeEvidence.id = 'pfl-node-evidence';
   nodeEvidence.className = 'hidden';
@@ -185,8 +204,9 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     built: false,
     formCfg: null,  // visible settings at build/load; independent of saved model metadata
     builtCfg: null, // actual engine config, including a loaded game's original model
-    gameSaved: false, // current solve persisted via SAVE GAME / load (gates discard confirms)
-    savedName: null,  // on-disk name behind gameSaved (the save chip)
+    staleGame: false, // the game on screen is not the server's: 'gone' (GTOpen was restarted) or 'other' (another one is open)
+    savedStamp: null, // revision persisted by SAVE GAME / load
+    savedName: null,  // on-disk name shown in the save chip
     cursor: [],     // action indices to the node being VIEWED
     lineP: [],      // the full line (cursor is always a prefix of it)
     lineHist: null, // /api/preflop/node history for lineP (ribbon source)
@@ -202,15 +222,14 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     model: null,     // per-seat {mode, profile, implied, label}; hero seat
     applied: null,   // last model actually sent to the solver (drives 🔒)
     appliedSeatSigs: [], // per-seat signatures of what the engine has
+    appliedPostflopSigs: [], // tendencies travel with the table but do not reset learning
+    syncingSeats: false, // a newer status needs its matching session before APPLY
+    solveFrom: null, // revision on which our accepted SOLVE started
     appliedHero: null,   // hero seat the ENGINE actually has (null = off, undefined = read failed)
     heroPending: false,  // hero chosen but deferred until a solve exists
     lastApplyWasSolve: false, // the badge reads "applied with this solve"
     activeModel: null, // value model of the built/loaded game
     multiwayModel: null, // multiway equity version reported by the engine
-    postflopDirty: false, // tendencies edited since the last table push —
-                          // excluded from the seat signature (a postflop-only re-send
-                          // must not read as "table changed"), but SOLVE and
-                          // SAVE GAME re-send the table when set
     engineFrozen: null,  // engine-truth frozen mask from /status, if reported
     solveRunning: false, // mirrors status "running" (table changes refused)
     stopRequested: false, // STOP clicked here and the solve has not ended yet
@@ -277,22 +296,25 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
   saveChip.className = 'dim mono';
   saveChip.style.cssText = 'font-size:10px;margin-top:4px;display:flex;gap:5px;align-items:center;flex-wrap:wrap';
   els.saveGame.closest('.btn-row').after(saveChip);
+  const saveStamp = () => lockBox.stamp || 'legacy';
+  const gameSaved = () => S.savedStamp === saveStamp();
   function renderSaveState() {
     saveChip.classList.toggle('hidden', canon.on);
     els.saveGame.classList.toggle('hidden', canon.on);
     if (canon.on) return;
-    const solved = S.built && lastIter >= 1;
+    const solved = S.built && !S.staleGame && lastIter >= 1;
     els.saveGame.disabled = !solved;
     if (!solved) {
-      saveChip.textContent = S.built ? 'no solve yet · SAVE needs one' : 'nothing built yet';
+      saveChip.textContent = S.staleGame ? 'nothing to save · that game is closed'
+        : S.built ? 'no solve yet · SAVE needs one' : 'nothing built yet';
       saveChip.dataset.tip = 'A save stores the solved strategies.';
       return;
     }
-    const name = S.gameSaved && S.savedName ? S.savedName : `${S.positions.length}-max ${els.stack.value}bb`;
+    const name = gameSaved() && S.savedName ? S.savedName : `${S.positions.length}-max ${els.stack.value}bb`;
     saveChip.innerHTML = `<span>${esc(name)}</span><span>·</span><span>iter ${lastIter}</span><span>·</span>` +
-      `<b style="color:${S.gameSaved ? '#8fbf8a' : '#e4c377'}">${S.gameSaved ? 'saved' : 'unsaved'}</b>`;
-    saveChip.dataset.tip = S.gameSaved
-      ? 'On disk. Solving or changing the table makes it unsaved.'
+      `<b style="color:${gameSaved() ? '#8fbf8a' : '#e4c377'}">${gameSaved() ? 'saved' : 'unsaved'}</b>`;
+    saveChip.dataset.tip = gameSaved()
+      ? 'On disk. Solving, editing a lock or changing the table makes it unsaved.'
       : 'Not on disk. SAVE writes the current solution.';
   }
 
@@ -482,7 +504,9 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
   const libraryPane = document.createElement('div');
   libraryPane.className = 'pfl-model-library-pane';
   [...manager.children].slice(1, -1).forEach(el => libraryPane.appendChild(el));
-  manager.querySelector('[role="status"]').before(libraryPane, els.editor);
+  // the manager's own line for messages: the editor has other status lines in it
+  const managerStatus = manager.querySelector('.pfl-model-manager-status');
+  managerStatus.before(libraryPane, els.editor);
   manager.querySelector('[data-new-model]').addEventListener('click', () => openLibraryEditor(null));
   els.modelBox.before(managerButton);
   document.body.appendChild(manager);
@@ -509,11 +533,11 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     const next = new Set(deletedModels);
     keys.forEach(key => remove ? next.add(key) : next.delete(key));
     try { localStorage.setItem(deletedModelsKey, JSON.stringify([...next])); }
-    catch { manager.querySelector('[role="status"]').textContent = 'Could not save model-menu preferences in this browser.'; return; }
+    catch { managerStatus.textContent = 'Could not save model-menu preferences in this browser.'; return; }
     deletedModels = next;
     renderModel();
     const message = remove ? `${keys.length === 1 ? 'Model' : `${keys.length} models`} removed.` : 'Model restored';
-    if (manager.open) manager.querySelector('[role="status"]').textContent = message;
+    if (manager.open) managerStatus.textContent = message;
     else toast(message);
   }
   let managerSignature = '';
@@ -563,19 +587,42 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     }));
   }
 
-  // The server refuses table/hero changes while a solve runs (HTTP 409); the
-  // API layer formats that as "409 — …", so key off the status, not the text.
-  const errText = e => e && e.status === 409
-    ? 'a solve is running — STOP it or let it finish before changing the table'
-    : (e && e.message) || String(e);
+  const errText = e => e?.message || String(e);
+
+  // The next step of APPLY/SOLVE/SAVE must use the revision returned by
+  // our write. A separate status read might already include someone else's edit.
+  async function modelWrite(send, requiredStamp = null) {
+    if (S.staleGame || S.syncingSeats || switching || starting || lockBox.busy || !S.built
+      || (!lockBox.stamp && !legacyServer())) {
+      throw new Error('Refresh the preflop game before changing the table.');
+    }
+    if (requiredStamp && lockBox.stamp !== requiredStamp) {
+      throw new Error('The game changed before applying this edit. Refresh and try again.');
+    }
+    const expected = lockBox.stamp;
+    let out;
+    try { out = await send(expected || undefined); }
+    catch (e) { startPolling(); throw e; }
+    if (expected) {
+      const next = out.lock_state;
+      if (S.staleGame || !lockStamp(next) || next.session_id !== lockBox.session
+        || (lockBox.stamp !== expected && lockBox.stamp !== lockStamp(next))) {
+        startPolling();
+        throw new Error('The game changed while applying the table. Refresh before continuing.');
+      }
+      lockBox.sync(next);
+      renderSaveState();
+    }
+    return out;
+  }
 
   // All hero calls go through here so poll() can tell when a /status
   // response predates an in-flight (or just-landed) hero change and must
   // not "resync" the dropdown back to the stale engine value.
   let heroBusy = 0, heroEpoch = 0;
-  async function heroCall(seat) {
+  async function heroCall(seat, requiredStamp = null) {
     heroBusy++; heroEpoch++;
-    try { return await api.pfHero(seat); }
+    try { return await modelWrite(expected => api.pfHero(seat, expected), requiredStamp); }
     finally { heroBusy--; heroEpoch++; }
   }
 
@@ -591,12 +638,53 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
         cell.className = 'cell';
         cell.innerHTML =
           `<div class="bars"></div><div class="fill"></div>` +
-          `<div class="tag">${cellInfo(i, j).label}</div><div class="sub"></div>`;
+          `<div class="tag">${esc(cellInfo(i, j).label)}</div><div class="sub"></div>`;
         m.appendChild(cell);
         S.cells.push(cell);
       }
     }
   })();
+
+  let checking = false, switching = false, starting = false;
+  const lockBox = createPreflopLocks({
+    els, cells: S.cells, api, toast,
+    context: () => ({
+      level: serverLevel, path: S.cursor, running: S.solveRunning,
+      blocked: S.staleGame || S.syncingSeats || switching || starting || heroBusy > 0 || canon.on || !S.built,
+      seat: (index, label) => seatShown()(S.positions[index] ?? label),
+      hero: S.appliedHero == null ? '' : S.positions[S.appliedHero],
+    }),
+    go(path) {
+      if (!path.every((a, i) => a === S.lineP[i])) S.lineP = [...path];
+      S.cursor = path;
+      refresh();
+    },
+    onEdit(changed) {
+      if (changed) {
+        S.savedStamp = null;
+        S.lastGaps = null;
+        renderSaveState();
+      }
+      // One status read drives one coherent refresh, even after a no-op
+      // or a rejected edit. Never reactivate the previous decision first.
+      lastPublicationKey = '';
+      startPolling();
+    },
+    solve: expected => solveTree(expected),
+  });
+
+  function resetGameControls(game) {
+    gameShown();
+    lockBox.reset(game);
+    trustDial?.update(null);
+    S.syncingSeats = false;
+    S.solveFrom = null;
+    S.solveRunning = game.state === 'running';
+    S.stopRequested = false;
+    S.lastState = null;
+    S.runStart = null;
+    lastPublicationKey = '';
+  }
 
   // ----- config -----
   // Scenarios: the built-in PRESETS plus the user's saved ones
@@ -626,7 +714,8 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     // after the rake fields: ICM re-reads them as the numbers to restore
     icmControls.restore(p);
     splashBox.set(p.splash);
-    syncSplash();
+    sideGame.restore(p);
+    syncCashOnly();
     // Scenarios configure fresh games and carry no model choice: picking one
     // goes back to the default net after a loaded game showed its own, and
     // starts fresh when the loaded game was valued another way than a new
@@ -646,6 +735,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     ante: +els.ante.value, anteBy: anteBy(els.anteBy.value), rakePct: +els.rakePct.value, rakeCap: +els.rakeCap.value,
     rakeType: els.rakeType.value,
     splash: splashBox.amount(),
+    ...sideGame.scenario(),
     // ICM owns the rake fields while it is on (they show 0): last, so its
     // remembered numbers replace the zero the form is displaying
     ...icmControls.scenario(),
@@ -661,6 +751,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       k === 'rakeType' ? sameRakeType(s, cur) :
       k === 'ante' || k === 'anteBy' ? sameAnte(s, cur) :
       k === 'splash' ? sameSplash(s, cur) :
+      k === 'sideGame' ? sameSideGame(s, cur, positionsFor(cur.players)) :
       k === 'straddle' ? Number(s.straddle || 0) === v :
       k === 'straddleType' || k === 'straddleSeat' || k === 'straddleFirst' || k === 'straddleAmounts' ? String(s[k] || '') === v :
       k === 'opens' || k === 'mult' ? String(s[k]).replace(/\s/g, '') === String(v).replace(/\s/g, '') : s[k] === v);
@@ -756,11 +847,13 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     try { e = await api.pfEstimate(config()); }
     catch (err) {
       if (seq !== estSeq) return; // superseded by a newer request
+      sideGame.showWorth(null);
       els.estimate.textContent = `\u26a0 ${err.message}`;
       els.estimate.classList.add('bad');
       return;
     }
     if (seq !== estSeq) return; // stale response: a newer one is coming
+    sideGame.showWorth(e.side_gains);
     // how big the game is, what memory it needs and where it will solve
     let view;
     try { view = estimateView(e); }
@@ -831,6 +924,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       ...straddleConfig(positions, currentScenario()),
       ...anteConfig(els.ante.value, els.anteBy.value),
       ...splashBox.config(),
+      ...sideGame.config(),
       limp: els.limp.checked,
       open_raises: nums(els.opens.value),
       raise_mults: nums(els.mult.value),
@@ -898,18 +992,77 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     els.prog.classList.add('hidden');
   }
 
-  async function buildGame() {
-    // pf_build stops-and-joins a running solve and replaces the session —
-    // mirror the LOAD guards (and the postflop BUILD) instead of destroying
-    // a solve without a word
-    if (S.solveRunning) {
-      if (!confirm('A solve is RUNNING — building a new game stops and discards it. Continue?')) return false;
-    } else if (S.built && lastIter > 0 && !S.gameSaved &&
-        !confirm('The current game has not been saved — building a new game discards its solve. Continue?')) {
-      return false;
+  // A transport error, a malformed reply and an empty server are different.
+  // Only the explicit no-game response authorizes the first build.
+  const noGame = e => e?.status === 400 && e.detail === 'no preflop game built yet';
+  async function readSession() {
+    try {
+      const game = await api.pfSession();
+      if (!game?.config || (!legacyServer() && !lockStamp(game.lock_state))) {
+        throw new Error('Incomplete preflop session.');
+      }
+      return game;
+    } catch (e) {
+      if (noGame(e)) return null;
+      throw e;
     }
-    // the server may have been restarted on a newer build since the page opened
-    try { onServer(await api.version()); } catch { /* no reply: an older server */ }
+  }
+
+  // Both LOAD and BUILD (including an automatic build from SOLVE) replace
+  // the one live game. Confirm even saved locks and locks at iteration zero.
+  async function replaceGame(doing, install) {
+    await initialGame;
+    if (checking || switching || starting || heroBusy || lockBox.busy) return false;
+    checking = true;
+    try {
+      // The server might have restarted since the page opened. Check its
+      // level before deciding which stamp to send. Preserve staged settings
+      // if the initial read failed and a live session is discovered now.
+      try { onServer(await api.version()); } catch { /* use the last known level */ }
+      await checkGame();
+      // With its own game gone, the page can still build or load one: the
+      // form is the user's. What is open now is read like an unknown session.
+      const lost = !!S.staleGame;
+      let recovered;
+      if (lost || (!S.built && !knownEmpty)) {
+        try { recovered = await readSession(); }
+        catch (e) { toast(`Cannot verify the current game. Try again. ${e.message}`, true); return false; }
+      }
+      if ((S.staleGame && !lost) || starting || heroBusy || lockBox.busy) return false;
+      const stamp = lost ? lockStamp(recovered?.lock_state) : lockBox.stamp || lockStamp(recovered?.lock_state);
+      const legacy = legacyServer();
+      if (!legacy && !stamp && ((S.built && !lost) || recovered)) {
+        toast('Refresh the page to verify the current preflop game.', true);
+        return false;
+      }
+      const message = discardMessage(doing, recovered ? {
+        running: recovered.state === 'running', unsaved: recovered.iteration > 0,
+        count: recovered.lock_state?.lock_count ?? recovered.locks?.length,
+      } : lost ? {} : {
+        running: S.solveRunning, unsaved: S.built && lastIter > 0 && !gameSaved(), count: lockBox.count,
+      });
+      if (message && !confirm(message)) return false;
+      switching = true;
+      stopPolling(pollEpoch);
+      ++refreshSeq;
+      lockBox.suspend();
+      knownEmpty = false; // a lost reply can still mean the swap took place
+      return await install(stamp || (legacy ? undefined : 'empty'));
+    } finally {
+      checking = false;
+      if (switching) {
+        switching = false;
+        if (S.built && !S.staleGame) {
+          startPolling();
+          if (!canon.on) refresh();
+        }
+      }
+    }
+  }
+  function buildGame() {
+    return replaceGame('Building a new game', buildFromForm);
+  }
+  async function buildFromForm(expectedGame) {
     let cfg;
     try { cfg = config(); } catch (e) { toast(e.message, true); return false; }
     // A GTOpen program from before these settings would ignore them and
@@ -920,6 +1073,8 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       sizing: usesSituationalSizes(cfg),
       bbAnte: usesBbAnte(cfg),
       splash: usesSplash(cfg),
+      sideGame: usesSideGame(cfg),
+      sevenDeuce: usesSevenDeuce(cfg),
       threeBetRake: usesThreeBetRake(cfg),
     };
     if (Object.values(requestedFeatures).some(Boolean)) {
@@ -947,46 +1102,48 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       `${expected ? `${expected.toLocaleString()} nodes · ` : ''}${Math.round(el / 1000)} s` +
       (expectedMs ? ` of about ${Math.max(1, Math.round(expectedMs / 1000))} s` : ''), expectedMs);
     try {
-      const info = await api.pfBuild(cfg, els.eq3?.checked ? 'three_way_table_v1' : null);
+      const info = await api.pfBuild(cfg, els.eq3?.checked ? 'three_way_table_v1' : null, expectedGame);
+      resetGameControls(info);
       S.multiwayModel = info.multiway_equity_model || S.multiwayModel;
       renderModelStrip();
       icmControls.showSummary(info.icm, cfg.positions);
-      if (!eqCold && expected > 0) {
-        const took = performance.now() - t0;
-        localStorage.setItem(BUILD_RATE_STORE, String(took / expected * 1e6));
-      }
-      localStorage.setItem('pfl-eq-built', '1');
+      try {
+        if (!eqCold && expected > 0) {
+          const took = performance.now() - t0;
+          localStorage.setItem(BUILD_RATE_STORE, String(took / expected * 1e6));
+        }
+        localStorage.setItem('pfl-eq-built', '1');
+      } catch { /* storage full: the game is built all the same */ }
       S.built = true;
       S.activeModel = cfg.realization;
-      S.gameSaved = false; // fresh tree: nothing of it is on disk
+      S.savedStamp = null; // fresh tree: nothing of it is on disk
       S.savedName = null;
       S.builtCfg = JSON.stringify(cfg);
       S.formCfg = JSON.stringify(cfg);
       S.positions = cfg.positions;
       S.cursor = [];
       S.lineP = [];
+      S.lineHist = null;
       S.model = {
         seats: cfg.positions.map(() => ({ mode: 'live', profile: null, implied: null, label: 'Solver' })),
         hero: null,
       };
+      Object.assign(S, seatSnapshot(S.model.seats));
       S.applied = null;
-      S.appliedSeatSigs = S.model.seats.map(seatSigOf);
       S.appliedHero = null;
       S.heroPending = false;
       S.lastApplyWasSolve = false;
-      S.postflopDirty = false;
       S.engineFrozen = null;
       S.lastGaps = null;
       closeEditor();
       renderModel();
       els.buildInfo.textContent = ''; // the size line above has the nodes, memory and engine
       progressSet(100, 'built \u2713');
-      setTimeout(() => { if (S.lastState !== 'running') progressHide(); }, 1500);
+      setTimeout(() => { if (!starting && !S.solveRunning) progressHide(); }, 1500);
       lastIter = 0;
       renderSaveState();
       renderModelStrip();
       clearRightPanel(); // uniform pre-solve strategies aren't worth showing
-      startPolling();
       return true;
     } catch (e) {
       toast(e.message, true);
@@ -1005,9 +1162,12 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
   // SOLVE builds first when there's nothing built yet or the settings
   // changed since the last build — one button does the right thing.
   els.solve.addEventListener('click', async () => {
+    await initialGame;
+    if (S.syncingSeats || starting || switching || heroBusy || lockBox.busy || S.solveRunning) return;
     els.solve.disabled = true;
     try {
-      if (!S.built || S.formCfg !== JSON.stringify(config())) {
+      await checkGame();
+      if (!S.built || S.staleGame || S.formCfg !== JSON.stringify(config())) {
         if (!(await buildGame())) return;
       }
       // staged table/hero edits apply here, so SOLVE is always one button:
@@ -1016,7 +1176,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       // postflopDirty: tendencies edits don't reset learning on either side,
       // but the engine's profile copy is stale until re-sent — push it so
       // saves/exports carry the edited player.
-      if (S.model && (pendingChanges().length || S.postflopDirty)) {
+      if (S.model && (pendingChanges().length || postflopDirty())) {
         if (!(await applyModel({ fromSolve: true, quiet: true }))) return;
       }
       // the table in the engine is the one being solved, whatever was staged
@@ -1027,21 +1187,45 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       if (S.model && S.model.hero == null && S.model.seats.every(m => m.mode !== 'live')) {
         toast('Every seat is fixed and no HERO is set — nothing to solve; the grids show those profiles.', true);
       }
-      progressSet(0, 'solving');
-      const request = { iterations: SOLVE_ITERS, target_gap: 0.005 };
-      await api.pfSolve(earlyPreviewRequest(request, true, await previewCapability));
-      S.gameSaved = false; // strategies are moving away from any on-disk copy
-      renderSaveState();
-      startPolling();
+      await solveTree(lockBox.stamp || undefined);
     } catch (e) { toast(errText(e), true); progressHide(); }
     finally { els.solve.disabled = false; }
   });
+
+  // The button beside the chart always re-solves the tree on screen. It
+  // must never rebuild it, even if the form has since been edited.
+  async function solveTree(expected) {
+    if (S.staleGame || S.syncingSeats || starting || switching || heroBusy || lockBox.busy || S.solveRunning) return;
+    starting = true;
+    lockBox.suspend();
+    ++refreshSeq;
+    stopPolling(pollEpoch);
+    try {
+      progressSet(0, 'solving');
+      const request = { iterations: SOLVE_ITERS, target_gap: 0.005, expected };
+      await api.pfSolve(earlyPreviewRequest(request, true, await previewCapability));
+      // The first status can already be terminal, even for a resumed run.
+      S.solveFrom = expected;
+      S.solveRunning = true;
+      S.runStart = Date.now();
+      renderModel();
+      S.savedStamp = null; // strategies are moving away from any on-disk copy
+      renderSaveState();
+    } catch (e) {
+      progressHide();
+      if (noGame(e)) gameChanged('gone'); else toast(e.message, true);
+    } finally {
+      starting = false;
+      lastPublicationKey = '';
+      startPolling();
+    }
+  }
   // STOP answers at once: the button and the progress line say "stopping"
   // from the click until the solve has really ended. The solve ends with one
   // last accuracy check, so that can take a few seconds.
   const STOP_LABEL = els.stop.textContent, STOP_TIP = els.stop.dataset.tip;
   function showStopping(stopping) {
-    els.stop.disabled = stopping;
+    els.stop.disabled = stopping || S.staleGame;
     els.stop.classList.toggle('busy', stopping);
     els.stop.textContent = stopping ? 'STOPPING\u2026' : STOP_LABEL;
     els.stop.dataset.tip = stopping
@@ -1049,14 +1233,14 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       : STOP_TIP;
   }
   els.stop.addEventListener('click', () => {
-    if (S.stopRequested) return;
+    if (S.staleGame || !S.built || switching || S.stopRequested) return;
     S.stopRequested = true;
     showStopping(true);
     // straight away, not at the next status poll
     progLab.textContent = progLab.textContent.replace(/^solving/, 'stopping');
     // follow the stop closely, so its end shows as soon as it happens
     startPolling(250);
-    api.pfStop().then(() => poll(), e => {
+    api.pfStop(lockBox.stamp || undefined).then(() => poll(), e => {
       // a swallowed failure would leave the button dead at "stopping…"
       S.stopRequested = false;
       showStopping(false);
@@ -1085,6 +1269,11 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
   refreshSavedGames();
 
   els.saveGame.addEventListener('click', async () => {
+    if (S.staleGame || switching || starting || heroBusy || lockBox.busy) return;
+    const origin = S.model;
+    let expected = lockBox.stamp;
+    const current = () => origin === S.model && !S.staleGame && !switching && !starting
+      && !heroBusy && !lockBox.busy && expected === lockBox.stamp;
     if (!S.built || lastIter < 1) return toast('solve something first — a save stores the solved strategies', true);
     if (pendingChanges().length) return toast('APPLY the unapplied table changes first — SAVE stores the engine’s table', true);
     const def = `${S.positions.length}-max ${els.stack.value}bb iter${lastIter}`;
@@ -1097,46 +1286,51 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       // overwrite check against the on-disk list, refreshed first so a save
       // made elsewhere (other tab, earlier session) still gets a warning
       await refreshSavedGames();
-      if (savedGameNames.includes(name) &&
-          !confirm(`"${name}" already exists — overwrite it?`)) return;
+      if (!current() || pendingChanges().length) return toast('Game changed. Save canceled.', true);
+      const there = writtenOver(savedGameNames, name);
+      if (there && !confirm(`"${there}" already exists — overwrite it?`)) return;
       // tendencies edited since the last apply live only client-side; the
       // save stores the SERVER's profiles — push them first (a postflop-only
       // re-send is free: set_table strips postflop from its reset comparison)
-      if (S.postflopDirty && !(await applyModel())) return;
-      const out = await api.pfSaveGame(name);
-      S.gameSaved = true; // it IS the on-disk copy now
+      if (postflopDirty()) {
+        if (!(await applyModel({ onTable: out => { expected = lockStamp(out.lock_state); } }))) return;
+        if (!current() || pendingChanges().length) return toast('Game changed. Save canceled.', true);
+      }
+      els.saveGame.textContent = 'SAVING…';
+      const out = await api.pfSaveGame(name, expected || undefined);
+      if (!current()) {
+        toast(`Saved “${name}”. The game has changed since that copy.`);
+        return;
+      }
+      S.savedStamp = saveStamp(); // it IS the on-disk copy now
       S.savedName = name;
       renderSaveState();
       toast(`game saved — "${name}" (iter ${out.iteration})`);
       refreshSavedGames();
-    } catch (e) { toast(e.message, true); }
-    finally { els.saveGame.disabled = false; renderSaveState(); }
+    } catch (e) { if (noGame(e)) gameChanged('gone'); else toast(e.message, true); }
+    finally { els.saveGame.textContent = 'SAVE'; renderSaveState(); }
   });
 
   els.savedSel.addEventListener('change', async () => {
     const name = els.savedSel.value;
     els.savedSel.value = '';
     if (!name) return;
-    // pf_load_game silently stops-and-joins a running solve and replaces the
-    // session — mirror the postflop load guards before letting it
-    if (S.solveRunning) {
-      if (!confirm('A solve is RUNNING — loading a game stops and discards it. Continue?')) return;
-    } else if (S.built && lastIter > 0 && !S.gameSaved &&
-        !confirm('The current game has not been saved — loading discards its solve. Continue?')) {
-      return;
-    }
-    progressSet(40, `loading “${name}”…`);
-    try {
-      const out = await api.pfLoadGame(name);
-      await applyLoadedGame(name, out);
-      progressSet(100, 'loaded \u2713');
-      setTimeout(() => { if (S.lastState !== 'running') progressHide(); }, 1500);
-    } catch (e) { progressHide(); toast(e.message, true); }
+    await replaceGame('Loading a game', async expected => {
+      progressSet(40, `loading “${name}”…`);
+      try {
+        const out = await api.pfLoadGame(name, expected);
+        await applyLoadedGame(name, out);
+        progressSet(100, 'loaded \u2713');
+        setTimeout(() => { if (!starting && !S.solveRunning) progressHide(); }, 1500);
+      } catch (e) { progressHide(); toast(e.message, true); refreshSavedGames(); }
+    });
   });
 
   /** Restore the whole lab session from a loaded game: config form, built
    *  state, seat models (profiles/frozen), and the solved tree view. */
   async function applyLoadedGame(name, out, opts = {}) {
+    resetGameControls(out);
+    if (!canon.on) clearRightPanel();
     const cfg = out.config;
     els.players.value = cfg.positions.length;
     els.stack.value = cfg.stack;
@@ -1163,51 +1357,38 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     // loaded numbers as the ones to give back when it is turned off
     icmControls.load(cfg);
     splashBox.set(cfg.splash);
-    syncSplash();
+    sideGame.load(cfg);
+    syncCashOnly();
     S.activeModel = cfg.realization || 'static';
     leafNets.load(cfg);
     S.built = true;
     syncScenarioSelection();
-    S.gameSaved = opts.onDisk !== false; // a LOADED game IS the on-disk copy; an adopted live session may not be
+    S.savedStamp = opts.onDisk !== false ? saveStamp() : null; // a LOADED game IS the on-disk copy; an adopted live session may not be
     S.savedName = opts.onDisk !== false ? name : null;
     S.builtCfg = JSON.stringify(cfg);
     S.formCfg = JSON.stringify(config());
     S.positions = cfg.positions;
-    S.cursor = [];
-    S.lineP = [];
-    S.lineHist = null;
-    // A game saved in HERO mode stores the hero frozen mask (everyone but
-    // the hero), not the user's table model — materializing that mask as
-    // explicit Frozen seat models would diverge from the engine the moment
-    // hero turns off (the engine restores its pre-hero flags; the client
-    // would keep phantom Frozen rows). pf_load_game seeds /status with the
-    // loaded hero, so read it first: with hero ON, frozen flags are
-    // hero-induced, not seat models.
-    let hero = null;
-    try {
-      const hst = await api.pfStatus();
-      if (hst && hst.hero !== undefined) hero = hst.hero == null ? null : +hst.hero;
-    } catch { /* older server: no hero on /status — flags stay explicit */ }
-    S.model = {
-      seats: (out.seats || []).map(st => st.profile
-        // painted: any paint in a loaded profile happened in an earlier
-        // session, so treat its buckets as painted — a stat edit must not
-        // silently regenerate over them (GENERATE stays explicit)
-        ? { mode: 'ruled', profile: st.profile, implied: null, label: st.profile.name,
-            stats: st.profile.response?.source_stats || st.profile.stats || null,
-            postflop: st.profile.postflop || null, selValue: `saved:${st.profile.name}`,
-            painted: true }
-        : (st.frozen && hero == null)
-          ? { mode: 'frozen', profile: null, implied: null, label: 'Frozen', selValue: 'frozen' }
-          : { mode: 'live', profile: null, implied: null, label: 'Solver', selValue: 'live' }),
-      hero,
-    };
-    S.applied = S.model.seats.map(m => m.mode);
-    S.appliedSeatSigs = S.model.seats.map(seatSigOf);
+    if (canon.on) {
+      canon.lines.solve = { cursor: [], lineP: [] };
+    } else {
+      S.cursor = [];
+      S.lineP = [];
+      S.lineHist = null;
+    }
+    // Older LOAD replies only report the hero via /status.
+    let hero = out.hero ?? null;
+    if (out.hero === undefined) {
+      try {
+        const hst = await api.pfStatus();
+        if (lockBox.stamp && hst?.session_id !== lockBox.session) { gameChanged(lostTo(hst)); return; }
+        hero = hst?.hero ?? null;
+      } catch { /* older server: no hero on /status — flags stay explicit */ }
+    }
+    S.model = { seats: sessionSeats(out, hero), hero };
+    Object.assign(S, seatSnapshot(S.model.seats));
     S.appliedHero = hero; // adopted engine truth (frozen arrives via /status)
     S.heroPending = false;
     S.lastApplyWasSolve = false;
-    S.postflopDirty = false;
     S.engineFrozen = null;
     S.lastGaps = null;
     S.multiwayModel = out.multiway_equity_model || null;
@@ -1219,8 +1400,10 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     icmControls.showSummary(out.icm, cfg.positions);
     els.buildInfo.textContent = `loaded “${name}”`;
     updateEstimate();
-    startPolling();
-    refresh();
+    if (!switching) {
+      startPolling();
+      if (!canon.on) refresh();
+    }
     if (!opts.quiet) toast(`loaded “${name}” — iter ${out.iteration}; RE-SOLVE continues converging`);
   }
 
@@ -1239,6 +1422,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     pollEpoch++;
   }
   function startPolling(every = 1000) {
+    if (S.staleGame) return;
     if (S.polling !== null) clearTimeout(S.polling);
     const epoch = ++pollEpoch;
     const tick = async () => {
@@ -1256,7 +1440,37 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     const he = heroEpoch; // hero changes during this fetch make st.hero stale
     let st;
     try { st = await api.pfStatus(); } catch { return; }
-    if (epoch !== pollEpoch || !st.state) return;
+    if (epoch !== pollEpoch || S.staleGame) return;
+    if (lockBox.stamp && st.session_id !== lockBox.session) { gameChanged(lostTo(st)); return; }
+    if (!st.state) return;
+    const previous = lockBox.stamp;
+    let externalSync = false;
+    if (previous && lockStamp(st) !== previous) {
+      if (!lockStamp(st) || st.revision < lockBox.revision || heroBusy || lockBox.busy) return;
+      // SOLVE advances exactly one revision without changing seat models.
+      // Any other advance may include another tab's /table. Status alone
+      // has only the effective frozen mask and no profiles.
+      if (S.solveFrom !== previous || st.revision !== lockBox.revision + 1) {
+        externalSync = true;
+        S.syncingSeats = true;
+        renderApplyState();
+        let session;
+        try { session = await readSession(); } catch { return; } // retry on the next poll
+        if (epoch !== pollEpoch || S.staleGame || heroBusy || lockBox.busy || lockBox.stamp !== previous) return;
+        if (session?.lock_state?.session_id !== lockBox.session) { gameChanged(session ? 'other' : 'gone'); return; }
+        if (lockStamp(session.lock_state) !== lockStamp(st)
+          || !Array.isArray(session.seats) || session.seats.length !== S.positions.length
+          || !session.seats.every(seat => seat && typeof seat === 'object')) return;
+        syncSeats(session);
+        // External revision advance (e.g. another tab set HERO and re-solved):
+        // never auto-send this tab's deferred HERO onto someone else's revision.
+        S.heroPending = false;
+      }
+    }
+    lockBox.sync(st);
+    if (lockBox.stamp && lockStamp(st) !== lockBox.stamp) return;
+    S.syncingSeats = false;
+    S.solveFrom = null;
     if (st.multiway_equity_model !== undefined && st.multiway_equity_model !== S.multiwayModel) {
       S.multiwayModel = st.multiway_equity_model;
       renderModelStrip();
@@ -1283,6 +1497,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     }
     trustDial?.update(st);
     const running = st.state === 'running';
+    const wasRunning = S.solveRunning;
     if (running !== S.solveRunning) {
       // the server refuses table/hero changes mid-solve (409) — mirror it
       S.solveRunning = running;
@@ -1332,7 +1547,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
         // st.iteration is the solver's CUMULATIVE counter (it survives
         // resumes and save/load) — baseline it so the bar measures THIS run
         S.runBase = st.iteration;
-        S.runStart = Date.now();
+        S.runStart ??= Date.now();
       }
       if (S.gap0 == null && st.gap_total > 0) S.gap0 = st.gap_total;
       // Progress is convergence toward the 0.005 bb gap target (log scale),
@@ -1345,7 +1560,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       S.runPct = Math.max(S.runPct,
         100 * Math.max(runIter / SOLVE_ITERS, Math.min(1, Math.max(0, gapProg))));
       progressSet(S.runPct, runningLabel(st, { clock, shown, earlyPreviews, stopping }));
-    } else if (S.lastState === 'running') {
+    } else if (wasRunning) {
       // a run just ended (target hit, max iterations, STOP — or a crash,
       // which the engine reports in `error` and must not read as a STOP)
       S.runBase = null;
@@ -1356,18 +1571,18 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       } else {
         progressSet(100, endedLabel(st, clock));
       }
-      setTimeout(() => { if (S.lastState !== 'running') progressHide(); }, 1200);
-      if (S.heroPending && S.model && S.model.hero != null && st.iteration > 0) {
-        reapplyHero(); // deferred hero: the table now has a solve to freeze
+      setTimeout(() => { if (!starting && !S.solveRunning) progressHide(); }, 1200);
+      if (!externalSync && S.heroPending && S.model?.hero != null && st.iteration > 0 && !st.error) {
+        reapplyHero(lockStamp(st)); // deferred hero: bound strictly to our own solve's revision
       }
     }
     S.lastState = st.state;
-    const nextPublicationKey = publicationKey(st);
+    const nextPublicationKey = [publicationKey(st), lockStamp(st), st.locks_moved, running].join('/');
     if (nextPublicationKey !== lastPublicationKey && S.built) {
       lastPublicationKey = nextPublicationKey;
       lastIter = shown;
       renderSaveState();
-      refresh(); // only a coherent published snapshot changed
+      if (!canon.on) refresh(); // only a coherent published snapshot changed
     }
     if (st.state !== 'running' && S.polling !== null && shown === lastIter) stopPolling(epoch);
   }
@@ -1423,6 +1638,8 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
   new ResizeObserver(updateRibbonScroll).observe(els.ribbon);
 
   function clearRightPanel() {
+    ++refreshSeq;
+    lockBox.hide();
     previewBanner.classList.add('hidden');
     reachWarning.className = 'pfl-reach-warning hidden';
     delete reachWarning.dataset.tip;
@@ -1440,23 +1657,112 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
   }
 
   let refreshSeq = 0;
+  // A status without a state has no game behind it.
+  const lostTo = st => (st?.state ? 'other' : 'gone');
+
+  /** Is the game on screen still the one on the server? Asked before SOLVE,
+   *  BUILD and LOAD: an idle page does not poll, so it cannot know yet that
+   *  GTOpen was restarted or that another tab opened a game. */
+  async function checkGame() {
+    if (!S.built || S.staleGame || !lockBox.stamp) return;
+    let st;
+    try { st = await api.pfStatus(); } catch { return; } // the request itself will say what is wrong
+    if (lockBox.stamp && st.session_id !== lockBox.session) gameChanged(lostTo(st));
+  }
+
+  // The game on screen is not the server's any more. Everything that acts on
+  // it goes dead, but the form stays the user's: SOLVE, BUILD and LOAD open
+  // the next game from here (`replaceGame`), and `gameShown` wakes the rest.
+  function gameChanged(why) {
+    S.staleGame = why;
+    stopPolling(pollEpoch);
+    S.solveRunning = false;
+    S.stopRequested = false;
+    S.lastState = null;
+    els.stop.classList.add('hidden');
+    for (const control of [els.hero, els.applyBtn, els.stop]) control.disabled = true;
+    renderSaveState();
+    els.modelBox.inert = true;
+    trustDial?.update(null);
+    progressHide();
+    lockBox.hide();
+    if (canon.on) return;
+    clearRightPanel();
+    els.nodeTitle.textContent = why === 'gone'
+      ? 'GTOpen was restarted and this game is closed. SOLVE builds it again, or load a saved game.'
+      : 'Another game is open now. Refresh the page to see it. SOLVE builds the game in the form instead.';
+  }
+
+  function gameShown() {
+    if (!S.staleGame) return;
+    S.staleGame = false;
+    els.modelBox.inert = false;
+    els.hero.disabled = false;
+    showStopping(false);
+  }
+
+  function nodeFailed(seq, error) {
+    if (seq !== refreshSeq) return;
+    if (noGame(error) && !canon.on) { gameChanged('gone'); return; }
+    clearRightPanel();
+    toast(error.message, true);
+    els.nodeTitle.textContent = 'Could not load this decision. ';
+    // Neither the old strip nor its lock buttons belong to the requested
+    // decision. Retry the current path without leaving old controls live.
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'btn ghost xs';
+    retry.textContent = 'Try again';
+    retry.addEventListener('click', () => {
+      if (els.nodeTitle.contains(retry)) refresh();
+    });
+    els.nodeTitle.append(retry);
+  }
+
   async function refresh() {
+    lockBox.suspend();
     if (canon.on) return refreshCanonical();
-    if (!S.built) return;
-    if (lastIter < 2) { clearRightPanel(); return; } // nothing meaningful before solving
+    if (S.staleGame) { if (!switching) gameChanged(S.staleGame); return; } // a build shows its own progress
+    if (!S.built || switching || starting || lockBox.busy) return;
+    if (lastIter < 2) {
+      clearRightPanel(); // the table can still have locks after a model reset
+      const seq = refreshSeq;
+      try {
+        const list = lockBox.enabled && !lockBox.listCurrent && !S.solveRunning ? await api.pfLocks() : null;
+        if (seq !== refreshSeq) return;
+        if (list && list.lock_state?.session_id !== lockBox.session) { gameChanged('other'); return; }
+        if (list && lockStamp(list.lock_state) !== lockBox.stamp) { lastPublicationKey = ''; startPolling(); return; }
+        lockBox.show(null, [], [], [], list);
+      } catch (e) { nodeFailed(seq, e); }
+      return;
+    }
     // poll-driven and click-driven refreshes race each other: an older
     // response resolving last must not repaint over the newer one
     const seq = ++refreshSeq;
     try {
       const needLine = S.cursor.length !== S.lineP.length;
-      const [view, lineView] = await Promise.all([
+      const [view, lineView, list] = await Promise.all([
         api.pfNode(S.cursor),
         needLine ? api.pfNode(S.lineP) : Promise.resolve(null),
+        lockBox.enabled && !S.solveRunning ? api.pfLocks() : null,
       ]);
       if (seq !== refreshSeq) return; // stale: superseded while in flight
+      if (lockBox.stamp) {
+        const stamp = lockStamp(view.publication);
+        if (view.publication?.session_id !== lockBox.session) { gameChanged('other'); return; }
+        if (stamp !== lockBox.stamp || (lineView && stamp !== lockStamp(lineView.publication))
+          || (list && stamp !== lockStamp(list.lock_state))) {
+          // A solve or an edit landed between the two reads. Re-fetch a
+          // coherent line before enabling any button on the old chart.
+          lastPublicationKey = '';
+          startPolling();
+          return;
+        }
+      }
       S.view = formatPreflopView(view, JSON.parse(S.builtCfg || '{}'));
       S.lineHist = lineView ? formatPreflopView(lineView, JSON.parse(S.builtCfg || '{}')).history : S.view.history;
-    } catch (e) { if (seq === refreshSeq) toast(e.message, true); return; }
+      lockBox.show(S.view, S.lineP, S.lineHist, actionColors(S.view.actions), list);
+    } catch (e) { nodeFailed(seq, e); return; }
     renderRibbon();
     renderNode();
   }
@@ -1505,11 +1811,14 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       el.appendChild(post);
     });
     const hist = S.lineHist || [];
+    const renderedLine = S.lineP.slice();
+    const seq = refreshSeq;
     const cursor = S.cursor.length;
     // spots the solve never really worked on (pre-solved GTO charts are not a solve: no marks)
     const levels = canon.on ? [] : segmentLevels(hist);
     hist.forEach((h, d) => {
       const seg = document.createElement('div');
+      const path = renderedLine.slice(0, d);
       const unsolved = levels[d] === 'unsolved';
       seg.className = 'hist-seg' + (d === cursor ? ' current' : '') + (unsolved ? ' unsolved' : '');
       const head = document.createElement('div');
@@ -1523,7 +1832,11 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
         const adaptive = S.model?.seats[si]?.profile?.response?.adaptive_from != null && !S.engineFrozen?.[si];
         head.title = adaptive ? 'Modeled ordinary actions; adaptive large-bet responses' : '';
         // a seat the charts fold automatically says why where its pot would be
-        head.innerHTML = `<span>${adaptive ? '↔ ' : locked ? '🔒 ' : ''}${esc(shown(h.actor_pos))}</span>` +
+        const point = !canon.on && lockBox.isLocked(path);
+        const badge = point ? '<span class="hist-lock" data-tip="Node lock at this decision.">🔒</span>'
+          : adaptive ? '↔ ' : locked ? '🔒 ' : '';
+        if (point) seg.classList.add('pfl-point-lock');
+        head.innerHTML = `<span>${badge}${esc(shown(h.actor_pos))}</span>` +
           (h.forced ? '<b class="no-chart">no chart</b>' : `<b>${h.pot.toFixed(1)}</b>`);
         const position = head.querySelector('span');
         position.dataset.modelSeat = si;
@@ -1544,7 +1857,8 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
         seg.dataset.tip = autoFoldTip(h.actor_pos);
       }
       seg.addEventListener('click', () => {
-        if (d !== cursor) { S.cursor = S.lineP.slice(0, d); refresh(); }
+        if (seq !== refreshSeq || switching) return;
+        if (d !== cursor) { S.cursor = path; refresh(); }
       });
       if (h.kind === 'action') {
         h.actions.forEach((a, k) => {
@@ -1558,6 +1872,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
           frequency.className = 'hist-frequency';
           // an automatic fold is not a chart frequency: no "100%"
           frequency.textContent = h.forced ? '' : h.strategy_note ? "—" : frequencyText(a.freq);
+          if (!canon.on && !h.strategy_note) lockBox.compare(frequency, path, k, a);
           chip.append(actionLabel, frequency);
           chip.dataset.tip = h.chosen === k
             ? `${shown(h.actor_pos)} takes ${a.label} ${frequencyDetail(a.freq)} of the time here. Click to view the moment just after it.`
@@ -1569,10 +1884,11 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
           if (a.sizingHint) chip.dataset.tip += ` ${a.sizingHint}`;
           chip.addEventListener('click', (e) => {
             e.stopPropagation();
+            if (seq !== refreshSeq || switching) return;
             if (h.chosen === k) {
-              S.cursor = S.lineP.slice(0, d + 1); // view after the taken action
+              S.cursor = renderedLine.slice(0, d + 1); // view after the taken action
             } else {
-              S.lineP = [...S.lineP.slice(0, d), k]; // branch (or advance) here
+              S.lineP = [...path, k]; // branch (or advance) here
               S.cursor = S.lineP.slice();
             }
             refresh();
@@ -1631,7 +1947,8 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       delete reachWarning.dataset.tipHtml;
     }
     for (const el of [els.grid, els.legend]) el.classList.toggle('pfl-unsolved', lineWarning?.level === 'unsolved');
-    previewBanner.classList.toggle('hidden', !showsPublicationBanner(v.publication));
+    previewBanner.classList.toggle('hidden', !showsPublicationBanner(v.publication)
+      || (v.publication?.locks_moved && !S.solveRunning && lockBox.enabled));
     renderEvidenceLink(nodeEvidence, v.model_evidence);
     renderStudy();
 
@@ -1672,7 +1989,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
         `Showing <b>${esc(shown(v.actor_pos))}</b>. Hover a hand for exact numbers.`;
       if (canon.on) {
         els.gridCap.innerHTML =
-          `Grid = <b>${esc(v.actor_pos)}</b>'s pre-solved GTO chart at this point (${esc(v.game.label)} · ${esc(v.game.variant_label)} · ${v.game.depth} bb)` +
+          `Grid = <b>${esc(v.actor_pos)}</b>'s pre-solved GTO chart at this point (${esc(v.game.label)} · ${esc(v.game.variant_label)} · ${esc(v.game.depth)} bb)` +
           (v.chart ? `: <b>${esc(v.chart.family_label)}</b>, ${esc(v.chart.label)}` : '') +
           `.` +
           (v.note ? `<div class="pfl-context-note">${esc(v.note)}</div>` : '');
@@ -1798,7 +2115,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     const types = ARCHETYPES.map(a => a.name).filter(name => !deletedModels.has(`arch:${name}`));
     const guide = studyGuide(target, seat, types,
       { modelStep: stepEls.model?.textContent.trim(), solveLabel: els.solve.textContent.trim() });
-    const sig = JSON.stringify([guide, si, m?.mode]);
+    const sig = JSON.stringify([guide, si, m?.mode, lockBox.enabled, S.cursor]);
     if (sig === studySig) return; // poll() comes through here every second during a solve
     studySig = sig;
     const make = (tag, className, text) => {
@@ -1831,7 +2148,27 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       item.append(' ', button);
       list.append(item);
     }
-    studyPanel.replaceChildren(head, make('p', '', guide.why), list, make('p', 'pfl-study-after', guide.after));
+    const model = [make('p', '', guide.why), list, make('p', 'pfl-study-after', guide.after)];
+    if (!lockBox.enabled) {
+      studyPanel.replaceChildren(head, ...model);
+      return;
+    }
+    const step = make('p', '', `This line gets too little play for reliable ranges. Go back to ${target.pos}’s decision and give ${target.label} a higher frequency in Node locking. Lock the range, then re-solve. `);
+    const go = make('button', 'btn ghost xs', `Go to ${target.pos}’s decision`);
+    go.type = 'button';
+    go.addEventListener('click', async () => {
+      if (switching || starting || lockBox.busy || !studyPanel.contains(go) || canon.on) return;
+      S.cursor = S.cursor.slice(0, target.index);
+      await refresh();
+      if (!els.lockPanel.classList.contains('hidden')) {
+        lockBox.unfold();
+        pointAt(els.lockPanel);
+      }
+    });
+    step.append(go);
+    const more = make('details');
+    more.append(make('summary', '', 'Study this line with a player model'), ...model);
+    studyPanel.replaceChildren(head, step, more);
   }
   studyOpen.addEventListener('click', () => { studyShown = !studyShown; renderStudy(); });
   /** Inside the model editor: where to click for the step the viewed line needs, when it edits that seat. */
@@ -1971,7 +2308,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     hero.innerHTML = '<option value="">off</option>' +
       S.positions.map((p, i) => `<option value="${i}">${esc(p)}</option>`).join('');
     hero.value = cur;
-    hero.disabled = !!S.solveRunning; // hero changes are refused mid-solve
+    hero.disabled = S.staleGame || !!S.solveRunning; // hero changes are refused mid-solve
   }
 
   async function seatSelect(i, sel) {
@@ -2017,6 +2354,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       }
       // A pick replaces the seat's profile: its paint history belongs to the
       // old one, and restorePaint would write those bands into the new model.
+      delete m.tableFrozen;
       resetPaint(m);
     } catch (e) {
       if (!fresh()) return;
@@ -2028,12 +2366,63 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     if (S.editSeat === i) openEditor(i);
   }
 
-  // The engine's copy of a seat: mode + profile. Postflop tendencies are a
-  // separate dirty flag (they need a push but never reset learning).
+  function sessionSeats(game, hero = game.hero) {
+    return (game.seats || []).map((st, i) => {
+      // HERO temporarily freezes its opponents. Only explicit table freezes
+      // belong in the next /table body. Older servers only sent the mask.
+      const frozen = game.table_frozen?.[i] ?? (!!st.frozen && hero == null);
+      const profile = st.profile;
+      // Loaded buckets may include paint. Keep GENERATE explicit.
+      if (profile) return {
+        mode: 'ruled', profile, implied: null, label: profile.name, tableFrozen: frozen,
+        stats: profile.response?.source_stats || profile.stats || null,
+        postflop: profile.postflop || null, selValue: `saved:${profile.name}`, painted: true,
+      };
+      return frozen
+        ? { mode: 'frozen', profile: null, implied: null, label: 'Frozen', selValue: 'frozen' }
+        : { mode: 'live', profile: null, implied: null, label: 'Solver', selValue: 'live' };
+    });
+  }
+
+  const seatFrozen = m => m.mode === 'frozen' || (m.mode === 'ruled' && !!m.tableFrozen);
+  const seatPostflop = m => m.mode === 'ruled' ? m.postflop || m.profile?.postflop || null : null;
+  // Tendencies travel with the table but never count as a preflop edit.
   const seatSigOf = m => JSON.stringify({
-    mode: m.mode,
-    profile: m.mode === 'ruled' ? m.profile : null,
+    mode: m.mode, frozen: seatFrozen(m),
+    profile: m.mode === 'ruled' ? { ...m.profile, postflop: undefined } : null,
   });
+  const postflopSigOf = m => JSON.stringify(seatPostflop(m));
+  const postflopDirty = () => S.model.seats.some((m, i) => postflopSigOf(m) !== S.appliedPostflopSigs[i]);
+  function seatSnapshot(seats) {
+    return {
+      applied: seats.map(m => m.mode),
+      appliedSeatSigs: seats.map(seatSigOf),
+      appliedPostflopSigs: seats.map(postflopSigOf),
+    };
+  }
+
+  const sameSeat = (a, b, i) => a.appliedSeatSigs[i] === b.appliedSeatSigs[i]
+    && a.appliedPostflopSigs[i] === b.appliedPostflopSigs[i];
+
+  function syncSeats(session) {
+    const seats = sessionSeats(session);
+    const incoming = seatSnapshot(seats);
+    const staged = seatSnapshot(S.model.seats);
+    for (const [i, local] of S.model.seats.entries()) {
+      if (sameSeat(staged, incoming, i)) {
+        delete local.conflict;
+      } else if (sameSeat(staged, S, i)) {
+        if (S.editSeat === i) closeEditor();
+        S.model.seats[i] = seats[i];
+      } else if (!sameSeat(incoming, S, i)) {
+        // Both tabs edited this seat. Keep the draft and require an
+        // explicit choice before overwriting the other tab's version.
+        local.conflict = true;
+      }
+    }
+    Object.assign(S, incoming);
+    S.lastApplyWasSolve = false;
+  }
   const pendingSeats = () => !S.model ? [] : S.model.seats.map((_, i) => i)
     .filter(i => seatSigOf(S.model.seats[i]) !== S.appliedSeatSigs[i]);
   // Staged table edits: a seat whose model differs from the engine's copy,
@@ -2045,13 +2434,20 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
   };
   function renderApplyState() {
     const n = S.model ? pendingChanges().length : 0;
-    els.applyBtn.disabled = !S.model || S.solveRunning || n === 0;
+    els.applyBtn.disabled = S.staleGame || S.syncingSeats || !S.model || S.solveRunning || n === 0;
     els.applyBtn.textContent = !S.model ? 'APPLY'
+      : S.syncingSeats ? 'Refreshing table…'
       : n ? `${n} unapplied change${n === 1 ? '' : 's'} · APPLY`
       : S.lastApplyWasSolve ? 'applied with this solve' : 'applied';
   }
 
-  async function applyModel({ fromSolve = false, quiet = false } = {}) {
+  function heroMessage(seat) {
+    const others = lockBox.rnrActive ? 'Trust the read is active' : 'others frozen';
+    return `hero ${S.positions[seat]} — ${others}`;
+  }
+
+  async function applyModel({ fromSolve = false, quiet = false, onTable } = {}) {
+    if (S.staleGame || S.syncingSeats || S.solveRunning || switching || starting || heroBusy || lockBox.busy) return false;
     if (!S.model) { toast('build a game first', true); return false; }
     const changedSeats = pendingSeats().length > 0;
     const heroTarget = S.model.hero ?? null;
@@ -2064,44 +2460,51 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     heroBusy++; heroEpoch++;
     let heroOn = false;
     try {
-      if (changedSeats || S.postflopDirty) {
+      if (changedSeats || postflopDirty()) {
+        // Capture signatures before the await. A player can keep editing
+        // while this request is in flight, including painting this seat.
+        const sent = seatSnapshot(S.model.seats);
+        const conflicts = S.positions.filter((_, i) => S.model.seats[i].conflict && !sameSeat(sent, S, i));
+        if (conflicts.length && !confirm(`${conflicts.join(', ')} changed in another tab. Replace those changes with your edits?`)) return false;
         try {
           // postflop tendencies ride along on the profile, so SAVE GAME and
           // exports keep the villain's whole player model, not just preflop
-          await api.pfTable(S.model.seats.map(m => ({
-            frozen: m.mode === 'frozen',
+          const out = await modelWrite(expected => api.pfTable(S.model.seats.map(m => ({
+            frozen: seatFrozen(m),
             profile: m.mode === 'ruled' && m.profile
-              ? { ...m.profile, postflop: m.postflop || m.profile.postflop || null }
+              ? { ...m.profile, postflop: seatPostflop(m) }
               : null,
-          })));
+          })), expected));
+          onTable?.(out);
+          // New servers return HERO and the revision in the same response.
+          if (out.hero !== undefined) S.appliedHero = out.hero;
+          else if (!lockBox.stamp) {
+            try { S.appliedHero = (await api.pfStatus()).hero ?? null; }
+            catch { S.appliedHero = undefined; }
+          } else S.appliedHero = undefined;
         } catch (e) { toast(errText(e), true); return false; }
-        S.applied = S.model.seats.map(m => m.mode);
-        S.appliedSeatSigs = S.model.seats.map(seatSigOf);
-        S.postflopDirty = false; // the push above carried the current tendencies
-        // A changed preflop table clears hero server-side, but a postflop-only
-        // push (same table under the engine's comparison) keeps it. Adopt the
-        // engine's truth instead of assuming either; if that read fails, mark
-        // it unknown so the staged hero below is pushed regardless.
-        try {
-          const st = await api.pfStatus();
-          S.appliedHero = st?.hero ?? null;
-        } catch { S.appliedHero = undefined; }
+        Object.assign(S, sent);
+        for (const m of S.model.seats) delete m.conflict;
       }
-      if (heroTarget !== S.appliedHero) {
+      if (heroTarget !== S.model.hero) {
+        S.heroPending = false;
+      } else if (heroTarget !== S.appliedHero) {
         try {
           await heroCall(heroTarget);
           heroOn = heroTarget != null;
           S.heroPending = false;
           S.appliedHero = heroTarget;
         } catch (e) {
-          // The engine requires a solved table before hero can freeze the
-          // other seats. Stay staged; the next solve runs the table first and
-          // the run-end hook applies it.
-          S.heroPending = heroTarget != null;
-          if (heroTarget != null) S.appliedHero = null;
-          if (!fromSolve) toast(heroTarget == null
-            ? `hero off failed — ${errText(e)}`
-            : `hero ${S.positions[heroTarget]} applies with the next SOLVE — ${errText(e)}`, true);
+          // Only an unsolved table can be fixed by running a baseline.
+          // Frozen HERO, adaptive opponents and other refusals must stop SOLVE.
+          S.heroPending = heroTarget != null && heroTarget === S.model.hero
+            && e.status === 400 && /^solve the table first\b/i.test(e.detail);
+          if (!S.heroPending) {
+            toast(errText(e), true);
+            renderModel();
+            return false;
+          }
+          if (!fromSolve) toast(`hero ${S.positions[heroTarget]} applies with the next SOLVE — ${errText(e)}`, true);
         }
       } else {
         S.heroPending = false;
@@ -2110,14 +2513,17 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       heroBusy--; heroEpoch++;
     }
     if (changedSeats || heroOn) {
-      S.gameSaved = false; // the engine no longer holds the on-disk strategies
+      S.savedStamp = null; // the engine no longer holds the on-disk strategies
       renderSaveState();
     }
     S.lastApplyWasSolve = fromSolve && !pendingChanges().length;
-    if (!quiet && !S.heroPending) {
+    const edited = pendingSeats().length || postflopDirty() || S.model.hero !== heroTarget;
+    if (edited) {
+      toast('The table changed during APPLY. Apply the new changes before continuing.', true);
+    } else if (!quiet && !S.heroPending) {
       toast(changedSeats
         ? 'table applied — the next solve converges fresh'
-        : heroOn ? `hero ${S.positions[heroTarget]} — others frozen`
+        : heroOn ? heroMessage(heroTarget)
         : heroBefore != null && heroTarget == null ? 'hero off — the table plays as solved'
         : 'table applied');
     }
@@ -2126,22 +2532,22 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     // the engine's iteration, frozen mask and trust readout all moved: one
     // status poll (it stops itself again when the run is not running)
     startPolling();
-    return true;
+    return !edited;
   }
   els.applyBtn.addEventListener('click', applyModel);
 
   /** Deferred-hero recovery: called when a run ends with hero still staged
    *  (the engine refused it pre-solve because the table had no strategies to
    *  freeze — now it does). */
-  async function reapplyHero() {
+  async function reapplyHero(requiredStamp = null) {
     const h = S.model.hero;
+    S.heroPending = false;
     try {
-      await heroCall(h);
-      S.heroPending = false;
+      await heroCall(h, requiredStamp);
       S.appliedHero = h;
-      S.gameSaved = false; // the hero's block was just reset: not what's on disk
+      S.savedStamp = null; // the hero's block was just reset: not what's on disk
       S.lastApplyWasSolve = true;
-      toast(`hero ${S.positions[h]} — others frozen as solved`);
+      toast(heroMessage(h));
       renderSaveState();
       startPolling(); // adopt the engine's reset iteration and repaint the grid
     } catch (e) { toast(errText(e), true); }
@@ -2150,8 +2556,9 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
 
   // Staging: the hero choice is part of the one unapplied-changes badge.
   els.hero.addEventListener('change', () => {
-    if (!S.model) return;
+    if (S.staleGame || !S.model) return;
     S.model.hero = els.hero.value === '' ? null : +els.hero.value;
+    S.heroPending = false;
     S.lastApplyWasSolve = false;
     renderModel();
   });
@@ -2174,7 +2581,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
   const defaultModelStats = () => ({ vpip: 25, pfr: 18, threebet: 6, fold_to_3bet: 50, squeeze: 5, fourbet: null, flatten: 0.2, raise_size: 'min' });
   async function openLibraryEditor(key) {
     const request = ++editorEpoch;
-    manager.querySelector('[role="status"]').textContent = 'Opening model…';
+    managerStatus.textContent = 'Opening model…';
     try {
       let draft;
       if (key?.startsWith('saved:')) {
@@ -2189,7 +2596,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       }
       if (request !== editorEpoch) return;
       openEditor(0, draft);
-    } catch (e) { manager.querySelector('[role="status"]').textContent = e.message; }
+    } catch (e) { managerStatus.textContent = e.message; }
   }
   function closeEditor() {
     ++editorEpoch;
@@ -2201,7 +2608,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     els.editor.innerHTML = '';
     manager.classList.remove('editing');
     libraryPane.classList.remove('hidden');
-    manager.querySelector('[role="status"]').textContent = '';
+    managerStatus.textContent = '';
     renderModel();
     if (manager.open) manager.querySelector('.pfl-model-search').focus();
   }
@@ -2213,7 +2620,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     const m = draft || S.model?.seats[i];
     if (!m) return;
     if (m.mode !== 'ruled' || !m.profile) return;
-    const editorMessage = message => { manager.querySelector('[role="status"]').textContent = message; };
+    const editorMessage = message => { managerStatus.textContent = message; };
     S.editSeat = draft ? null : i;
     S.editBucket = 0;
     S.editLimpContext = 0;
@@ -2227,7 +2634,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     manager.classList.add('editing');
     libraryPane.classList.add('hidden');
     if (!manager.open) manager.showModal();
-    manager.querySelector('[role="status"]').textContent = draft ? 'Library draft — Save player makes it available in the seat menus.' : 'Editing this seat. Apply model or Re-solve to use the changes in the game.';
+    managerStatus.textContent = draft ? 'Library draft — Save player makes it available in the seat menus.' : 'Editing this seat. Apply model or Re-solve to use the changes in the game.';
     const st0 = m.stats || m.profile.response?.source_stats || { vpip: 25, pfr: 18, threebet: 6, fold_to_3bet: 50, squeeze: 5, fourbet: null, flatten: 0.2, raise_size: 'min' };
     const originalStats = structuredClone(st0);
     const measuredBands = st0.cont_vs_raise_bands?.length > 2 ? structuredClone(st0.cont_vs_raise_bands) : null;
@@ -2271,10 +2678,11 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
         <label data-tip="How often they bet the flop as the preflop raiser when nobody has bet yet.">c-bet flop % <input id="pfe-cb0" type="number" min="0" max="100"></label>
         <label data-tip="How often they bet the turn when they still have the initiative and nobody has bet: after their flop bet was called, or after the flop was checked through.">turn barrel % <input id="pfe-cb1" type="number" min="0" max="100"></label>
         <label data-tip="How often they bet the river when they still have the initiative and nobody has bet.">river barrel % <input id="pfe-cb2" type="number" min="0" max="100"></label>
-        <label data-tip="How often they fold to a bet or raise on the flop, whatever its size.">fold vs bet flop % <input id="pfe-fb0" type="number" min="0" max="100"></label>
-        <label data-tip="How often they fold to a bet or raise on the turn, whatever its size.">fold vs bet turn % <input id="pfe-fb1" type="number" min="0" max="100"></label>
-        <label data-tip="How often they fold to a bet or raise on the river, whatever its size.">fold vs bet river % <input id="pfe-fb2" type="number" min="0" max="100"></label>
-        <label data-tip="How often they raise when facing a bet or raise, on any street. Fold, raise and call add up to 100. Their strongest hands raise first.">raise vs bet % <input id="pfe-rvb" type="number" min="0" max="100" step="0.5"></label>
+        <label data-tip="How often they fold to a bet of the usual size on the flop, about 40% of the pot. They fold more to a bigger bet and less to a smaller one. An all-in counts as half its size, a raise of their own bet as about a quarter of it.">fold vs bet flop % <input id="pfe-fb0" type="number" min="0" max="100"></label>
+        <label data-tip="How often they fold to a bet of the usual size on the turn, about 55% of the pot. They fold more to a bigger bet and less to a smaller one. An all-in counts as half its size, a raise of their own bet as about a quarter of it.">fold vs bet turn % <input id="pfe-fb1" type="number" min="0" max="100"></label>
+        <label data-tip="How often they fold to a bet of the usual size on the river, about half the pot. They fold more to a bigger bet and less to a smaller one. An all-in counts as half its size, a raise of their own bet as about a quarter of it.">fold vs bet river % <input id="pfe-fb2" type="number" min="0" max="100"></label>
+        <label data-tip="How often they fold to a bet as big as the pot, all streets together. It says how much they mind the size: the same number as above for a player who does not look at it, a much higher one for a player who only pays off small bets. Leave empty to react like most players.">fold vs pot-size bet % <input id="pfe-fbp" type="number" min="0" max="100"><span class="pfe-derived dim" style="font-size:9px;margin-left:3px" hidden>derived</span></label>
+        <label data-tip="How often they raise a bet of the usual size, on any street. Of the hands they go on with, the same part raises against every size. Their strongest hands raise first.">raise vs bet % <input id="pfe-rvb" type="number" min="0" max="100" step="0.5"></label>
         <label data-tip="How often they bet first into the player who made the last bet or raise, before that player has checked. One number for all streets.">lead % <input id="pfe-lead" type="number" min="0" max="100"></label>
         <label data-tip="How often they bet without the initiative once the player who had it has checked, or when nobody raised. One number for all streets.">stab % <input id="pfe-stab" type="number" min="0" max="100"></label>
         <label data-tip="The bet they usually make, as a percent of the pot. They use the nearest size on the menu, for raises too.">usual bet, % of pot <input id="pfe-bpct" type="number" min="0" step="1"></label>
@@ -2409,7 +2817,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     }
     [['pfe-cb0', pf.cbet[0]], ['pfe-cb1', pf.cbet[1]], ['pfe-cb2', pf.cbet[2]],
      ['pfe-fb0', pf.fold_to_bet[0]], ['pfe-fb1', pf.fold_to_bet[1]], ['pfe-fb2', pf.fold_to_bet[2]],
-     ['pfe-rvb', pf.raise_bet], ['pfe-lead', boxes.lead], ['pfe-stab', boxes.stab], ['pfe-bpct', boxes.betPct]]
+     ['pfe-fbp', boxes.foldPot], ['pfe-rvb', pf.raise_bet], ['pfe-lead', boxes.lead], ['pfe-stab', boxes.stab], ['pfe-bpct', boxes.betPct]]
       .forEach(([id, v]) => { document.getElementById(id).value = typeof v === 'number' ? Math.round(v * 10) / 10 : v; });
     const originalPfInputs = new Map([...document.querySelectorAll('#pfe-pf input')].map(e => [e.id,e.value]));
     const pfValue = (id, original) => document.getElementById(id).value === originalPfInputs.get(id) ? original : +document.getElementById(id).value;
@@ -2421,12 +2829,18 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       lead: document.getElementById('pfe-lead').value,
       stab: document.getElementById('pfe-stab').value,
       betPct: document.getElementById('pfe-bpct').value,
+      foldPot: document.getElementById('pfe-fbp').value,
     });
+    // an empty box shows what it stands for, like the numbers before the flop
+    const showFoldPot = () => {
+      const box = document.getElementById('pfe-fbp'), empty = box.value.trim() === '';
+      box.placeholder = empty ? `\u2248${Math.round(usualFoldToPot(collectPf().fold_to_bet))}` : '';
+      box.closest('label').querySelector('.pfe-derived').hidden = !empty;
+    };
+    showFoldPot();
     document.getElementById('pfe-pf').addEventListener('input', () => {
       m.postflop = collectPf();
-      // tendencies are outside the seat signature (deliberately: no learning-reset
-      // messaging) — flag them so SOLVE/SAVE re-send the table anyway
-      if (!draft) S.postflopDirty = true;
+      showFoldPot();
     });
     document.getElementById('pfe-close').addEventListener('click', closeEditor);
     // Every HUD number the editor holds, on top of the seat's current stats
@@ -2483,7 +2897,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     async function doGenerate(auto) {
       if (epoch !== editorEpoch) return false;
       if (!S.model || lastIter < 1) {
-        manager.querySelector('[role="status"]').textContent = 'Build and solve a Preflop game first to generate this model’s positional ranges.';
+        managerStatus.textContent = 'Build and solve a Preflop game first to generate this model’s positional ranges.';
         return false;
       }
       // Start from the seat's current stats so the measured overrides the
@@ -2520,7 +2934,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
         // auto-runs report quietly (e.g. "solve first" right after an apply)
         const impEl = document.getElementById('pfe-implied');
         if (impEl) impEl.textContent = e.message;
-        manager.querySelector('[role="status"]').textContent = e.message;
+        managerStatus.textContent = e.message;
         return false;
       }
     }
@@ -2533,7 +2947,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       paintBucket();
       updateRangeNote();
       if (!m.painted) doGenerate(true);
-      else manager.querySelector('[role="status"]').textContent = 'Click Generate from stats to replace painted ranges for the selected position.';
+      else managerStatus.textContent = 'Click Generate from stats to replace painted ranges for the selected position.';
     });
     document.getElementById('pfe-adaptive').addEventListener('change', () => {
       const v = document.getElementById('pfe-adaptive').value;
@@ -2574,7 +2988,6 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
         }
         m.stats = stats;
         m.postflop = pf;
-        S.postflopDirty = true;
         renderModel();
         editorMessage(`"${label}" tendencies copied to ${n} seat${n === 1 ? '' : 's'}`);
       } finally {
@@ -2676,7 +3089,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
         if (deletedModels.has(`saved:${name}`)) updateDeletedModels([`saved:${name}`], false);
         editorMessage(`Model "${name}" saved`);
         renderModel();
-      } catch (e) { manager.querySelector('[role="status"]').textContent = e.message; }
+      } catch (e) { managerStatus.textContent = e.message; }
       finally { button.disabled = false; }
     });
     buildPaintGrid();
@@ -2704,8 +3117,8 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       for (let j = 0; j < 13; j++) {
         const cell = document.createElement('div');
         cell.className = 'cell';
-        cell.innerHTML = `<div class="bars"></div><div class="fill"></div><div class="tag">${cellInfo(i, j).label}</div><div class="sub"></div>`;
-        const idx = (12 - i) * 13 + (12 - j);
+        cell.innerHTML = `<div class="bars"></div><div class="fill"></div><div class="tag">${esc(cellInfo(i, j).label)}</div><div class="sub"></div>`;
+        const idx = classAt(i, j);
         cell.dataset.idx = String(idx);
         // roving tabindex: the grid is one tab stop, arrows move inside it
         cell.tabIndex = paintCells.length ? -1 : 0;
@@ -2828,7 +3241,12 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
 
   function editorContextualConfig() {
     // Preview the built game, even if the scenario form has unbuilt edits.
-    return S.builtCfg ? JSON.parse(S.builtCfg) : config();
+    if (S.builtCfg) return JSON.parse(S.builtCfg);
+    try { return config(); } catch {
+      // a size that cannot be read: SOLVE says so, the editor opens all the same
+      const positions = positionsFor(+els.players.value);
+      return { positions, stack: +els.stack.value || 100, posts: positions.map(p => ({ SB: .5, BB: 1 })[p] || 0) };
+    }
   }
 
   function resetContextualAmounts() {
@@ -3386,7 +3804,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     for (let i = 0; i < 13; i++) {
       for (let j = 0; j < 13; j++) {
         const cell = paintCells[i * 13 + j];
-        const idx = (12 - i) * 13 + (12 - j);
+        const idx = classAt(i, j);
         const c = pol.call[idx] || 0, r = pol.raise[idx] || 0, jm = pol.jam[idx] || 0;
         const f = Math.max(0, 1 - c - r - jm);
         const bars = cell.querySelector('.bars');
@@ -3447,13 +3865,15 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       let lastAggr = null;
       steps.forEach(st => { if (st.kind === 'raise' || st.kind === 'jam') lastAggr = st.pos; });
       ex.aggressor = lastAggr === ex.oop_pos ? 0 : lastAggr === ex.ip_pos ? 1 : null;
-      onExport(ex, lineText);
+      await onExport(ex, lineText);
     } catch (e) { toast(e.message, true); }
   });
 
   function hideGrid() {
     els.grid.classList.add('hidden');
     els.fillSeg.classList.add('hidden');
+    els.copyRange?.classList.add('hidden'); // nothing to copy without a chart
+    refreshCopyMenu();
     els.rangeSeg.innerHTML = '';
     els.legend.innerHTML = '';
     els.gridCap.innerHTML = '';
@@ -3482,7 +3902,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
     for (let i = 0; i < 13; i++) {
       for (let j = 0; j < 13; j++) {
         const cell = S.cells[i * 13 + j];
-        const idx = (12 - i) * 13 + (12 - j);
+        const idx = classAt(i, j);
         const reach = reachVec[idx] || 0;
         const bars = cell.querySelector('.bars');
         const segs = [];
@@ -3516,7 +3936,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
           } else {
             cell.dataset.tip = lab + (inRange ? ` — ${inRange}` : '') + '\n' +
               v.actions.map((a, k) => `${actionText(a)}  ${pct(k)}`).join('\n');
-            cell.dataset.tipHtml = `<b>${lab}</b>` +
+            cell.dataset.tipHtml = `<b>${esc(lab)}</b>` +
               (inRange ? ` <span class="dim">${inRange}</span>` : '') +
               `<div class="tip-rows">` + v.actions.map((a, k) =>
                 `<span>${esc(actionText(a))}</span><span>${pct(k)}</span>`).join('') +
@@ -3536,8 +3956,30 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       }
     }
     paintGridText(els.grid);
+    els.copyRange?.classList.remove('hidden');
+    refreshCopyMenu();
   }
 
+
+  /** What "copy range" offers (range_copy.js): the hands on the chart and, at a
+   *  decision, those that take each action and how often a hand does. */
+  function copyRanges() {
+    const v = S.view, acts = v?.kind === 'action';
+    if (!v || els.grid.classList.contains('hidden')) return []; // no chart (yet)
+    const who = seatShown()(acts ? v.actor_pos : v.positions[S.rangeSeat]);
+    const reach = (acts ? v.reach : v.reaches_all?.[S.rangeSeat]) || [];
+    const chart = at => classEntries((i, j) => at((12 - i) * 13 + (12 - j)));
+    const part = share => chart(h => (reach[h] || 0) * share(h));
+    return [
+      { name: `all of ${who}'s hands here`, entries: part(() => 1) },
+      ...(acts ? v.actions : []).map((a, k) => ({
+        name: `${who}: ${actionText(a)}`,
+        entries: part(h => v.strategy[k * 169 + h]),
+        strategy: chart(h => (reach[h] >= 0.0005 ? v.strategy[k * 169 + h] : 0)),
+      })),
+    ];
+  }
+  if (els.copyRange) refreshCopyMenu = initRangeCopy(els.copyRange, copyRanges);
 
   function renderLegend(v, colors) {
     els.legend.innerHTML =
@@ -3628,7 +4070,7 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
       const cfg = { posts: lineView.posts };
       S.view = formatPreflopView(view, cfg);
       S.lineHist = formatPreflopView(lineView, cfg).history;
-    } catch (e) { if (seq === refreshSeq) toast(e.message, true); return; }
+    } catch (e) { nodeFailed(seq, e); return; }
     renderRibbon();
     renderNode();
   }
@@ -3679,10 +4121,12 @@ export function initPreflopLab({ els, onExport, onExport3, toast, gotoSetup }) {
   // SOLVE continues it instead of rebuilding over it — pf_build silently
   // stops-and-joins a running solve — and a running solve shows its
   // progress with STOP available instead of an empty lab.
-  (async () => {
+  let knownEmpty = false;
+  const initialGame = (async () => {
+    await versionReady;
     let sess;
-    try { sess = await api.pfSession(); } catch { return; } // no session (or an older server)
-    if (!sess || !sess.config) return;
+    try { sess = await readSession(); } catch { return; }
+    if (!sess) { knownEmpty = true; return; }
     try {
       await applyLoadedGame('current session', sess, { quiet: true, onDisk: false });
       els.buildInfo.textContent = 'session resumed';

@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use super::{
-    eval::terminal_cfv,
+    eval::{folded_cfv, terminal_cfv, Precision},
     game::MwSpot,
     tree::{MwNode, KIND_ACTION, KIND_CHANCE, KIND_TERM_FOLD, KIND_TERM_SHOWDOWN, NP},
 };
@@ -69,10 +69,20 @@ pub struct MwProgress {
     pub elapsed_secs: f64,
 }
 
+/// What a player's hands play in a read-only traversal.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EvalMode {
     BestResponse,
     Average,
+    /// One row of values for each of the two, in this order. The others play
+    /// the same against both, so a terminal is priced once.
+    Both,
+}
+
+impl EvalMode {
+    fn rows(self) -> usize {
+        1 + (self == EvalMode::Both) as usize
+    }
 }
 
 pub struct MwSolver {
@@ -89,6 +99,13 @@ pub struct MwSolver {
     pub use_isomorphism: bool,
     /// Fixed strategies by node (na*nh, action-major).
     pub locks: std::collections::HashMap<u32, Vec<f32>>,
+    /// Human-readable label per locked node (shown in the Browse lock list).
+    pub lock_labels: std::collections::HashMap<u32, String>,
+    /// Undo/redo journal for UI/API lock edits (session-only, not saved).
+    pub(crate) lock_history: crate::lock_history::LockHistory,
+    /// A lock was set, changed or removed since the last solve step: what the
+    /// averages hold answers another game (`restart_after_locks`).
+    pub(crate) locks_moved: bool,
     sym_dirty: bool,
 }
 
@@ -115,6 +132,9 @@ impl MwSolver {
             algo: Algorithm::Dcfr,
             use_isomorphism: true,
             locks: Default::default(),
+            lock_labels: Default::default(),
+            lock_history: Default::default(),
+            locks_moved: false,
             sym_dirty: false,
         }
     }
@@ -150,14 +170,20 @@ impl MwSolver {
         &self.spot.tree.nodes[idx as usize]
     }
 
+    /// Player `p` has folded and nothing below `node` changes what that cost.
+    fn is_out(&self, node: &MwNode, p: usize) -> bool {
+        node.live & (1 << p) == 0 && self.spot.icm.is_none()
+    }
+
     pub fn iterate(&mut self) {
         if self.algo == Algorithm::PcfrPlus {
             self.ensure_preds();
         }
         self.sym_dirty = true;
+        self.locks_moved = false;
         self.iteration += 1;
-        let disc = Discounts::for_solve(self.algo, self.spot.board.len(), self.iteration)
-            .regrets_ahead(self.algo, self.iteration, self.regrets_ahead);
+        let ahead = self.regrets_ahead;
+        let disc = Discounts::multiway(self.algo, self.spot.board.len(), self.iteration, ahead);
         for p in 0..NP {
             let mut out = Buf::zeroed(self.spot.hands[p].len());
             let w = &self.spot.weights;
@@ -360,17 +386,33 @@ impl MwSolver {
     ) {
         let node = self.node(node_idx);
         let spot = &*self.spot;
+        // Mirror images of a hand get its very numbers. Added up in another
+        // order theirs could end in another digit, and where two actions win
+        // as much, regret matching makes a whole decision out of that.
+        let mirrors = spot.mirrors(p, dealt.as_slice());
+        let mirrors = mirrors.filter(|_| self.use_isomorphism);
+        let mirror = |out: &mut [f32]| {
+            for (h, &first) in mirrors.into_iter().flatten().enumerate() {
+                out[h] = out[first as usize];
+            }
+        };
+        if self.is_out(node, p) {
+            folded_cfv::<f32>(spot, node, p, reach, out);
+            return mirror(out);
+        }
         match node.kind {
             KIND_TERM_FOLD | KIND_TERM_SHOWDOWN => {
                 if opponents_dead(p, &reach) {
                     return;
                 }
-                terminal_cfv(spot, node, dealt.as_slice(), p, reach, out);
+                terminal_cfv::<f32>(spot, node, dealt.as_slice(), p, reach, out, None);
+                mirror(out);
             }
             KIND_CHANCE => {
                 self.chance_node(node, p, reach, dealt, out, &|s, c, r, d, o| {
                     s.cfr(c, p, r, d, disc, o)
                 });
+                mirror(out);
             }
             KIND_ACTION => {
                 let na = node.num_children as usize;
@@ -382,21 +424,38 @@ impl MwSolver {
                 if actor == p {
                     let nh = nh_a;
                     let mut vals = Buf::zeroed(na * nh);
-                    for a in 0..na {
+                    // A fold costs the chips put in times what the others can
+                    // hold. A showdown right after this decision finds that
+                    // weight on its way, so the fold (action 0) comes last.
+                    let mut mass: Option<Buf> = None;
+                    for a in (0..na).rev() {
+                        let child_idx = spot.tree.child(node, a);
+                        let child = self.node(child_idx);
+                        let vals = &mut vals[a * nh..(a + 1) * nh];
+                        if let Some(mass) = mass.as_ref().filter(|_| self.is_out(child, p)) {
+                            let lost = -child.put[p];
+                            vals.iter_mut()
+                                .zip(&**mass)
+                                .for_each(|(v, m)| *v = lost * m);
+                            continue;
+                        }
+                        if child.kind == KIND_TERM_SHOWDOWN && mass.is_none() {
+                            if !opponents_dead(p, &reach) {
+                                let m = mass.insert(Buf::for_overwrite(nh));
+                                let dealt = dealt.as_slice();
+                                terminal_cfv::<f32>(spot, child, dealt, p, reach, vals, Some(m));
+                                mirror(vals);
+                                mirror(m);
+                            }
+                            continue;
+                        }
                         let sig = &sigma[a * nh..(a + 1) * nh];
                         for i in 0..nh {
                             rbuf[i] = reach[p][i] * sig[i];
                         }
                         let mut r = reach;
                         r[p] = &rbuf;
-                        self.cfr(
-                            spot.tree.child(node, a),
-                            p,
-                            r,
-                            dealt,
-                            disc,
-                            &mut vals[a * nh..(a + 1) * nh],
-                        );
+                        self.cfr(child_idx, p, r, dealt, disc, vals);
                     }
                     for a in 0..na {
                         let sig = &sigma[a * nh..(a + 1) * nh];
@@ -432,7 +491,8 @@ impl MwSolver {
 
     /// Chance node shared by all traversals: zero hands holding the dealt
     /// card, recurse once per suit orbit, synthesize the rest by permuting
-    /// hand indices, then divide by the number of possible cards.
+    /// hand indices, then divide by the number of possible cards. `out` may
+    /// hold several rows of values.
     #[allow(clippy::type_complexity)]
     fn chance_node(
         &self,
@@ -444,7 +504,7 @@ impl MwSolver {
         recurse: &(dyn Fn(&Self, u32, [&[f32]; NP], Dealt, &mut [f32]) + Sync),
     ) {
         let spot = &*self.spot;
-        let nh = spot.hands[p].len();
+        let (nh, out_len) = (spot.hands[p].len(), out.len());
         // 52 - board - 6 hole cards: turn 43, river 42.
         let divisor = (44 - node.street as i32) as f32;
         let cards: Vec<u8> = (0..52u8)
@@ -480,7 +540,7 @@ impl MwSolver {
                 }
                 b
             });
-            let mut co = Buf::zeroed(nh);
+            let mut co = Buf::zeroed(out_len);
             recurse(
                 self,
                 child,
@@ -499,17 +559,19 @@ impl MwSolver {
             let rep = rep_of[c as usize];
             let co = by_card[rep as usize].expect("orbit representative traversed");
             let cm = 1u64 << c;
-            if c == rep {
-                for (i, h) in spot.hands[p].iter().enumerate() {
-                    if h.mask & cm == 0 {
-                        out[i] += co[i];
+            for (co, out) in co.chunks_exact(nh).zip(out.chunks_exact_mut(nh)) {
+                if c == rep {
+                    for (i, h) in spot.hands[p].iter().enumerate() {
+                        if h.mask & cm == 0 {
+                            out[i] += co[i];
+                        }
                     }
-                }
-            } else {
-                let tbl = &spot.hand_perm[p][perm_of[c as usize]];
-                for (i, h) in spot.hands[p].iter().enumerate() {
-                    if h.mask & cm == 0 {
-                        out[i] += co[tbl[i] as usize];
+                } else {
+                    let tbl = &spot.hand_perm[p][perm_of[c as usize]];
+                    for (i, h) in spot.hands[p].iter().enumerate() {
+                        if h.mask & cm == 0 {
+                            out[i] += co[tbl[i] as usize];
+                        }
                     }
                 }
             }
@@ -520,21 +582,25 @@ impl MwSolver {
         }
     }
 
-    /// Normalized cumulative strategy (or the lock) for an action node.
-    pub fn average_strategy_into(&self, node_idx: u32, node: &MwNode, sigma: &mut [f32]) {
-        if let Some(lock) = self.locks.get(&node_idx) {
-            sigma.copy_from_slice(lock);
-            return;
-        }
+    /// Normalized cumulative strategy from the strategy arena, IGNORING any
+    /// lock on the node. Internal helper taking a verified node index from
+    /// this solver's tree so external offsets cannot reach unsafe reads.
+    pub(super) fn solved_strategy_into(&self, node_idx: u32, sigma: &mut [f32]) {
+        let node = self.node(node_idx);
+        assert_eq!(
+            node.kind, KIND_ACTION,
+            "solved_strategy_into on non-action node"
+        );
         let p = node.player as usize;
         let nh = self.spot.hands[p].len();
         let na = node.num_children as usize;
+        assert_eq!(sigma.len(), na * nh, "sigma length mismatch");
         unsafe { self.strat[p].read_f32(node_idx, node.data_offset, na * nh, sigma) };
         for i in 0..nh {
-            let s: f32 = (0..na).map(|a| sigma[a * nh + i]).sum();
+            let s: f32 = (0..na).map(|a| sigma[a * nh + i].max(0.0)).sum();
             if s > 0.0 {
                 for a in 0..na {
-                    sigma[a * nh + i] /= s;
+                    sigma[a * nh + i] = sigma[a * nh + i].max(0.0) / s;
                 }
             } else {
                 let u = 1.0 / na as f32;
@@ -545,6 +611,15 @@ impl MwSolver {
         }
     }
 
+    /// Normalized cumulative strategy (or the lock) for an action node.
+    pub fn average_strategy_into(&self, node_idx: u32, _node: &MwNode, sigma: &mut [f32]) {
+        if let Some(lock) = self.locks.get(&node_idx) {
+            sigma.copy_from_slice(lock);
+            return;
+        }
+        self.solved_strategy_into(node_idx, sigma);
+    }
+
     pub fn average_strategy(&self, node_idx: u32) -> Vec<f32> {
         let node = self.node(node_idx);
         let n = node.num_children as usize * self.spot.hands[node.player as usize].len();
@@ -553,9 +628,10 @@ impl MwSolver {
         v
     }
 
-    /// Read-only traversal: player `p` plays a best response (or the
-    /// average strategy); the others play their average strategies.
-    fn eval_into(
+    /// Read-only traversal: player `p` plays as `mode` says, the others play
+    /// their average strategies. `out` holds a row of values per
+    /// `EvalMode::rows` and must be zeroed.
+    fn eval_into<R: Precision>(
         &self,
         node_idx: u32,
         p: usize,
@@ -569,39 +645,57 @@ impl MwSolver {
         }
         let node = self.node(node_idx);
         let spot = &*self.spot;
-        match node.kind {
-            KIND_TERM_FOLD | KIND_TERM_SHOWDOWN => {
-                terminal_cfv(spot, node, dealt.as_slice(), p, reach, out)
+        let nh = spot.hands[p].len();
+        let over = self.is_out(node, p);
+        if over || matches!(node.kind, KIND_TERM_FOLD | KIND_TERM_SHOWDOWN) {
+            let (first, rest) = out.split_at_mut(nh);
+            if over {
+                folded_cfv::<R>(spot, node, p, reach, first);
+            } else {
+                terminal_cfv::<R>(spot, node, dealt.as_slice(), p, reach, first, None);
             }
+            rest.chunks_exact_mut(nh)
+                .for_each(|row| row.copy_from_slice(first));
+            return;
+        }
+        match node.kind {
             KIND_CHANCE => self.chance_node(node, p, reach, dealt, out, &|s, c, r, d, o| {
-                s.eval_into(c, p, r, d, mode, o)
+                s.eval_into::<R>(c, p, r, d, mode, o)
             }),
             KIND_ACTION => {
                 let na = node.num_children as usize;
                 let actor = node.player as usize;
                 let nh_a = spot.hands[actor].len();
-                let nh = spot.hands[p].len();
                 let mut sigma = Buf::for_overwrite(na * nh_a);
                 self.average_strategy_into(node_idx, node, &mut sigma);
-                let mut vals = Buf::for_overwrite(nh);
+                let mut vals = Buf::for_overwrite(out.len());
                 if actor == p {
-                    let free =
-                        mode == EvalMode::BestResponse && !self.locks.contains_key(&node_idx);
+                    let free = !self.locks.contains_key(&node_idx);
                     for a in 0..na {
                         vals.fill(0.0);
-                        self.eval_into(spot.tree.child(node, a), p, reach, dealt, mode, &mut vals);
-                        if free {
-                            if a == 0 {
-                                out.copy_from_slice(&vals);
+                        self.eval_into::<R>(
+                            spot.tree.child(node, a),
+                            p,
+                            reach,
+                            dealt,
+                            mode,
+                            &mut vals,
+                        );
+                        let sig = &sigma[a * nh..(a + 1) * nh];
+                        let rows = out.chunks_exact_mut(nh).zip(vals.chunks_exact(nh));
+                        for (k, (out, vals)) in rows.enumerate() {
+                            if free && mode != EvalMode::Average && k == 0 {
+                                if a == 0 {
+                                    out.copy_from_slice(vals);
+                                } else {
+                                    for i in 0..nh {
+                                        out[i] = out[i].max(vals[i]);
+                                    }
+                                }
                             } else {
                                 for i in 0..nh {
-                                    out[i] = out[i].max(vals[i]);
+                                    out[i] += sig[i] * vals[i];
                                 }
-                            }
-                        } else {
-                            let sig = &sigma[a * nh..(a + 1) * nh];
-                            for i in 0..nh {
-                                out[i] += sig[i] * vals[i];
                             }
                         }
                     }
@@ -615,9 +709,9 @@ impl MwSolver {
                         let mut r = reach;
                         r[actor] = &rbuf;
                         vals.fill(0.0);
-                        self.eval_into(spot.tree.child(node, a), p, r, dealt, mode, &mut vals);
-                        for i in 0..nh {
-                            out[i] += vals[i];
+                        self.eval_into::<R>(spot.tree.child(node, a), p, r, dealt, mode, &mut vals);
+                        for (o, v) in out.iter_mut().zip(&*vals) {
+                            *o += v;
                         }
                     }
                 }
@@ -641,7 +735,7 @@ impl MwSolver {
         } else {
             EvalMode::Average
         };
-        self.eval_into(node_idx, p, reach, dealt, mode, &mut out);
+        self.eval_into::<f64>(node_idx, p, reach, dealt, mode, &mut out);
         out
     }
 
@@ -660,8 +754,10 @@ impl MwSolver {
                     .sum::<f64>()
                     / denom
             };
-            let br = dot(&self.node_values(0, p, reach, Dealt::default(), true));
-            let ev = dot(&self.node_values(0, p, reach, Dealt::default(), false));
+            let nh = w[p].len();
+            let mut vals = vec![0f32; EvalMode::Both.rows() * nh];
+            self.eval_into::<f32>(0, p, reach, Dealt::default(), EvalMode::Both, &mut vals);
+            let (br, ev) = (dot(&vals[..nh]), dot(&vals[nh..]));
             evs[p] = ev;
             gaps[p] = (br - ev).max(0.0);
         }
@@ -719,6 +815,98 @@ impl MwSolver {
 
     pub fn mark_sym_dirty(&mut self) {
         self.sym_dirty = true;
+    }
+
+    /// Multiply the sums behind every average strategy by `k` (> 0): the
+    /// averages stay as they are, later rounds outweigh them sooner.
+    pub fn scale_averages(&mut self, k: f32) {
+        for store in &mut self.strat {
+            store.scale_by(k);
+        }
+    }
+
+    /// Whether a lock was set, changed or removed since the last solve step.
+    pub fn locks_moved(&self) -> bool {
+        self.locks_moved
+    }
+
+    /// The change of the locks needs no restart: the solve goes on as it is.
+    pub fn accept_locks(&mut self) {
+        self.locks_moved = false;
+    }
+
+    /// Mark locks as pending a restart.
+    pub fn mark_locks_moved(&mut self) {
+        self.locks_moved = true;
+    }
+
+    /// Go on after locks changed: the regrets stay, the averages are scaled so
+    /// that the old answer counts as `WARM_CLOCK` rounds, and the discount clock
+    /// goes back to there (as heads-up `Solver::restart_after_locks`).
+    /// Leaves `locks_moved` set until the first adapted iteration completes
+    /// (`iterate()`), so an interrupted restart never prematurely clears the
+    /// stale-solve state. Returns true if the solve restarted.
+    pub fn restart_after_locks(&mut self, rounds: u32) -> bool {
+        if rounds > crate::warm::WARM_CLOCK && self.algo == Algorithm::Dcfr {
+            self.scale_averages(crate::warm::WARM_CLOCK as f32 / rounds as f32);
+            self.iteration = crate::warm::WARM_CLOCK;
+            self.regrets_ahead = 0;
+            self.mark_sym_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Replace solve arenas and counters from a freshly downloaded GPU solver
+    /// of the SAME spot. Preserves session `lock_labels` and `lock_history`
+    /// when both hold the same active lock set; if the GPU solved a different
+    /// lock set, adopts the GPU's locks and clears stale edit history so
+    /// arenas and lock rules stay coherent.
+    pub fn adopt_from_gpu(&mut self, fresh: MwSolver) -> Result<(), String> {
+        if !Arc::ptr_eq(&self.spot, &fresh.spot) {
+            return Err("cannot adopt GPU solve from a different spot".into());
+        }
+        let same_locks = self.locks == fresh.locks;
+        let same_iso = self.use_isomorphism == fresh.use_isomorphism;
+        self.storage = fresh.storage;
+        self.regrets = fresh.regrets;
+        self.strat = fresh.strat;
+        self.preds = fresh.preds;
+        self.iteration = fresh.iteration;
+        self.regrets_ahead = fresh.regrets_ahead;
+        self.algo = fresh.algo;
+        self.use_isomorphism = fresh.use_isomorphism;
+        self.locks_moved = fresh.locks_moved;
+        if !same_locks {
+            self.locks = fresh.locks;
+            self.lock_labels = fresh.lock_labels;
+            self.lock_history.clear();
+        } else if !same_iso {
+            // Undo/redo entries store canonical node indices for the previous
+            // symmetry mode and cannot safely replay under a different mode.
+            self.lock_history.clear();
+        }
+        if fresh.sym_dirty || !self.locks.is_empty() {
+            self.sym_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Clear learned arenas back to iteration 0 while preserving session locks
+    /// and history (used when an interrupted warm start produces zero rounds).
+    pub fn reset_arenas(&mut self) {
+        for s in self.regrets.iter_mut().chain(self.strat.iter_mut()) {
+            s.clear();
+        }
+        if let Some(p) = &mut self.preds {
+            for s in p.iter_mut() {
+                s.clear();
+            }
+        }
+        self.iteration = 0;
+        self.regrets_ahead = 0;
+        self.sym_dirty = !self.locks.is_empty();
     }
 
     fn symmetrize(&self, node_idx: u32, dealt: Dealt) {

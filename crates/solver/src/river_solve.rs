@@ -15,7 +15,7 @@ use std::{
 };
 
 use crate::{
-    cards::{card_mask, card_to_string, combo_index, combo_to_string, Card},
+    cards::{card_mask, card_to_string, combo_index, combo_to_string, permute_card, Card},
     cfr::{Algorithm, Solver},
     game::{Dealt, Spot, SpotConfig},
     query::{ExploitHandView, ExploitView, HandView, NodeView, PathStep, PlayerView},
@@ -218,7 +218,8 @@ pub fn get_or_solve_river(
 
     let spot = &*parent.spot;
     let chance_node = &spot.tree.nodes[turn_chance_idx as usize];
-    let river_root_idx = spot.tree.children[chance_node.children_start as usize + river_card as usize];
+    let river_root_idx =
+        spot.tree.children[chance_node.children_start as usize + river_card as usize];
     if river_root_idx == SENTINEL {
         return Err("river card not available at this chance node".to_string());
     }
@@ -230,7 +231,26 @@ pub fn get_or_solve_river(
         board_cards.push(dealt_before_river.cards[i]);
     }
     board_cards.push(river_card);
-    let board_str: String = board_cards.iter().map(|&c| card_to_string(c)).collect();
+    // Solve equivalent runouts in the same suit order. Otherwise floating
+    // point summation and the convergence check can diverge on mirrored boards.
+    // Keep the original board for display and map the hands back below.
+    let perm = spot
+        .suit_perms
+        .iter()
+        .filter(|pm| parent.use_isomorphism && spot.board.iter().all(|&c| permute_card(c, pm) == c))
+        .min_by_key(|pm| {
+            board_cards
+                .iter()
+                .map(|&c| permute_card(c, pm))
+                .collect::<Vec<_>>()
+        })
+        .copied()
+        .unwrap_or([0, 1, 2, 3]);
+    let card = |c| permute_card(c, &perm);
+    let board_str: String = board_cards
+        .iter()
+        .map(|&c| card_to_string(card(c)))
+        .collect();
 
     // 2. Build normalized range strings for OOP and IP entering this river.
     let cm = card_mask(river_card);
@@ -266,9 +286,13 @@ pub fn get_or_solve_river(
             }
             let w = (r / mr).clamp(1e-6, 1.0);
             if (w - 1.0).abs() < 1e-6 {
-                parts.push(combo_to_string(h.c1, h.c2));
+                parts.push(combo_to_string(card(h.c1), card(h.c2)));
             } else {
-                parts.push(format!("{}:{:.6}", combo_to_string(h.c1, h.c2), w));
+                parts.push(format!(
+                    "{}:{:.6}",
+                    combo_to_string(card(h.c1), card(h.c2)),
+                    w
+                ));
             }
         }
         range_strs[p] = parts.join(",");
@@ -367,7 +391,7 @@ pub fn get_or_solve_river(
         }
         parent_to_sub[p] = spot.hands[p]
             .iter()
-            .map(|h| sub_map.get(&combo_index(h.c1, h.c2)).copied())
+            .map(|h| sub_map.get(&combo_index(card(h.c1), card(h.c2))).copied())
             .collect();
     }
 
@@ -471,7 +495,19 @@ pub fn river_node_view(
     Ok(NodeView {
         node_type: sub_view.node_type,
         street: sub_view.street,
-        board: sub_view.board,
+        board: parent
+            .spot
+            .board
+            .iter()
+            .copied()
+            .chain(
+                crossing.dealt_before_river.cards[..crossing.dealt_before_river.len as usize]
+                    .iter()
+                    .copied(),
+            )
+            .chain([crossing.river_card])
+            .map(card_to_string)
+            .collect(),
         pot: sub_view.pot,
         put: sub_view.put,
         player: sub_view.player,

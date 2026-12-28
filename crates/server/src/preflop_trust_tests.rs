@@ -13,6 +13,8 @@ fn app(state: &Arc<AppState>) -> Router {
         .route("/api/preflop/solve", post(pf_solve))
         .route("/api/preflop/hero", post(pf_hero))
         .route("/api/preflop/trust", post(pf_trust))
+        .route("/api/preflop/save", post(pf_save_game))
+        .route("/api/preflop/load", post(pf_load_game))
         .with_state(state.clone())
 }
 
@@ -93,10 +95,14 @@ fn hero_session() -> Arc<AppState> {
 }
 
 async fn solve(state: &Arc<AppState>) -> PreflopStatus {
+    solve_to(state, 0.0).await
+}
+
+async fn solve_to(state: &Arc<AppState>, target_gap: f64) -> PreflopStatus {
     let (code, out) = post_json(
         state,
         "/api/preflop/solve",
-        serde_json::json!({"iterations": 300, "check_every": 100, "target_gap": 0.0}),
+        serde_json::json!({"iterations": 300, "check_every": 100, "target_gap": target_gap}),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{out}");
@@ -142,6 +148,8 @@ async fn preflop_trust_dial_sets_validates_and_reports() {
     .await;
     assert_eq!(code, StatusCode::OK, "{out}");
     assert_eq!(out["seats"], serde_json::json!([1, 2]));
+    assert_eq!(out["lock_state"]["rnr_active"], true);
+    assert!(status(&state).publication().locks.rnr_active);
     let st = status(&state);
     assert_eq!((st.trust, st.trust_seats.clone()), (Some(0.5), vec![1, 2]));
     let st = solve(&state).await;
@@ -175,6 +183,7 @@ async fn preflop_trust_dial_sets_validates_and_reports() {
     assert_eq!(code, StatusCode::OK);
     let st = solve(&state).await;
     assert!(st.trust.is_none() && st.trust_readout.is_none());
+    assert!(!st.locks.rnr_active);
     // hero off: the dial has nothing to act on
     let (code, _) = post_json(
         &state,
@@ -196,6 +205,36 @@ async fn preflop_trust_dial_sets_validates_and_reports() {
 }
 
 #[tokio::test]
+async fn switching_between_plain_hero_and_full_trust_invalidates_convergence() {
+    let state = hero_session();
+    for trust in [Some(1.0), None] {
+        let before = solve_to(&state, 100.0).await;
+        assert!(before.publication().converged);
+        assert_eq!(before.accuracy_iteration, Some(before.iteration));
+        assert_ne!(before.locks.rnr_active, trust.is_some());
+        let set = |value| {
+            post_json(
+                &state,
+                "/api/preflop/trust",
+                serde_json::json!({"trust": value}),
+            )
+        };
+        // Re-sending the current value must keep the valid measurement.
+        assert_eq!(set(before.trust).await.0, StatusCode::OK);
+        assert!(status(&state).publication().converged);
+        assert_eq!(set(trust).await.0, StatusCode::OK);
+        let st = status(&state);
+        assert_eq!(st.iteration, before.iteration);
+        assert_eq!(st.locks.revision, before.locks.revision + 1);
+        assert_eq!(st.locks.rnr_active, trust.is_some());
+        assert!(st.accuracy_iteration.is_none() && st.gaps.is_empty());
+        assert_eq!(st.gap_total, 0.0);
+        let published = st.publication();
+        assert!(published.gap_total.is_none() && !published.converged);
+    }
+}
+
+#[tokio::test]
 async fn preflop_trust_dial_is_refused_mid_solve() {
     let state = hero_session();
     pf_session(&state).unwrap().2.lock().unwrap().state = "running".into();
@@ -207,4 +246,62 @@ async fn preflop_trust_dial_is_refused_mid_solve() {
     .await;
     assert_eq!(code, StatusCode::CONFLICT);
     assert!(status(&state).trust.is_none());
+}
+
+#[tokio::test]
+async fn pf_load_game_restores_the_trust_level_and_its_seats() {
+    let state = hero_session();
+    let (code, out) = post_json(
+        &state,
+        "/api/preflop/trust",
+        serde_json::json!({"trust": 0.5}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let solved = solve(&state).await;
+    let save_name = "trust-load";
+    let (code, out) = post_json(
+        &state,
+        "/api/preflop/save",
+        serde_json::json!({"name": &save_name}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+
+    let fresh = Arc::new(AppState::default());
+    fresh
+        .pf_test_dir
+        .set(state.pf_test_dir.get().unwrap().clone())
+        .unwrap();
+    let (code, out) = post_json(
+        &fresh,
+        "/api/preflop/load",
+        serde_json::json!({"name": &save_name}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(
+        out["table_frozen"],
+        serde_json::json!([false, false, false])
+    );
+    let st = status(&fresh);
+    assert_eq!(st.hero, Some(0));
+    assert_eq!(
+        st.trust_seats,
+        vec![1, 2],
+        "loaded hero-mode game with profiled opponents must populate trust_seats"
+    );
+    // the level comes back too, and the next solve goes on with it (issue 348)
+    assert_eq!((st.trust, st.iteration), (Some(0.5), solved.iteration));
+    let again = solve(&fresh).await;
+    assert!(again.iteration > solved.iteration, "no new start");
+    let (a, b) = (
+        solved.trust_readout.unwrap(),
+        again.trust_readout.expect("the readout is back"),
+    );
+    assert_eq!(b.trust, 0.5);
+    assert!(
+        (a.hero_ev_vs_read - b.hero_ev_vs_read).abs() < 0.01,
+        "{a:?} vs {b:?}"
+    );
 }

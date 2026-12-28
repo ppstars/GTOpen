@@ -1358,6 +1358,8 @@ mod tests {
             range_oop: "AA,KK,QQ,AKs,AQs,KQs,JTs".to_string(),
             range_ip: "AA,KK,QQ,JJ,AQs,AJs,KQs,T9s".to_string(),
             tree: TreeConfig {
+            seven_deuce: Default::default(),
+            side_gains: Default::default(),
                 starting_pot: 20.0,
                 effective_stack: 60.0,
                 rake_pct: 0.0,

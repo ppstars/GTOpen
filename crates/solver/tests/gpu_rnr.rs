@@ -60,6 +60,7 @@ fn folder() -> PostflopStats {
         contextual_betting: None,
         cbet: [60.0, 55.0, 50.0],
         fold_to_bet: [70.0, 70.0, 75.0],
+        fold_to_pot: None,
         raise_bet: 0.0,
         donk: 30.0,
         bet_size: "min".into(),
@@ -306,4 +307,47 @@ fn gpu_free_villain_has_his_own_arenas() {
             br - avg
         );
     }
+}
+
+/// A trust solve made on the card, saved, loaded and solved on goes on with
+/// the free villain it had (issue 348).
+#[test]
+fn gpu_goes_on_from_a_saved_trust_solve() {
+    let path = std::env::temp_dir().join(format!("gto_gpu_rnr_{}.gto", std::process::id()));
+    let path = path.to_str().unwrap();
+    for storage in [Storage::F32, Storage::Compressed] {
+        let mut host = locked(turn(), storage, 40, 1);
+        host.set_trust(Some(0.5)).unwrap();
+        let mut gpu = GpuSolver::new(&host).unwrap();
+        for _ in 0..200 {
+            gpu.iterate().unwrap();
+        }
+        let solved = gpu.trust_readout(&host).unwrap();
+        gpu.sync_to_cpu(&mut host).unwrap();
+        host.save(path).unwrap();
+        drop(gpu);
+
+        let mut back = Solver::load_with_storage(path, storage).unwrap();
+        assert_eq!((back.trust(), back.iteration), (Some(0.5), 200));
+        let mut gpu = GpuSolver::new(&back).unwrap();
+        for rounds in [0, 30] {
+            for _ in 0..rounds {
+                gpu.iterate().unwrap();
+            }
+            let r = gpu.trust_readout(&back).unwrap();
+            eprintln!("{storage:?}, {rounds} rounds on: {solved:?}\n  {r:?}");
+            assert_eq!(r.trust, 0.5);
+            assert!(pct(r.exploitability) < pct(solved.exploitability) + 0.02);
+            for (a, b) in [
+                (r.hero_ev_vs_read, solved.hero_ev_vs_read),
+                (r.hero_ev_vs_mixture, solved.hero_ev_vs_mixture),
+                (r.villain_best_response_ev, solved.villain_best_response_ev),
+            ] {
+                assert!((a - b).abs() < 0.2, "{r:?} vs {solved:?}");
+            }
+        }
+        gpu.sync_to_cpu(&mut back).unwrap();
+        assert_eq!(back.trust_readout().unwrap().trust, 0.5);
+    }
+    std::fs::remove_file(path).unwrap();
 }

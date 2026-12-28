@@ -163,7 +163,11 @@ fn prepare(save: &str, output: &str) -> Result<(), String> {
 }
 
 #[cfg(feature = "gpu")]
-use solver::gpu::GpuSolver;
+use solver::{
+    gpu::GpuSolver, preflop::equity::class_index, rank, suit, Solver, Spot, SpotConfig, Storage,
+};
+#[cfg(feature = "gpu")]
+use std::time::Instant;
 #[cfg(feature = "gpu")]
 fn reference(manifest: &str, limit: usize) -> Result<(), String> {
     let m: Value =

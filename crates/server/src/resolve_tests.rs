@@ -24,6 +24,8 @@ fn spot(ip_range: &str, turn_bets: &str) -> SpotRequest {
         oop: vec![sizes(""), sizes("75"), sizes("75")],
         ip: vec![sizes(""), sizes(turn_bets), sizes("75")],
         icm: None,
+        side_gains: None,
+        seven_deuce: None,
         positions: None,
         lines: vec![],
     }
@@ -166,7 +168,8 @@ async fn a_lock_goes_on_from_the_last_answer() {
         s.iteration
     };
     let (st, rounds) = solve(&state, 0.15).await;
-    assert_eq!((st.iteration, rounds), (now + 10, 10));
+    assert_eq!(st.iteration, now + rounds);
+    assert!(rounds < old, "{rounds} vs {old}");
 }
 
 /// A report gives the answer to a player half the rounds of the solve. With
@@ -221,6 +224,7 @@ async fn stop_in_the_first_pass_shows_the_real_accuracy() {
     let plan = solver::first_pass::Plan::of(&lock_unpoisoned(&solver), 0.1);
     assert!(plan.is_some(), "a flop this big gets a first pass");
     let req = SolveRequest {
+        max_seconds: Default::default(),
         max_iterations: 5000,
         target_exploit_pct: 0.1,
         check_every: None,

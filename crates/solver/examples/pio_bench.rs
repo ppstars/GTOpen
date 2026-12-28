@@ -486,6 +486,8 @@ fn main() -> Result<(), String> {
         range_oop: weights_to_range_string(&pio.range_oop),
         range_ip: weights_to_range_string(&pio.range_ip),
         tree: TreeConfig {
+            seven_deuce: Default::default(),
+            side_gains: Default::default(),
             starting_pot: pot,
             effective_stack: stack,
             rake_pct: pio.rake_pct,

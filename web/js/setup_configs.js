@@ -37,7 +37,19 @@ export function initSetupConfigs({ api, serverLevel, capture, apply, toast }) {
   async function refresh() {
     const names = await api.listSetupConfigs();
     list.replaceChildren();
-    if (!names.length) show('No saved configs yet.');
+    const preset = document.createElement('div');
+    preset.className = 'setup-config-row';
+    const label = document.createElement('span');
+    label.textContent = 'TT7 · built-in';
+    preset.append(label, button('Load', async () => {
+      const response = await fetch('/presets/tt7.json');
+      if (!response.ok) throw new Error('TT7 preset is unavailable.');
+      await apply(await response.json());
+      nameInput.value = '';
+      dialog.close();
+      toast('Loaded TT7');
+    }));
+    list.append(preset);
     for (const name of names) {
       const row = document.createElement('div');
       row.className = 'setup-config-row';

@@ -18,6 +18,8 @@ fn make_flop_spot(icm: Option<PostflopIcm>) -> Arc<Spot> {
         donk: vec![],
     };
     let tree = TreeConfig {
+            seven_deuce: Default::default(),
+            side_gains: Default::default(),
         starting_pot: 20.0,
         effective_stack: 40.0,
         rake_pct: if icm.is_some() { 0.0 } else { 0.05 },

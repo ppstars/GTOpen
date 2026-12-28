@@ -8,12 +8,17 @@
 //! general-sum, so each player gets its own payoff per terminal. With
 //! `PostflopIcm.bounties` a terminal also pays the bounties taken in it and
 //! a share, by chips, of the ones left (`icm::bounty`).
+//!
+//! A cash game with a side game (`TreeConfig.side_gains`) uses the same
+//! per-player payoffs: chips net of rake, plus what the winner of the pot
+//! gains and the other player loses in it.
 
 use serde::{Deserialize, Serialize};
 
 use super::{bounty::Bounties, icm_after_hand, malmuth_harville_groups, state_count, Group};
 use crate::{
     preflop::FieldGroup,
+    side_game::Gains,
     tree::{Tree, KIND_TERM_FOLD, KIND_TERM_SHOWDOWN},
 };
 
@@ -44,6 +49,15 @@ pub struct PostflopIcm {
 }
 
 impl PostflopIcm {
+    /// With only a first prize and no cash bounties, EV is linear in chips.
+    pub fn winner_take_all(&self) -> bool {
+        self.payouts.iter().skip(1).all(|&x| x == 0.0)
+            && self
+                .bounties
+                .as_ref()
+                .is_none_or(|b| b.paid == 0.0 || b.seats.iter().all(|&x| x == 0.0))
+    }
+
     /// Players outside the hand, grouped by stack. Single players are kept
     /// as groups of one, which the grouped DP prices exactly.
     pub fn groups(&self) -> Vec<Group> {
@@ -55,7 +69,7 @@ impl PostflopIcm {
             .chain(self.field_groups.iter().map(|g| (g.stack, g.count)));
         for (stack, count) in all {
             match out.iter_mut().find(|g| g.stack == stack) {
-                Some(g) => g.count += count,
+                Some(g) => g.count = g.count.saturating_add(count),
                 None => out.push(Group { stack, count }),
             }
         }
@@ -63,11 +77,21 @@ impl PostflopIcm {
         out
     }
 
-    /// Each hand player's chips behind at the root.
+    /// Each hand player's chips behind at the root. A stack that differs from
+    /// the effective stack by no more than rounding IS the effective stack: the
+    /// page used to send `behind` with six places (14.666667 for 14.6666...),
+    /// saves hold it so, and a player who is all in must have nothing left or
+    /// their bounty is not paid.
     pub fn behind_for(&self, players: usize, effective: f64) -> Vec<f64> {
-        self.behind
-            .clone()
-            .unwrap_or_else(|| vec![effective; players])
+        let Some(behind) = &self.behind else {
+            return vec![effective; players];
+        };
+        let rounding = 1e-6 * effective.max(1.0);
+        let same = |b: f64| (b - effective).abs() <= rounding;
+        behind
+            .iter()
+            .map(|&b| if same(b) { effective } else { b })
+            .collect()
     }
 
     /// What the money of a heads-up flop comes down to for each player, in
@@ -78,25 +102,53 @@ impl PostflopIcm {
     /// a flop between the first four.
     pub fn flop_prices(&self, pot: f64, stack: f64) -> [[f64; 5]; 2] {
         let half = pot / 2.0;
-        let reference: Vec<f64> = self.behind_for(2, stack).iter().map(|b| b + half).collect();
-        let pricer = IcmPricer::new(self, reference.clone());
-        let after = |winner: usize, stake: f64| -> [f64; 2] {
-            let mut s = [0, 1].map(|p| reference[p] - half - stake);
-            s[winner] += pot + 2.0 * stake;
-            pricer.value_heads_up(s)
+        let behind = self.behind_for(2, stack);
+        let reference: Vec<f64> = behind.iter().map(|b| b + half).collect();
+        let pricer = IcmPricer::new(self, reference);
+        let stacks = |winner: usize, stake: f64| -> [f64; 2] {
+            let mut s = [0.0; 2];
+            s[winner] = behind[winner] + pot + stake;
+            s[1 - winner] = behind[1 - winner] - stake;
+            s
         };
-        [0, 1].map(|p| {
-            [
-                after(p, 0.0)[p],
-                after(1 - p, 0.0)[p],
-                after(p, stack)[p],
-                after(1 - p, stack)[p],
-                after(p, stack * 0.999)[p],
-            ]
-        })
+        let after = |winner: usize, stake: f64| pricer.value_heads_up(stacks(winner, stake));
+        // Nobody is out at 99.9% of the stack: never award a bounty in `before`.
+        let before = |winner: usize| {
+            let s = stacks(winner, stack * 0.999);
+            pricer.value(&s, |_| 0)[winner]
+        };
+        let w0 = after(0, 0.0);
+        let w1 = after(1, 0.0);
+        let a0 = after(0, stack);
+        let a1 = after(1, stack);
+        [
+            [w0[0], w1[0], a0[0], a1[0], before(0)],
+            [w1[1], w0[1], a1[1], a0[1], before(1)],
+        ]
     }
 
     pub fn validate(&self, players: usize, effective: f64, rake_pct: f64) -> Result<(), String> {
+        self.validate_impl(players, effective, rake_pct, true)
+    }
+
+    /// Lenient validation for loading pre-existing saved `.gto` files whose
+    /// `behind` stacks may exceed `effective` (e.g. from older turn/river sweeps).
+    pub(crate) fn validate_lenient(
+        &self,
+        players: usize,
+        effective: f64,
+        rake_pct: f64,
+    ) -> Result<(), String> {
+        self.validate_impl(players, effective, rake_pct, false)
+    }
+
+    fn validate_impl(
+        &self,
+        players: usize,
+        effective: f64,
+        rake_pct: f64,
+        strict_short: bool,
+    ) -> Result<(), String> {
         if self.payouts.is_empty() || self.payouts.iter().any(|p| !p.is_finite() || *p < 0.0) {
             return Err("ICM payouts must be a list of finite, non-negative prizes".into());
         }
@@ -104,11 +156,28 @@ impl PostflopIcm {
         if behind.len() != players {
             return Err(format!("ICM behind needs one stack per player ({players})"));
         }
-        if behind
-            .iter()
-            .any(|b| !b.is_finite() || *b < effective - 1e-9)
+        let tol = 1e-9_f64.max(1e-12 * effective);
+        if !effective.is_finite()
+            || behind
+                .iter()
+                .any(|b| !b.is_finite() || *b < effective - tol)
         {
             return Err("ICM behind stacks must each cover the effective stack".into());
+        }
+        if strict_short
+            && players == 2
+            && self.behind.is_some()
+            && behind[0].min(behind[1]) > effective + tol
+        {
+            return Err("with payouts, the shorter player's chips behind must be the effective stack: change both together".into());
+        }
+        let mut total = players
+            .checked_add(self.others.len())
+            .ok_or_else(|| "this ICM field has too many players".to_string())?;
+        for g in &self.field_groups {
+            total = total
+                .checked_add(g.count)
+                .ok_or_else(|| "this ICM field has too many players".to_string())?;
         }
         let groups = self.groups();
         if groups
@@ -117,9 +186,16 @@ impl PostflopIcm {
         {
             return Err("ICM stacks of other players must be positive".into());
         }
-        let total = players + groups.iter().map(|g| g.count).sum::<usize>();
-        if self.payouts.iter().take(total).sum::<f64>() <= 0.0 {
-            return Err("ICM payouts must pay something to the players still in".into());
+        let chips = behind.iter().sum::<f64>()
+            + groups.iter().map(|g| g.stack * g.count as f64).sum::<f64>();
+        if !chips.is_finite() || chips <= 0.0 {
+            return Err("ICM total chips must be positive and finite".into());
+        }
+        let prizes: f64 = self.payouts.iter().take(total).sum();
+        if !prizes.is_finite() || prizes <= 0.0 {
+            return Err(
+                "ICM payouts must pay a finite positive amount to the players still in".into(),
+            );
         }
         if state_count(players, &groups, self.payouts.len()).is_none() {
             return Err("this ICM field is too large to price exactly: give the other players fewer distinct stacks".into());
@@ -127,8 +203,15 @@ impl PostflopIcm {
         if rake_pct != 0.0 {
             return Err("ICM spots have no rake: set rake to 0".into());
         }
-        if let Some(b) = &self.bounties {
-            b.validate(players)?;
+        let pool = match &self.bounties {
+            Some(b) => {
+                b.validate(players)?;
+                b.pool()
+            }
+            None => 0.0,
+        };
+        if !(prizes + pool).is_finite() {
+            return Err("ICM payouts and bounties must have a finite total".into());
         }
         Ok(())
     }
@@ -140,6 +223,10 @@ pub struct IcmPricer {
     groups: Vec<Group>,
     payouts: Vec<f64>,
     bounties: Option<Bounties>,
+    /// Multiway trees store puts in `f32`, so a busted player's residual stack
+    /// can sit up to `~1e-6 * reference[q]` above zero; heads-up trees and
+    /// `flop_prices` keep exact `f64` puts.
+    f32_puts: bool,
     /// All the chips in the tournament.
     chips: f64,
     /// Each hand player's prize equity at the root, bounties included.
@@ -166,19 +253,24 @@ impl IcmPricer {
             groups,
             payouts: icm.payouts.clone(),
             bounties: icm.bounties.clone(),
+            f32_puts: false,
             chips,
             start_equity,
             scale: chips / (prizes + pool),
         }
     }
 
-    /// The stack that counts as nothing left. A bounty is all or nothing, so
-    /// with bounties it allows for stacks that come from sums of `f32`.
-    fn busted(&self) -> f64 {
-        match self.bounties {
-            Some(_) => 1e-6 * self.reference.iter().sum::<f64>(),
-            None => 1e-9,
-        }
+    /// Enable per-player `f32` put-rounding tolerance when detecting busts
+    /// (for trees whose terminal puts are stored in `f32`).
+    pub fn with_f32_puts(mut self, f32_puts: bool) -> Self {
+        self.f32_puts = f32_puts;
+        self
+    }
+
+    /// Whether `after_q` counts as player `q` having nothing left.
+    fn is_busted(&self, q: usize, after_q: f64) -> bool {
+        let rel = if self.f32_puts { 1e-6 } else { 1e-12 };
+        after_q <= 1e-9_f64.max(rel * self.reference[q])
     }
 
     /// The hand players left without chips, as a mask of bits, when the game
@@ -187,18 +279,20 @@ impl IcmPricer {
         if self.bounties.is_none() {
             return 0;
         }
-        let gone = self.busted();
-        (0..after.len()).fold(0, |m, q| m | ((after[q] < gone) as u32) << q)
+        after
+            .iter()
+            .enumerate()
+            .fold(0, |m, (q, &x)| m | (self.is_busted(q, x) as u32) << q)
     }
 
     /// Each hand player's prize change, in bb equivalents, for final stacks.
     /// `takers(q)`: who won the pot that held busted player q's last chips,
     /// as a mask of bits (read only with bounties).
     pub fn value(&self, after: &[f64], takers: impl Fn(usize) -> u32) -> Vec<f64> {
-        let gone = self.busted();
         let fin: Vec<f64> = after
             .iter()
-            .map(|&x| if x < gone { 0.0 } else { x })
+            .enumerate()
+            .map(|(q, &x)| if self.is_busted(q, x) { 0.0 } else { x })
             .collect();
         let (mut eq, _) = icm_after_hand(&self.reference, &fin, &self.groups, &self.payouts);
         if let Some(b) = &self.bounties {
@@ -227,6 +321,8 @@ impl IcmPricer {
 /// Heads-up per-player payoffs: `win[p][n]`, `lose[p][n]`, `tie[p][n]` replace
 /// a terminal's `t_win`, `t_lose`, `t_tie` for player p. At fold terminals
 /// `lose` is p's value when p folded and `win` when the opponent did.
+/// The otherwise unused `lose` slots hold the same give-up value at every
+/// other node, so Browse, WHY and the report sweep have a constant-time lookup.
 pub struct HuIcmPayoffs {
     pub win: [Vec<f32>; 2],
     pub lose: [Vec<f32>; 2],
@@ -246,12 +342,20 @@ impl HuIcmPayoffs {
         let mut win = [vec![0f32; n], vec![0f32; n]];
         let mut lose = [vec![0f32; n], vec![0f32; n]];
         let tie = [vec![0f32; n], vec![0f32; n]];
-        let mut cache: std::collections::HashMap<[u64; 2], [f32; 2]> =
+        let mut cache: std::collections::HashMap<([u64; 2], bool), [f32; 2]> =
             std::collections::HashMap::new();
-        let mut price = |s: [f64; 2]| -> [f32; 2] {
+        let mut price = |s: [f64; 2], can_knockout: bool| -> [f32; 2] {
             *cache
-                .entry([s[0].to_bits(), s[1].to_bits()])
-                .or_insert_with(|| pricer.value_heads_up(s).map(|v| v as f32))
+                .entry(([s[0].to_bits(), s[1].to_bits()], can_knockout))
+                .or_insert_with(|| {
+                    let v = if can_knockout {
+                        pricer.value_heads_up(s)
+                    } else {
+                        let out = pricer.value(&s, |_| 0);
+                        [out[0], out[1]]
+                    };
+                    v.map(|x| x as f32)
+                })
         };
         for (ni, node) in tree.nodes.iter().enumerate() {
             let put = node.put;
@@ -264,18 +368,31 @@ impl HuIcmPayoffs {
             match node.kind {
                 KIND_TERM_FOLD => {
                     let f = node.player as usize;
-                    let v = price(won_by(1 - f));
+                    // A fold can never knock anyone out or award a bounty.
+                    let v = price(won_by(1 - f), false);
                     lose[f][ni] = v[f];
                     win[1 - f][ni] = v[1 - f];
                 }
                 KIND_TERM_SHOWDOWN => {
                     for p in 0..2 {
-                        win[p][ni] = price(won_by(p))[p];
-                        lose[p][ni] = price(won_by(1 - p))[p];
+                        win[p][ni] = price(won_by(p), true)[p];
+                        lose[p][ni] = price(won_by(1 - p), true)[p];
                     }
                     // Equal puts: a split returns both to the reference.
+                    continue;
                 }
                 _ => {}
+            }
+            // Giving up transfers exactly p's contribution to the opponent.
+            // Reuse the terminal price cache, including on check-only lines.
+            for p in 0..2 {
+                if node.kind == KIND_TERM_FOLD && node.player as usize == p {
+                    continue;
+                }
+                let mut after = [reference[0], reference[1]];
+                after[p] -= put[p];
+                after[1 - p] += put[p];
+                lose[p][ni] = price(after, true)[p];
             }
         }
         HuIcmPayoffs {
@@ -284,6 +401,41 @@ impl HuIcmPayoffs {
             tie,
             scale: pricer.scale,
             start_equity: pricer.start_equity().to_vec(),
+        }
+    }
+
+    /// The payoffs of a cash game with a side game: chips, net of rake, and
+    /// `gains[w][p]` when player w wins the pot.
+    pub fn build_side(tree: &Tree, gains: &Gains) -> Self {
+        let n = tree.nodes.len();
+        let zeros = || [vec![0f32; n], vec![0f32; n]];
+        let (mut win, mut lose, mut tie) = (zeros(), zeros(), zeros());
+        for (ni, node) in tree.nodes.iter().enumerate() {
+            for p in 0..2 {
+                lose[p][ni] = (gains[1 - p][p] - node.put[p]) as f32;
+            }
+            match node.kind {
+                KIND_TERM_FOLD => {
+                    let f = node.player as usize;
+                    let w = 1 - f;
+                    win[w][ni] = (node.t_win + gains[w][w]) as f32;
+                }
+                KIND_TERM_SHOWDOWN => {
+                    for p in 0..2 {
+                        win[p][ni] = (node.t_win + gains[p][p]) as f32;
+                        lose[p][ni] = (node.t_lose + gains[1 - p][p]) as f32;
+                        tie[p][ni] = node.t_tie as f32;
+                    }
+                }
+                _ => {}
+            }
+        }
+        HuIcmPayoffs {
+            win,
+            lose,
+            tie,
+            scale: 1.0,
+            start_equity: Vec::new(),
         }
     }
 }

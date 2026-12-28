@@ -1,6 +1,13 @@
 # Postflop API and player models
 
-The two-player and three-player endpoints, player models after the flop and position names. Part of the notes for agents; the rules for every change are in [AGENTS.md](../../AGENTS.md).
+The two-, three- and four-player endpoints, player models after the flop and position names. See [AGENTS.md](../../AGENTS.md) for the rules that apply everywhere.
+
+Only one postflop spot can be open. The build and load routes under `/api/`,
+`/api/mw/` and `/api/mw4/` validate first, then use `replace_postflop` to stop
+the previous worker and install the new session. Keep the replacement under
+the same gate even across player counts. GET `/api/saves` lists all formats
+as `{name, players}`. Two files with the same name can have different counts.
+The page also reads older servers' separate lists.
 
 ## Two players
 
@@ -23,25 +30,165 @@ POST `/api/locks/clear` (one undoable edit), `/api/save`|`load`, `/api/runouts`,
 finished report at any node — `a<i>` per action, `c` per any-card step). The
 web UI at :3737 drives all of it. `/api/stop` returns when the solve has ended;
 a stopped solve measures its exploitability once more, so `exploit_pct` and the
-last `history` point belong to the iteration it stopped at.
+last `history` point belong to the iteration it stopped at. `/api/node` answers
+while a solve runs, and `shown_pct` in the status says how accurate what it
+reads is ([Browse while a solve runs](browse-and-page.md#browse-while-a-solve-runs)).
+
+## Seven-deuce
+
+`seven_deuce: {gain, pay, suited?}` in `/api/spot` and `TreeConfig` (two
+players only, not with `icm`; server level 46). The prize goes with the
+winner's cards, so it is not a payoff table: call `Spot::fold_values` and
+`Spot::showdown_values` (`crates/solver/src/seven_deuce.rs`), never
+`fold_cfv`/`showdown_cfv` directly, wherever a terminal's value for a hand is
+wanted, or the prize is lost there. On the card `GpuSolver::add_prize` runs
+after the terminal kernels of a sweep. WHY adds it pair by pair
+(`HandPrize::pair`), and `Solver::display_ev` takes off what a fold pays the
+other player's 7-2 (`Spot::prize_given_up`), hand by hand. Every page path
+that fills Setup from a spot calls `postflopSide.set(spot)`. Tests: `crates/solver/tests/seven_deuce.rs`,
+`tests/reasons.rs`, `gpu_seven_deuce_matches_cpu` and
+`node tools/test_preflop_side_game.mjs`.
 
 ## Three players
 
 Three-player postflop (`crates/server/src/multiway_api.rs`, solver in
 `crates/solver/src/multiway/`): `/api/mw/spot` takes `{board, ranges[3],
 starting_pot, stacks[3], sizes[3 streets]{bet, raise}, rake_pct, rake_cap,
-max_raises, allin_threshold (a percent), add_allin, seats[3]?, icm?}`;
+max_raises, allin_threshold (a percent), add_allin, seats[3]?, icm?,
+side_gains?}`;
 `/api/mw/solve` (adds `engine`: `auto|gpu|cpu`, `algorithm`), `stop`, `status`
-(echoes `spot_request`), `node {path}` and `exploit {path, exploiter}` in the
-heads-up reply shapes with three `players` (plus `put`, `live`, `ev_skipped`),
-`save|load {name}`, `saves`. No locks, runouts or reports. ONE postflop spot is
-loaded at a time: `/api/spot`, `/api/load`, `/api/mw/spot` and `/api/mw/load`
-each drop the other kind's session. Per-hand `eq` is showdown equity against
-both other ranges; EVs are pot-share, so the three range EVs sum to the pot
-without rake. On big trees EVs at root-street nodes are cut back (`ev_skipped`:
+(echoes `spot_request`, `solves`, `locks_moved`, `shown_pct`), `node {path}`, `exploit {path, exploiter}`,
+node locking (`/api/mw/lock`, `unlock`, `locks`, `locks/list`, `locks/clear`, `locks/history`,
+`locks/undo`, `locks/redo` — matching the heads-up request/reply shapes, rejecting mutations
+with `409 Conflict` while a solve runs; supported on CPU and CUDA F32/Q16/SmallNumbers while
+preserving suit isomorphism), `save|load {name}` ([Saves](#saves)), `saves`. No full least-exploitable fits, runouts or reports. ONE postflop spot is
+loaded at a time: `spot` and `load` under `/api/`, `/api/mw/` and `/api/mw4/`
+each drop the other kinds' session. Per-hand `eq` is showdown equity against
+both other ranges. Unraked chip EVs add up to the pot. On big trees EVs at root-street nodes are cut back (`ev_skipped`:
 `others` = actor only, `all` = none). The page (`web/js/api.js`) routes the
 same calls by which kind is loaded; the Players switch on Setup/Solve Postflop picks
 the kind to build (`node tools/test_three_players.mjs`).
+
+Anything that changes which actions `multiway/tree.rs` offers breaks saves: a
+`.gtomw` file holds numbers in the order of its tree and builds that tree again
+from its settings. So such a change needs a switch in `MwTreeConfig` that
+`save::read_head` sets for files that do not have it, as `old_unequal_stacks`
+does (issue 347: the all-in threshold and short all-ins with different stacks)
+and `old_chip_limit`. With the latter unset "no chips left" grows with the
+amounts (`eps`): from 8.4 million chips on, rounding leaves more of an all-in
+than any fixed limit that suits a spot in bb, and that player would act for ever.
+
+## Four players
+
+`crates/server/src/multiway4_api.rs` connects [the exact CPU solver](../../crates/solver/src/multiway4/README.md)
+to Setup and Browse. The page offers 4 when server level is at least 48
+and GET `/api/mw4/status` exists. The loaded spot and the form can differ
+until a build or load succeeds.
+
+- POST `/api/mw4/estimate` and `spot` take four ranges, four stacks behind
+  and optional seat names in acting order. Use the same board, pot, sizing
+  rows, raise cap, percentages and optional ICM/bounties as for three players.
+  Pass `sizes` as one array of three street rows or four such arrays in
+  acting order. Preserve the latter when loading a native checkpoint.
+  Optional `dead` is a string of cards. There are no side gains. The algorithm
+  is `dcfr` or `pcfr+`. The latter needs a third arena.
+- Estimate builds the betting tree and showdown tables without the arenas.
+  Count ordered runouts against the node limit. Budget exact arena bytes
+  plus an allowance for retained tree data, in decimal MB. Thread scratch
+  is separate. Build chooses F32, then compressed if needed. Try turns,
+  rivers or short stacks first. A deep flop can exceed RAM even compressed.
+- `solve`, `stop`, `status`, `node`, `exploit` and the lock routes follow the
+  three-player shapes. Player indices are 0 through 3. Use the actual card
+  on a path, including a suit twin. Freeze, Range and Hands are available.
+  A Range lock weights hands by reach times the three opponents' compatible
+  mass (`valid`). Keep combo counts in units of hands.
+- Status reports net cash EV (root pot share less a quarter of the starting
+  pot) or ICM EV in chip equivalents. The four gaps are unilateral best
+  response gains. Divide their arithmetic mean by the starting pot and
+  multiply by 100 for `exploit_pct`. Editing locks clears that measurement.
+  There is no `shown_pct` in it, so Browse neither opens by itself nor
+  refreshes while a solve runs.
+- `save` and `load` use `saves/<name>.gto4` (GTO4PF01). Optional UI labels
+  live inside the config. Native files can lack those labels. Load rechecks
+  tree, memory and the full checkpoint before replacing the open solve.
+- On a flop one round, one accuracy check or one look in Browse can take
+  minutes, so all three can be left at any dealt card (`iterate_until`,
+  `progress_until`, `node_view_until`, `exploit_view_until`). STOP leaves the
+  round and skips a last check that cannot be done within `LAST_WORDS`. A
+  first round that is left leaves the spot as built. Browse lets go of the
+  game when the page hangs up (`fourNode` in `web/js/api.js` does so when the
+  user goes on to another decision) or another spot replaces it.
+- The page speaks of memory only ("Needs about 43 MB of memory", "Too big for
+  this computer"), not of arenas or precision. The choice of algorithm is
+  under Advanced.
+
+Run `cargo test -p server --bin gto-server --release --locked -- multiway4_tests::`,
+`cargo test -p solver --lib --release --locked -- multiway4::` and
+`node tools/test_four_players.mjs`. Also run the three-player tests and
+the full server suite after changing session replacement.
+
+## Browse EV with payouts or a side game
+
+[Issue 346](https://github.com/MatthewPDingle/GTOpen/issues/346#issuecomment-8131983994)
+uses Fold = 0.00. Heads-up, `Solver::given_up` reads the loss for that
+player's contribution in constant time, including on check-only lines.
+Show an EV only through `Solver::display_ev`, which also counts the
+[seven-deuce](#seven-deuce) prize a fold gives away. On the page
+`evMode(spot)` must know every setting `TreeConfig::chip_ev` knows.
+With three or four players use the actual fold value per hand when available.
+Otherwise average the outcomes of each live opponent taking the pot now.
+See the [payoff and EQR rules](../technical_reference.md#postflop-icm).
+Keep the fit's common offset unchanged for bit stability. Test with
+`cargo test --locked -p solver --release --lib browse_` and the lock tests.
+Four players: `Payoffs::given_up` and `prices` in `multiway4/`.
+
+## Saves
+
+With two players Packed and with three players SAVE write a small file (`Solver::save_small`,
+`multiway::save::save_small`; the packing is `crates/solver/src/pack.rs`, the
+numbers are in the [technical reference](../technical_reference.md#small-saves)).
+The two-player menu also offers the local formats below. [Four players](#four-players) keep their own save, which
+holds the whole solve.
+
+- It holds the play, not the regrets. Anything else that has to live through a
+  save goes in the JSON header, or it is gone.
+- Writing and reading are one walk (`Street::decision`, `Coder`). A change to
+  what is packed, to the order of the walk or to the odds makes every older
+  file unreadable: give it a first line of its own and keep the old walk for
+  old files.
+- With two players the walk also packs how rare an action is that comes to no
+  step (`trace`). A player model needs it: it multiplies the shares it finds, so
+  a 0 stays a 0. Files for three players go without it, and so do two-player
+  files of the fork `gag0712/GTOpen`, which had this kind first. Those are
+  opened and never written.
+- It also packs how large each hand's regrets are (`Street::sizes`; the header
+  says `regret_sizes`). One size for all hands that play alike, as in the fork's
+  files, looks as good from 0.3% of the pot, but an accurate solve then gets up
+  to 5 times worse before it gets better. Check a change here from 0.05% too.
+- In this fork, choose Packed for the upstream all-street strategy save.
+  Local Small and Small Compact omit river arenas. Compact and Full keep them.
+  Both local v4 and upstream full side-game files start with `GTOSOLVE4`.
+  The local header has a `mode` field. Keep the server peek and solver reader
+  in sync and run `side_game`, `save_v4_tests` and `compact_iso_compat`.
+  Copy compressed mirror branches with `permute_store` so that a second
+  quantization does not change the ranges entering a river re-solve.
+- The first line of an upstream small save ends in a letter
+  ([list](../technical_reference.md#save-lines)). Full saves go on counting.
+- With "trust the read" below 100% the play of the free villain (`rnr.rs`) is a
+  second list behind that of the two players, and the header's `trust` says
+  whether it is there (`SavedTrust`).
+- `peek_save` and `multiway::save::check` read the whole file before the loaded
+  spot is dropped: every block has a checksum.
+- On the page BUILD TREE and SOLVE wait for LOAD, and LOAD for BUILD TREE
+  (`state.loading`, `state.building`). The server's gate alone does not do it:
+  a big file is checked for seconds before the gate, and a tree built meanwhile
+  would be dropped.
+- Saving a loaded solve again must give the same bytes, or a solve would wear
+  out by being opened and saved.
+- Tests: `cargo test --release -p solver --test save_small --test rnr
+  --test save_compat --test cli_save_load`, `cargo test --release -p solver
+  --lib pack::`, the same with `multiway::tests::small_save` and
+  `multiway::tests::a_small_save`, and `cargo test --release -p server save_`.
 
 ## Player models after the flop
 
@@ -63,6 +210,39 @@ do not. Page logic: `web/js/postflop_context.js`,
 `node tools/test_postflop_context.mjs`; solver tests in
 `crates/solver/tests/postflop_profile.rs`.
 
+A model, like the Scale way of locking a node, only moves hands the solve
+mixes (`rake_to_target`). A hand the solve plays one way every time keeps doing
+so: in the 16-bit numbers Browse solves in, that is any share under 1 in 65,535.
+Where those hands leave no room, the model misses its percentage and
+`ProfileLockSummary` says by how much. Until 1.73.3 such a hand was given the
+target mix instead: on K72 rainbow a model folding 70% folded such hands in one
+river spot out of four.
+
+`fold_to_bet` is for a bet of the usual size of today, `USUAL_BET`. Every other size
+moves the folds, for all profiles, old ones too (`fold_at`): more to a bigger
+bet, fewer to a smaller one. An all-in counts as half its size and a raise of
+the player's own bet as 27% of it (`counts_as`), and the raises follow the hands
+that stay (`raise_at`). The numbers are counted, not judged:
+[bet_sizes.md](../bet_sizes.md). Change them there, in `query.rs` and in
+`postflop_context.js` together (the page's test compares the two). `fold_to_pot`
+(optional) is one player's own fold to a pot-size bet, the average of the
+streets. The same number as `fold_to_bet` gives a player who does not look at
+the size at all, which is how every model played until 1.85.1. A solve or a save
+keeps the locks a model gave it; only putting a model on uses these rules. Spots
+for three and four players have no models.
+
+## Setup and the held spot
+
+RE-SOLVE goes on only while Setup describes the spot the server holds
+(`spotFingerprint` in app.js); else it builds anew and the solution, the locks
+and the trust level are gone. A held or saved spot can write the same thing
+another way, so whatever fills Setup from one passes `{ saved: true }` to the
+range editor, which then gives that text back until the range is edited. The
+raise cap of a two-player spot is kept the same way, since Setup has no field
+for it. The ranges of a spot go in together (`putRanges`): with one that cannot be
+read Setup has none, not the ones of the spot before. Tests:
+`node tools/test_range_editor.mjs`, `node tools/test_open_in_browse.mjs`.
+
 ## Position names
 
 Position names of a two-player spot (BB, BTN; `web/js/positions.js`,
@@ -74,3 +254,11 @@ session's `spot_request` (echoed by `/api/status`), `POST /api/spot/positions
 them to the save header (`Solver::positions`; older saves load without). The
 page fills them from a Preflop Lab export or the two SETUP boxes, and Browse
 (`posLabel`) falls back to OOP / IP for a player with no name.
+
+## Names of saved things
+
+Windows and macOS keep "BTN vs BB" and "btn vs bb" as one file. Before the page
+saves under a name it looks for the one that would be written over with
+`writtenOver` (`web/js/file_name.js`), never letter by letter: solves, Preflop
+Lab games and reports then ask, a session of My Hands gets a number. Test:
+`node tools/test_file_name.mjs`.

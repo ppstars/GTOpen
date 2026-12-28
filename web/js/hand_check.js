@@ -6,7 +6,8 @@
 //    Lab (`walkPreflop`, with `io.node(path)` and `io.evs(path)`);
 //  - a hand that sees a flop with two players becomes a job for the server's
 //    hands worker (`flopJob`): the two ranges that reach the flop, the real
-//    pot and stacks, and the bet sizes really used put on the menus.
+//    pot and stacks, and the bet sizes really used put on the menus. One with
+//    three players: `threeJob` (hand_three.js).
 // A decision is `{ street, actions, freqs, mine, chosen, evs, loss, ... }`
 // before and after the flop alike; `street` is 'pre' or 0 / 1 / 2.
 //
@@ -18,6 +19,7 @@
 import { RARE_STEP, UNSOLVED_LINE } from './preflop_reach.js';
 import { straddleSeats } from './preflop_straddle.js';
 import { needToWin } from './icm.js';
+import { PLAYED } from './why.js';
 
 export const RANKS = '23456789TJQKA';
 /** Under this many bb a loss is noise of the solve, not a mistake. */
@@ -262,11 +264,13 @@ const WHY_NOT = {
 };
 
 /** What an action gave up against the best solved one (0 when it is the best). */
-export function lossOf(evs, freqs, chosen, played) {
+export function lossOf(evs, freqs, chosen, played, actions = null) {
   const mine = evs?.[chosen];
   if (!Number.isFinite(mine)) return null;
   let best = mine;
-  evs.forEach((v, a) => { if (Number.isFinite(v) && (a === chosen || freqs[a] >= played)) best = Math.max(best, v); });
+  evs.forEach((v, a) => {
+    if (Number.isFinite(v) && (a === chosen || actions?.[a]?.kind === 'fold' || freqs[a] >= played)) best = Math.max(best, v);
+  });
   return Math.max(0, best - mine);
 }
 
@@ -310,7 +314,7 @@ export async function walkPreflop(hand, game, io) {
     const priced = await io.evs(path);
     const evs = priced?.evs ? v.actions.map((_, a) => priced.evs[a * 169 + cls]) : null;
     const freqs = v.actions.map(a => a.freq);
-    const rough = freq < RARE_STEP;
+    const rough = v.actions[idx].kind !== 'fold' && freq < RARE_STEP;
     out.decisions.push({
       street: 'pre', pos: v.actor_pos, pot: v.pot,
       actions: v.actions.map(a => ({ label: a.label, kind: a.kind, to: a.to })),
@@ -320,7 +324,7 @@ export async function walkPreflop(hand, game, io) {
       held: v.reach ? v.reach[cls] : 1,
       chosen: idx,
       evs,
-      loss: evs ? lossOf(evs, freqs, idx, RARE_STEP) : null,
+      loss: evs ? lossOf(evs, freqs, idx, RARE_STEP, v.actions) : null,
       rough,
       path: [...path],
     });
@@ -356,7 +360,7 @@ export const DEFAULT_MENU = {
   oop: { bet: ['33', '75', '75'], raise: ['60', '60', '60'], donk: ['', '', ''] },
   ip: { bet: ['33 75', '75', '75'], raise: ['60', '60', '60'], donk: ['', '', ''] },
 };
-const DEFAULT_ALLIN = 67;
+export const DEFAULT_ALLIN = 67;
 
 // OPEN IN BROWSE builds a hand's flop with more to study than the check's
 // own menus hold: a small bet, a big one and an overbet on every street, and
@@ -404,8 +408,14 @@ export function atTheFlop(hand) {
   return { pot, behind, live, players: live.map((l, i) => (l ? i : -1)).filter(i => i >= 0) };
 }
 
-// A size list with the menu size nearest to `pct` swapped for it.
-function withSize(list, pct) {
+/** The hand's seats in the order they act after the flop: the blinds first. */
+export function flopOrder(hand) {
+  const blinds = hand.n === 2 ? [1, 0] : [hand.n - 2, hand.n - 1];
+  return [...blinds, ...hand.seats.map((_, i) => i).filter(i => !blinds.includes(i))];
+}
+
+/** A size list with the menu size nearest to `pct` swapped for it. */
+export function withSize(list, pct) {
   const sizes = String(list || '').split(/[\s,;]+/).filter(Boolean);
   const want = String(Math.max(1, Math.round(pct)));
   const nums = sizes.map((s, i) => [parseFloat(s), i]).filter(([v, i]) => Number.isFinite(v) && !/x$/i.test(sizes[i]));
@@ -444,10 +454,7 @@ function handTree(hand, menu, wide) {
   const flop = atTheFlop(hand);
   if (flop.players.length !== 2) return { skip: `${flop.players.length} players saw the flop` };
   if (!flop.players.includes(hand.hero)) return { skip: 'you had folded' };
-  // first to act after the flop: the blinds, then the seats in order
-  const blinds = hand.n === 2 ? [1, 0] : [hand.n - 2, hand.n - 1];
-  const order = [...blinds, ...hand.seats.map((_, i) => i).filter(i => !blinds.includes(i))];
-  const [first, last] = order.filter(i => flop.live[i]);
+  const [first, last] = flopOrder(hand).filter(i => flop.live[i]);
   const seat = [first, last];
   const who = p => seat.indexOf(p);
   const stack = Math.min(flop.behind[first], flop.behind[last]);
@@ -598,43 +605,46 @@ export function flopJob(hand, exp, { held = [], offset = 0, menu = DEFAULT_MENU,
       add_allin: false,
       oop: sizes[0],
       ip: sizes[1],
-      ...(exp.icm ? { icm: handIcm(exp.icm, hand, tree, offset, game) } : {}),
+      ...(exp.icm ? { icm: handIcm(exp.icm, hand, flop, [first, last], offset, game) } : {}),
+      ...(exp.side_gains ? { side_gains: exp.side_gains } : {}),
       positions: [hand.seats[first].pos, hand.seats[last].pos],
     },
   };
 }
 
-// The game's payouts with the hand's own stacks and bounties. The export has
-// the game's: they price another hand's prizes, and the server refuses a flop
-// played deeper than they are. Seats the hand did not have keep the game's, as
-// before the flop, and the other tables stay as the game has them. The two
-// players' stacks are rounded as `effective_stack` is: the shorter one may not
-// be under it, and must have nothing left after an all-in, or their bounty
-// would not be paid.
-function handIcm(icm, hand, { flop, first, last }, offset, game) {
+/** The game's payouts with the hand's own stacks and bounties, for the players
+ *  `seats` on the flop, first to act first. The export has the game's: they
+ *  price another hand's prizes, and the server refuses a flop played deeper
+ *  than they are. Seats the hand did not have keep the game's, as before the
+ *  flop, and the other tables stay as the game has them. The stacks of two
+ *  players (`behind`; three players' are the spot's own) are rounded as
+ *  `effective_stack` is: the shorter one may not be under it, and must have
+ *  nothing left after an all-in, or their bounty would not be paid. */
+export function handIcm(icm, hand, flop, seats, offset, game) {
   const near = x => Math.round(x * 1e3) / 1e3;
-  const folded = hand.seats.map((_, i) => i).filter(i => i !== first && i !== last).map(i => near(flop.behind[i]));
+  const folded = hand.seats.map((_, i) => i).filter(i => !seats.includes(i)).map(i => near(flop.behind[i]));
   const absent = Array.from({ length: offset }, (_, i) => gameStack(game, i));
   const out = {
     ...icm,
-    behind: [first, last].map(i => round(flop.behind[i])),
+    behind: seats.map(i => round(flop.behind[i])),
     others: [...absent, ...folded, ...(game?.icm?.field || [])].filter(x => x > 1e-9),
   };
+  if (seats.length > 2) delete out.behind;
   if (icm.bounties && game?.icm?.bounties) {
-    const heads = headsOf(hand, game, offset), two = [first, last].map(i => i + offset);
+    const heads = headsOf(hand, game, offset), theirs = seats.map(i => i + offset);
     out.bounties = {
       ...icm.bounties,
-      seats: two.map(i => heads[i]),
-      elsewhere: heads.reduce((a, b, i) => (two.includes(i) ? a : a + b), game.icm.bounties.elsewhere || 0),
+      seats: theirs.map(i => heads[i]),
+      elsewhere: heads.reduce((a, b, i) => (theirs.includes(i) ? a : a + b), game.icm.bounties.elsewhere || 0),
     };
   }
   return out;
 }
 
-const round = x => Math.round(x * 1e4) / 1e4;
+export const round = x => Math.round(x * 1e4) / 1e4;
 
-// What player `w` had put in after the flop before street `st`.
-function stackSpent(flop, seat, w, hand, st) {
+/** What player `w` had put in after the flop before street `st`. */
+export function stackSpent(flop, seat, w, hand, st) {
   let spent = 0;
   const streets = [hand.flop, hand.turn, hand.river];
   for (let s = 0; s < st; s++) {
@@ -667,11 +677,25 @@ export const inTheMix = (d, a = d?.chosen) => (mixOf(d)?.[a] || 0) >= MIXED;
  *  action the solve itself takes with these cards. */
 export const counted = d => (Number.isFinite(d?.loss) && d.loss >= NOISE_BB && !inTheMix(d) ? d.loss : 0);
 
+/**
+ * A kept decision, graded as a check would grade it now. Until 1.72.4 a fold
+ * the range hardly takes did not count as solved, so a call that was worse
+ * than folding lost nothing, and such a fold before the flop had a rough
+ * price. All it takes is kept with the decision; one that is right already
+ * comes back as it is.
+ */
+export function regraded(d) {
+  const fold = d?.actions?.findIndex(a => a.kind === 'fold') ?? -1;
+  const played = d?.street === 'pre' ? RARE_STEP : PLAYED;
+  if (fold < 0 || !d.evs || !(d.freqs?.[fold] < played)) return d;
+  return { ...d, loss: lossOf(d.evs, d.freqs, d.chosen, played, d.actions), rough: !!d.rough && d.chosen !== fold };
+}
+
 /** The action the solve likes best for the user's cards among the solved ones. */
 export function bestAction(d, played = 0) {
   let best = -1;
   (d.evs || []).forEach((v, a) => {
-    if (!Number.isFinite(v) || (a !== d.chosen && d.freqs[a] < played)) return;
+    if (!Number.isFinite(v) || (a !== d.chosen && d.actions?.[a]?.kind !== 'fold' && d.freqs[a] < played)) return;
     if (best < 0 || v > d.evs[best]) best = a;
   });
   return best;
@@ -708,8 +732,9 @@ export function handScore(hand, pre, flop, skip) {
   else if (flop?.ok && flop.cut) {
     const c = flop.cut;
     tag = `checked to the ${STREET_NAME[c.street].toLowerCase()}`;
+    // (with three players on the flop the worker says which one it was)
     why = c.who === 'other'
-      ? `The other player's ${String(c.action || 'play').toLowerCase()} is one the solve hardly makes here (${Math.round((c.freq || 0) * 100)}% of the time), so nothing after it is solved.`
+      ? `${c.pos ? `${c.pos}'s` : "The other player's"} ${String(c.action || 'play').toLowerCase()} is one the solve hardly makes here (${Math.round((c.freq || 0) * 100)}% of the time), so nothing after it is solved.`
       : `The hand leaves the solved tree ${streetWord(c.street)}: ${c.why}.`;
   } else if (skip && hand.board.length >= 3) { tag = 'preflop only'; why = skip; }
   return { id: hand.id, lost, worst, decisions, tag, why, cut, waiting: false };

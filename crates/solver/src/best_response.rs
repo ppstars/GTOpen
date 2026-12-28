@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Mutex};
 
 use crate::{
     cfr::Solver,
-    game::{fold_cfv, showdown_cfv, sweep_buckets, Dealt},
+    game::{sweep_buckets, Dealt},
     scratch::{Buf, Scratch},
     tree::{KIND_ACTION, KIND_CHANCE, KIND_TERM_FOLD, KIND_TERM_SHOWDOWN, SENTINEL},
 };
@@ -221,30 +221,10 @@ impl Solver {
         let nh = spot.hands[p].len();
         match node.kind {
             KIND_TERM_FOLD => {
-                let amount = spot.fold_payoff(node_idx, node, p);
-                fold_cfv(
-                    &spot.hands[p],
-                    &spot.hands[1 - p],
-                    reach_o,
-                    &spot.same_combo[p],
-                    amount,
-                    out,
-                );
+                spot.fold_values(node_idx, node, p, reach_o, out);
             }
             KIND_TERM_SHOWDOWN => {
-                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(node_idx, node, p);
-                showdown_cfv(
-                    spot.river.get(&dealt),
-                    p,
-                    &spot.hands[p],
-                    &spot.hands[1 - p],
-                    reach_o,
-                    &spot.same_combo[p],
-                    t_win,
-                    t_lose,
-                    t_tie,
-                    out,
-                );
+                spot.showdown_values(node_idx, node, &dealt, p, reach_o, out);
             }
             KIND_CHANCE => {
                 let reach_p_dummy = Buf::filled(nh, 1.0);
@@ -320,7 +300,8 @@ impl Solver {
         if denom <= 0.0 {
             return f64::NAN;
         }
-        let cfv = self.traverse_br_masked(0, p, &spot.weights[1 - p], Dealt::default(), allowed_masks);
+        let cfv =
+            self.traverse_br_masked(0, p, &spot.weights[1 - p], Dealt::default(), allowed_masks);
         spot.weights[p]
             .iter()
             .zip(cfv.iter())
@@ -544,6 +525,10 @@ impl Solver {
         let o = 1 - p;
         let (hands_p, hands_o) = (&spot.hands[p], &spot.hands[o]);
         let nh_o = hands_o.len();
+        // the seven-deuce prize goes with the two hands
+        let prize_of = |i: u32, j: usize, winner: usize| -> f64 {
+            (spot.prize.as_ref()).map_or(0.0, |z| z.pair(p, i as usize, j, winner))
+        };
         match node.kind {
             KIND_TERM_FOLD => {
                 // fold_cfv seen from the other side: against every opponent
@@ -554,13 +539,15 @@ impl Solver {
                 } else {
                     END_TAKES
                 };
+                let winner = 1 - node.player as usize;
                 for e in w {
                     let mask = hands_p[e.hand as usize].mask;
                     let (x, pay) = (e.x as f64, e.x as f64 * amount as f64);
                     let row = &mut out[e.row as usize * nh_o..(e.row as usize + 1) * nh_o];
-                    for ((v, &r), h) in row.iter_mut().zip(reach_o).zip(hands_o) {
+                    for (j, ((v, &r), h)) in row.iter_mut().zip(reach_o).zip(hands_o).enumerate() {
                         if h.mask & mask == 0 {
-                            v.add(end, r as f64, x, pay);
+                            let more = prize_of(e.hand, j, winner);
+                            v.add(end, r as f64, x, pay + x * more);
                         }
                     }
                 }
@@ -580,15 +567,16 @@ impl Solver {
                     let lo = theirs.partition_point(|t| t.0 < e.stren);
                     let hi = lo + theirs[lo..].partition_point(|t| t.0 == e.stren);
                     let x = e.x as f64;
-                    for (part, end, pay) in [
-                        (&theirs[..lo], END_WINS, x * t_win as f64),
-                        (&theirs[lo..hi], END_SPLITS, x * t_tie as f64),
-                        (&theirs[hi..], END_LOSES, x * t_lose as f64),
+                    for (part, end, pay, winner) in [
+                        (&theirs[..lo], END_WINS, x * t_win as f64, Some(p)),
+                        (&theirs[lo..hi], END_SPLITS, x * t_tie as f64, None),
+                        (&theirs[hi..], END_LOSES, x * t_lose as f64, Some(o)),
                     ] {
                         for &(_, j) in part {
                             let j = j as usize;
                             if hands_o[j].mask & mask == 0 {
-                                row[j].add(end, reach_o[j] as f64, x, pay);
+                                let more = winner.map_or(0.0, |w| prize_of(e.hand, j, w));
+                                row[j].add(end, reach_o[j] as f64, x, pay + x * more);
                             }
                         }
                     }
@@ -752,30 +740,10 @@ impl Solver {
         let nh = spot.hands[p].len();
         match node.kind {
             KIND_TERM_FOLD => {
-                let amount = spot.fold_payoff(node_idx, node, p);
-                fold_cfv(
-                    &spot.hands[p],
-                    &spot.hands[1 - p],
-                    reach_o,
-                    &spot.same_combo[p],
-                    amount,
-                    out,
-                );
+                spot.fold_values(node_idx, node, p, reach_o, out);
             }
             KIND_TERM_SHOWDOWN => {
-                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(node_idx, node, p);
-                showdown_cfv(
-                    spot.river.get(&dealt),
-                    p,
-                    &spot.hands[p],
-                    &spot.hands[1 - p],
-                    reach_o,
-                    &spot.same_combo[p],
-                    t_win,
-                    t_lose,
-                    t_tie,
-                    out,
-                );
+                spot.showdown_values(node_idx, node, &dealt, p, reach_o, out);
             }
             KIND_CHANCE => {
                 let reach_p_dummy = Buf::filled(nh, 1.0);
@@ -926,30 +894,10 @@ impl Solver {
         let nh = spot.hands[p].len();
         match node.kind {
             KIND_TERM_FOLD => {
-                let amount = spot.fold_payoff(node_idx, node, p);
-                fold_cfv(
-                    &spot.hands[p],
-                    &spot.hands[1 - p],
-                    reach_o,
-                    &spot.same_combo[p],
-                    amount,
-                    out,
-                );
+                spot.fold_values(node_idx, node, p, reach_o, out);
             }
             KIND_TERM_SHOWDOWN => {
-                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(node_idx, node, p);
-                showdown_cfv(
-                    spot.river.get(&dealt),
-                    p,
-                    &spot.hands[p],
-                    &spot.hands[1 - p],
-                    reach_o,
-                    &spot.same_combo[p],
-                    t_win,
-                    t_lose,
-                    t_tie,
-                    out,
-                );
+                spot.showdown_values(node_idx, node, &dealt, p, reach_o, out);
             }
             KIND_CHANCE => {
                 let reach_p_dummy = Buf::filled(nh, 1.0);
@@ -976,7 +924,9 @@ impl Solver {
                             }
                             let child = spot.tree.children[node.children_start as usize + a];
                             vals.fill(0.0);
-                            self.avg_into_s(child, p, reach_o, dealt, free, policy, &mut vals, scratch);
+                            self.avg_into_s(
+                                child, p, reach_o, dealt, free, policy, &mut vals, scratch,
+                            );
                             for i in 0..nh {
                                 if picked[i] as usize == a {
                                     out[i] = vals[i];
@@ -1013,7 +963,9 @@ impl Solver {
                         }
                         let child = spot.tree.children[node.children_start as usize + a];
                         vals.fill(0.0);
-                        self.avg_into_s(child, p, &reach_buf, dealt, free, policy, &mut vals, scratch);
+                        self.avg_into_s(
+                            child, p, &reach_buf, dealt, free, policy, &mut vals, scratch,
+                        );
                         for i in 0..nh {
                             out[i] += vals[i];
                         }
@@ -1078,31 +1030,11 @@ impl Solver {
         let nh = spot.hands[p].len();
         match node.kind {
             KIND_TERM_FOLD => {
-                let amount = spot.fold_payoff(node_idx, node, p);
-                fold_cfv(
-                    &spot.hands[p],
-                    &spot.hands[1 - p],
-                    reach_o,
-                    &spot.same_combo[p],
-                    amount,
-                    out_br,
-                );
+                spot.fold_values(node_idx, node, p, reach_o, out_br);
                 out_avg.copy_from_slice(out_br);
             }
             KIND_TERM_SHOWDOWN => {
-                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(node_idx, node, p);
-                showdown_cfv(
-                    spot.river.get(&dealt),
-                    p,
-                    &spot.hands[p],
-                    &spot.hands[1 - p],
-                    reach_o,
-                    &spot.same_combo[p],
-                    t_win,
-                    t_lose,
-                    t_tie,
-                    out_br,
-                );
+                spot.showdown_values(node_idx, node, &dealt, p, reach_o, out_br);
                 out_avg.copy_from_slice(out_br);
             }
             KIND_CHANCE => {
@@ -1316,13 +1248,7 @@ impl Solver {
                         v_br.fill(0.0);
                         v_avg.fill(0.0);
                         self.br_and_avg_into_s(
-                            child,
-                            p,
-                            reach_o,
-                            dealt,
-                            &mut v_br,
-                            &mut v_avg,
-                            scratch,
+                            child, p, reach_o, dealt, &mut v_br, &mut v_avg, scratch,
                         );
                         let sig = &sigma[a * nh..(a + 1) * nh];
                         if a == 0 {
@@ -1358,13 +1284,7 @@ impl Solver {
                         v_br.fill(0.0);
                         v_avg.fill(0.0);
                         self.br_and_avg_into_s(
-                            child,
-                            p,
-                            &reach_buf,
-                            dealt,
-                            &mut v_br,
-                            &mut v_avg,
-                            scratch,
+                            child, p, &reach_buf, dealt, &mut v_br, &mut v_avg, scratch,
                         );
                         for (ob, &vb) in out_br.iter_mut().zip(v_br.iter()) {
                             *ob += vb;

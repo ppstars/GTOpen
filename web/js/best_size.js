@@ -16,6 +16,8 @@ import { api } from './api.js';
 import { SUIT_GLYPH, cardsHtml } from './cards.js';
 import { RANKS, cardsOf, texOf, TEX } from './textures.js';
 import { positionLabel } from './positions.js';
+import { prizeLabel } from './postflop_side_game.js';
+import { evMode } from './postflop_ev.js';
 
 const esc = s => String(s).replace(/[&<>"']/g, c =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -29,6 +31,14 @@ const boardHtml = b => (b.match(/.{2}/g) || []).map(c =>
   `<span class="suit-${esc(c[1])}">${esc(c[0])}${SUIT_GLYPH[c[1]] || esc(c[1])}</span>`).join('');
 const fmtSize = s => `${+(+s).toFixed(1)}%`;
 const fmtPct = (x, d = 2) => `${(+x).toFixed(d)}%`;
+// Sweep files scale EV by the starting pot to compare gaps against solver
+// accuracy. Undo that scaling for display when chips and payoffs differ.
+function sweepValues(spot) {
+  const mode = evMode(spot);
+  const fmt = mode ? (x, d = 2) => `${(x * spot.starting_pot / 100).toFixed(d)} bb` : fmtPct;
+  return { fmt, units: mode?.units || '% pot', mode };
+}
+
 const near = (a, b) => Math.abs(a - b) < 1e-6;
 /** The size token the server writes into the spot ("33", "12.5"). */
 export const sizeToken = s => String(+(+s).toFixed(3));
@@ -123,10 +133,10 @@ export function spotWithSize(rep, board, size) {
 /** A plain text button that inherits its cell's type (sort headers, cells). */
 const PLAIN_BTN = 'background:none;border:0;padding:0;margin:0;font:inherit;color:inherit;text-align:left;cursor:pointer';
 
-/** Small SVG of EV (% pot) against size (log scale) for one flop: grid
+/** Small SVG of EV against size (log scale) for one flop: grid
  *  points as dots, refined points as rings, the tie band shaded. The x axis
  *  carries its size ticks and the y axis its top EV. */
-function evCurve(row, { width = 168, height = 44, colors, grid } = {}) {
+function evCurve(row, { width = 168, height = 44, colors, grid, ev } = {}) {
   const pts = row.points.slice().sort((a, b) => a.size - b.size);
   if (!pts.length) return '';
   const lx = s => Math.log(s);
@@ -144,7 +154,7 @@ function evCurve(row, { width = 168, height = 44, colors, grid } = {}) {
     .filter((s, i, a) => a.indexOf(s) === i)
     .map(s => `<text x="${X(s)}" y="${height - 2}" text-anchor="middle" font-size="7" ` +
       `font-family="var(--font-data)" fill="var(--ink-faint)">${fmtSize(s)}</text>`).join('') +
-    `<text x="${pad}" y="${Y(y1) - 2}" font-size="7" font-family="var(--font-data)" fill="var(--ink-faint)">${fmtPct(y1, 0)}</text>`;
+    `<text x="${pad}" y="${Y(y1) - 2}" font-size="7" font-family="var(--font-data)" fill="var(--ink-faint)">${ev.fmt(y1, ev.mode ? 2 : 0)}</text>`;
   const line = `<polyline fill="none" stroke="var(--ink-dim)" stroke-width="1.5" points="${pts.map(p => `${X(p.size).toFixed(1)},${Y(p.ev_pct).toFixed(1)}`).join(' ')}"/>`;
   const dots = pts.map(p => {
     const gi = grid.findIndex(g => near(g, p.size));
@@ -203,6 +213,7 @@ export function initBestSizeView(el, ctx) {
     el.classList.toggle('hidden', !S.rep);
     if (!S.rep) { el.innerHTML = ''; return; }
     const r = S.rep;
+    const ev = sweepValues(r.spot);
     const grid = r.grid || r.sweep.sizes;
     const colors = sizeRamp(grid.length);
     const all = rowsOf();
@@ -219,10 +230,10 @@ export function initBestSizeView(el, ctx) {
       // the sweep viewer is its own mutually exclusive Reports view, so its
       // title is that view's h1 (CSS: #rep-sweep-viewer h1)
       `<div class="pfl-nodehead"><h1 class="bs-title" title="${esc(r.name)}">${cardsHtml(r.name)}</h1></div>` +
-      `<div class="bs-context">Best size of <b>${esc(sweepDecision(r))}</b> · sizes ${grid.map(fmtSize).join(' / ')} pot · ` +
-      `${r.flops.length} flops${r.complete ? '' : ' · PARTIAL RUN'}${r.villain ? ` · vs ${esc(r.villain.name)}` : ''}</div>` +
+      `<div class="bs-context">Best size of <b>${esc(sweepDecision(r))}</b> · sizes ${grid.map(fmtSize).join(' / ')} pot · ${ev.mode ? ev.mode.what + ' ' : ''}` +
+      `${r.flops.length} flops${r.complete ? '' : ' · PARTIAL RUN'}${r.villain ? ` · vs ${esc(r.villain.name)}` : ''}${r.error ? ` · it failed: ${esc(r.error)}` : ''}</div>` +
       `<details class="rep-settings"><summary>Sweep settings</summary><div class="mono dim bs-settings">` +
-      `pot ${r.spot.starting_pot} · stack ${r.spot.effective_stack} · rake ${r.spot.rake_pct}% · ` +
+      `pot ${r.spot.starting_pot} · stack ${r.spot.effective_stack} · rake ${r.spot.rake_pct}% · ${prizeLabel(r.spot) && `${prizeLabel(r.spot)} · `}` +
       `target ${r.target_pct}% pot per solve · up to ${r.sweep.refine} refinement solves per flop · ` +
       `${solves} solves in ${(secs / 60).toFixed(1)} min${engine}. The rest of the tree uses the report's menu: ` +
       (r.spot.oop || []).map((s, i) => `${['F', 'T', 'R'][i]} ${esc(posName(r, 0))} ${esc(s.bet || '—')} / ${esc(posName(r, 1))} ${esc((r.spot.ip[i] || {}).bet || '—')}`).join(' · ') +
@@ -234,17 +245,17 @@ export function initBestSizeView(el, ctx) {
 
     const tiles = `<div class="bs-tiles">` +
       tile('Best single size', bestFixed ? fmtSize(bestFixed.size) : '—',
-        bestFixed ? `loses ${fmtPct(bestFixed.lost)} pot vs each flop's best` : '',
+        bestFixed ? `loses ${ev.fmt(bestFixed.lost)}${ev.mode ? '' : ' pot'} vs each flop's best` : '',
         'EV lost on average against using each flop’s own best size.') +
-      tile('Per-flop sizing gain', bestFixed ? `+${fmtPct(bestFixed.lostGrid)}` : '—', 'pot, best grid size per flop',
+      tile('Per-flop sizing gain', bestFixed ? `+${ev.fmt(bestFixed.lostGrid)}` : '—', ev.mode ? 'best grid size per flop' : 'pot, best grid size per flop',
         'Gained by choosing the best grid size flop by flop instead of always using the best single size. Compare it with the solves’ target accuracy before reading much into it.') +
-      tile('Refinement gain', `+${fmtPct(sum.gain)}`, 'pot over the best grid size',
+      tile('Refinement gain', `+${ev.fmt(sum.gain)}`, ev.mode ? 'over the best grid size' : 'pot over the best grid size',
         'Extra EV found by refining between the best grid size’s neighbours. Usually inside solver noise.') +
       tile('Every size ties', fmtPct(100 * sum.allTie, 0), 'of flops',
         'Flops where every candidate size is within the solves’ combined exploitability of the best: the solves cannot separate the sizes.') +
       `</div>`;
 
-    const fixedTable = `<div class="rep-section"><h3>ALWAYS ONE SIZE <span class="rep-section-note">EV lost against the best size on each flop, % pot (weighted by flop frequency).</span></h3>` +
+    const fixedTable = `<div class="rep-section"><h3>ALWAYS ONE SIZE <span class="rep-section-note">EV lost against the best size on each flop, ${ev.units} (weighted by flop frequency).</span></h3>` +
       `<table class="bs-table"><thead><tr><th>Size</th><th data-tip="Share of flops where this is the best grid size.">Best on</th>` +
       `<th data-tip="Share of flops where this size is inside the tie band: statistically as good as the best.">Tied best on</th>` +
       sortHead('lost', 'EV lost', 'Mean EV lost against each flop’s best evaluated size (grid and refined). Sorts the flops.') +
@@ -256,7 +267,7 @@ export function initBestSizeView(el, ctx) {
           `data-tip="Always use this size in the flop table." style="${PLAIN_BTN}">` +
           `<span class="bs-swatch" style="background:${colors[i]}"></span>${fmtSize(f.size)}</button></td>` +
           `<td>${fmtPct(100 * f.best, 0)}</td><td>${fmtPct(100 * f.tie, 0)}</td>` +
-          `<td class="mono">${fmtPct(f.lost)}</td><td class="mono">${fmtPct(f.lostGrid)}</td>` +
+          `<td class="mono">${ev.fmt(f.lost)}</td><td class="mono">${ev.fmt(f.lostGrid)}</td>` +
           `<td>${variants.has(f.size) ? `<button type="button" class="btn ghost xs" data-variant="${esc(variants.get(f.size))}" data-tip="Open this size as an ordinary report: browse every node across the flops.">OPEN REPORT</button>` : ''}</td></tr>`;
       }).join('') +
       `</tbody></table></div>`;
@@ -302,18 +313,18 @@ export function initBestSizeView(el, ctx) {
         `data-tip="Show this flop's sizes, EVs and engines." style="${PLAIN_BTN}">${boardHtml(r.board)}</button></td>` +
         `<td><b>${fmtSize(v.best)}</b>${v.edge ? ' <span class="dim" data-tip="Best at the edge of the grid: the true best may lie outside it.">edge</span>' : ''}</td>` +
         `<td>${bandText(v)}</td>` +
-        `<td class="mono">${fmtPct(v.best_ev_pct)}</td>` +
+        `<td class="mono">${ev.fmt(v.best_ev_pct)}</td>` +
         `<td class="mono">${bp?.bet_freq != null ? fmtPct(100 * bp.bet_freq, 0) : '—'}</td>` +
-        `<td class="mono">${lost == null ? '—' : fmtPct(lost)}</td>` +
-        `<td>${evCurve(r, { colors, grid })}</td></tr>` +
-        (sel ? `<tr class="bs-detail"><td colspan="7">${detail(r, grid, colors, variants)}</td></tr>` : '');
+        `<td class="mono">${lost == null ? '—' : ev.fmt(lost)}</td>` +
+        `<td>${evCurve(r, { colors, grid, ev })}</td></tr>` +
+        (sel ? `<tr class="bs-detail"><td colspan="7">${detail(r, grid, colors, variants, ev)}</td></tr>` : '');
     }).join('');
     const flopTable = flopHead +
       `<table class="bs-table bs-flops"><thead><tr>` +
       sortHead('rank', 'Board') +
       sortHead('best', 'Best') +
       sortHead('width', 'Tie band', 'Sizes the solves cannot tell apart from the best.') +
-      sortHead('ev', 'EV', `${posName(r, r.sweep.player)}'s EV at the best size, % of the starting pot.`) +
+      sortHead('ev', 'EV', `${posName(r, r.sweep.player)}'s EV at the best size, ${ev.units}.`) +
       `<th data-tip="How often ${esc(posName(r, r.sweep.player))} bets at the best size.">Bets</th>` +
       sortHead('lost', `Lost by ${fmtSize(S.fixed)}`, `EV lost on this flop by always using ${fmtSize(S.fixed)} (pick the size in ALWAYS ONE SIZE).`) +
       `<th>EV by size</th></tr></thead><tbody>${flopRows || '<tr><td colspan="7" class="dim">No flops match this filter.</td></tr>'}</tbody></table></div>`;
@@ -359,18 +370,18 @@ export function initBestSizeView(el, ctx) {
     return `<div class="bs-tile" tabindex="0" data-tip="${esc(tip)}"><label>${label}</label><div class="mono bs-big">${value}</div><span class="dim">${sub}</span></div>`;
   }
 
-  function detail(r, grid, colors, variants) {
+  function detail(r, grid, colors, variants, ev) {
     const v = r.verdict;
     const pts = r.points.slice().sort((a, b) => a.size - b.size);
     return `<div class="bs-detail-body"><div class="dim">${esc(posName(S.rep, S.rep.sweep.player))} bets ${fmtSize(v.best)} best; ` +
       `tied: ${v.ties.map(fmtSize).join(', ')}${edgeNote(v, grid)}.</div>` +
-      `<table class="bs-table bs-points"><thead><tr><th>Size</th><th>EV % pot</th><th>vs best</th><th>Exploitability</th><th>Bets</th><th>Iterations</th><th>Engine</th><th></th></tr></thead><tbody>` +
+      `<table class="bs-table bs-points"><thead><tr><th>Size</th><th>${ev.mode?.label || 'EV % pot'}</th><th>vs best</th><th>Exploitability</th><th>Bets</th><th>Iterations</th><th>Engine</th><th></th></tr></thead><tbody>` +
       pts.map(p => {
         const gi = grid.findIndex(g => near(g, p.size));
         const tied = v.ties.some(t => near(t, p.size));
         const vname = variants.get(gi >= 0 ? grid[gi] : -1);
         return `<tr class="${near(p.size, v.best) ? 'bs-best' : ''}"><td>${gi >= 0 ? `<span class="bs-swatch" style="background:${colors[gi]}"></span>` : '<span class="bs-swatch bs-refined"></span>'}${fmtSize(p.size)}${p.refined ? ' <span class="dim">refined</span>' : ''}</td>` +
-          `<td class="mono">${fmtPct(p.ev_pct, 3)}</td><td class="mono">${near(p.size, v.best) ? 'best' : `−${fmtPct(v.best_ev_pct - p.ev_pct, 3)}${tied ? ' · tie' : ''}`}</td>` +
+          `<td class="mono">${ev.fmt(p.ev_pct, 3)}</td><td class="mono">${near(p.size, v.best) ? 'best' : `−${ev.fmt(v.best_ev_pct - p.ev_pct, 3)}${tied ? ' · tie' : ''}`}</td>` +
           `<td class="mono">${fmtPct(p.exploit_pct, 3)}</td><td class="mono">${p.bet_freq != null ? fmtPct(100 * p.bet_freq, 1) : '—'}</td>` +
           `<td class="mono">${p.iterations}</td><td>${esc(p.engine || '')}</td>` +
           `<td><button type="button" class="btn ghost xs" data-browse="${p.size}" data-board="${esc(r.board)}" data-tip="Load this size into SETUP, build and solve, then open it in Browse.">BROWSE</button>` +
@@ -434,11 +445,12 @@ export function sweepProgress({ step, grid, total, ms = 0, stepMs = 0 }) {
 /** Browse "find best size": at the first bet decision of the root street
  *  (OOP's root, or IP after a check), run a one-board sweep of that bet on
  *  the spot being browsed and show EV by size inline. `ctx`: { toast,
- *  currentSpot, posLabel(player), openInBrowse(spot, board), refreshReports,
- *  openReport(name) }.
+ *  currentSpot, tree() (tells one built tree from another), posLabel(player),
+ *  openInBrowse(spot, board), refreshReports, openReport(name) }.
  *  Returns { update(view, path) }. */
 export function initBrowseBestSize(el, ctx) {
-  const S = { key: null, player: null, board: null, running: false, rep: null, poll: null, error: '', progress: 0 };
+  const S = { key: null, player: null, board: null, running: false, rep: null, poll: null, error: '', progress: 0,
+    asked: null };   // the decision the last run was for: its answer shows there and nowhere else
 
   function decisionAt(view, path) {
     if (!view || view.node_type !== 'action') return null;
@@ -454,9 +466,9 @@ export function initBrowseBestSize(el, ctx) {
   function update(view, path) {
     const player = decisionAt(view, path);
     const board = view ? (view.board || []).join('') : '';
-    const key = player == null ? null : `${board}|${player}`;
-    if (key !== S.key && !S.running) { S.rep = null; S.error = ''; }
-    S.key = key; S.player = player; S.board = board;
+    // (another pot or range on the same board is another question)
+    S.key = player == null ? null : `${board}|${player}|${ctx.tree()}`;
+    S.player = player; S.board = board;
     render();
   }
 
@@ -469,24 +481,26 @@ export function initBrowseBestSize(el, ctx) {
     el.classList.remove('hidden');
     const sizes = el.querySelector('#bsb-sizes')?.value || '25 33 50 75 125';
     let body = '';
+    const here = S.key === S.asked;
     if (S.running) body = `<div class="mono dim" id="bsb-status">${esc(S.status || 'starting…')}</div>` +
       `<div class="bsb-bar" id="bsb-bar" role="progressbar" aria-label="Find best size progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct()}"><i style="width:${pct()}%"></i></div>`;
-    else if (S.error) body = `<div class="bs-error">${esc(S.error)}</div>`;
-    if (S.rep && !S.running) {
+    else if (S.error && here) body = `<div class="bs-error">${esc(S.error)}</div>`;
+    if (S.rep && !S.running && here) {
       const row = S.rep.flops[0];
       if (row) {
         const grid = S.rep.grid || S.rep.sweep.sizes;
+        const ev = sweepValues(S.rep.spot);
         const colors = sizeRamp(grid.length);
         const v = row.verdict;
         body += `<div class="bs-browse-result"><div><b>Best ${fmtSize(v.best)}</b> · tie band ${bandText(v)}${edgeNote(v, grid)}</div>` +
-          `${evCurve(row, { width: 240, height: 44, colors, grid })}` +
+          `${evCurve(row, { width: 240, height: 44, colors, grid, ev })}` +
           `<div class="bs-browse-points mono">` + row.points.slice().sort((a, b) => a.size - b.size).map(p =>
-            `<span class="${near(p.size, v.best) ? 'bs-best' : ''}">${fmtSize(p.size)} <b>${fmtPct(p.ev_pct)}</b>` +
+            `<span class="${near(p.size, v.best) ? 'bs-best' : ''}">${fmtSize(p.size)} <b>${ev.fmt(p.ev_pct)}</b>` +
             `${p.refined ? ' <span class="bs-swatch bs-refined"></span>' : ''}</span>`).join('') +
           `</div><div class="legend bs-legend">` +
           `<span><span class="bs-swatch bs-refined"></span>refinement</span>` +
           `<span><span class="bs-swatch" style="background:var(--panel);border:2px solid var(--accent);box-sizing:border-box"></span>best</span>` +
-          `<span class="dim">EV of ${esc(posName(S.rep, S.rep.sweep.player))} in % pot</span></div>` +
+          `<span class="dim">EV of ${esc(posName(S.rep, S.rep.sweep.player))} in ${ev.units}</span></div>` +
           `<div class="bs-browse-report"><span class="dim">saved</span> ` +
           `<button type="button" class="btn ghost xs" id="bsb-report" data-tip="Open this sweep in REPORTS">${cardsHtml(S.rep.name)}</button></div>` +
           `<button type="button" class="btn ghost xs" id="bsb-use">SOLVE WITH ${fmtSize(v.best)}</button></div>`;
@@ -501,7 +515,7 @@ export function initBrowseBestSize(el, ctx) {
       (S.running ? `<button type="button" class="btn danger xs" id="bsb-stop">STOP</button>`
         : `<button type="button" class="btn xs" id="bsb-run" ${S.key == null ? 'disabled' : ''}>FIND</button>`) + `</div>` + body;
     el.querySelector('#bsb-run')?.addEventListener('click', run);
-    el.querySelector('#bsb-stop')?.addEventListener('click', () => api.reportsStop().catch(() => {}));
+    el.querySelector('#bsb-stop')?.addEventListener('click', () => api.reportsStop(S.name).catch(() => {}));
     el.querySelector('#bsb-report')?.addEventListener('click', () => openSavedReport(S.rep.name, ctx));
     el.querySelector('#bsb-use')?.addEventListener('click', () => {
       const row = S.rep.flops[0];
@@ -517,14 +531,15 @@ export function initBrowseBestSize(el, ctx) {
     const uniq = [...new Set(sizes.map(s => +s.toFixed(3)))].sort((a, b) => a - b);
     spot.board = S.board;
     const name = reportName(spot);
+    S.asked = S.key;
     let started;
     try {
       started = await api.reportsRun({
         name, spot, boards: [S.board],
         sweep: { player: S.player, sizes: uniq, keep_variants: false },
       });
-    } catch (e) { S.error = e.message; render(); return; }
-    S.running = true; S.rep = null; S.error = ''; S.status = 'starting…';
+    } catch (e) { S.rep = null; S.error = e.message; render(); return; }
+    S.running = true; S.rep = null; S.error = ''; S.status = 'starting…'; S.name = name;
     // the progress bar: every solve the sweep may run, and when each began
     const grid = uniq.length, total = started?.solves_per_board || grid + 3;
     const t0 = Date.now();
@@ -535,7 +550,8 @@ export function initBrowseBestSize(el, ctx) {
     S.poll = setInterval(async () => {
       let st;
       try { st = await api.reportsStatus(); } catch { return; }
-      if (st.running) {
+      // (with a report waiting behind this run, that one is running when it has ended)
+      if (st.running && st.name === name) {
         // the server's clock only moves when a new solve starts: count here
         const now = Date.now();
         S.status = `${st.step || 'starting'} · ${(Math.max(st.seconds || 0, (now - t0) / 1000) / 60).toFixed(1)} min`;
@@ -553,12 +569,14 @@ export function initBrowseBestSize(el, ctx) {
         return;
       }
       clearInterval(S.poll); S.poll = null; S.running = false;
-      if (st.error) S.error = st.error;
+      if (st.error && st.name === name) S.error = st.error;
       try {
         const rep = await api.reportsGet(name);
+        if (rep.error) S.error = rep.error;
         if (rep.flops?.length) S.rep = rep;
         else if (!S.error) S.error = 'stopped before the sweep finished';
       } catch (e) { S.error = S.error || e.message; }
+      if (S.key !== S.asked) ctx.toast(`${name}: ${S.error || 'done'}`, !!S.error);
       render();
     }, 2000);
   }

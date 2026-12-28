@@ -106,8 +106,11 @@ pub struct Spot {
     /// hand_perm[p][k][i] = index in hands[p] of suit_perms[k] applied to
     /// hands[p][i] (the permuted combo is guaranteed to exist in range).
     pub hand_perm: [Vec<Vec<u16>>; 2],
-    /// Per-player terminal payoffs when the spot pays tournament prizes.
+    /// Per-player terminal payoffs when the spot pays tournament prizes or
+    /// has a side game.
     pub icm: Option<std::sync::Arc<crate::icm::postflop::HuIcmPayoffs>>,
+    /// The seven-deuce prize, which no payoff above has in it.
+    pub prize: Option<crate::seven_deuce::HandPrize>,
 }
 
 impl Spot {
@@ -172,7 +175,14 @@ impl Spot {
             .tree
             .carry_aggressor_through_checks
             .get_or_insert(false);
-        // fraction-vs-percent confusion charges the full cap on every pot
+        // fraction-vs-percent confusion charges the full cap on every pot;
+        // NaN/inf fail finiteness before any range comparison
+        if !config.tree.rake_pct.is_finite() {
+            return Err(format!(
+                "rake_pct must be finite and in [0, 1), got {}",
+                config.tree.rake_pct
+            ));
+        }
         if config.tree.rake_pct >= 1.0 {
             return Err(format!(
                 "rake_pct is a FRACTION of the pot (0.05 = 5%), got {} — did you pass a percent?",
@@ -187,9 +197,9 @@ impl Spot {
                 config.tree.rake_pct
             ));
         }
-        if config.tree.rake_cap < 0.0 {
+        if !config.tree.rake_cap.is_finite() || config.tree.rake_cap < 0.0 {
             return Err(format!(
-                "rake_cap must be >= 0, got {}",
+                "rake_cap must be finite and >= 0, got {}",
                 config.tree.rake_cap
             ));
         }
@@ -352,17 +362,42 @@ impl Spot {
             hand_perm[1].swap(0, id);
         }
 
-        let icm = match &config.tree.icm {
-            Some(icm) => {
-                icm.validate(2, config.tree.effective_stack, config.tree.rake_pct)?;
+        let icm = match (&config.tree.icm, &config.tree.side_gains) {
+            (Some(_), Some(_)) => return Err(crate::side_game::NOT_WITH_ICM.into()),
+            (None, Some(gains)) => {
+                crate::side_game::validate_gains(gains, 2)?;
+                Some(std::sync::Arc::new(
+                    crate::icm::postflop::HuIcmPayoffs::build_side(&tree, gains),
+                ))
+            }
+            (Some(icm), None) => {
+                match strictness {
+                    Strictness::Strict => {
+                        icm.validate(2, config.tree.effective_stack, config.tree.rake_pct)?
+                    }
+                    Strictness::LenientLoad => {
+                        icm.validate_lenient(2, config.tree.effective_stack, config.tree.rake_pct)?
+                    }
+                }
                 Some(std::sync::Arc::new(
                     crate::icm::postflop::HuIcmPayoffs::build(&tree, icm),
                 ))
+            }
+            (None, None) => None,
+        };
+        let prize = match &config.tree.seven_deuce {
+            Some(_) if config.tree.icm.is_some() => {
+                return Err(crate::side_game::NOT_WITH_ICM.into());
+            }
+            Some(prize) => {
+                prize.validate()?;
+                Some(crate::seven_deuce::HandPrize::new(prize, &hands))
             }
             None => None,
         };
         Ok(Spot {
             icm,
+            prize,
             config,
             board,
             board_mask,
@@ -377,8 +412,9 @@ impl Spot {
         })
     }
 
-    /// Player p's payoff at fold terminal `node_idx`: chips, or its ICM
-    /// prize change in bb equivalents.
+    /// Player p's payoff at fold terminal `node_idx`: chips (with what a side
+    /// game adds), or its ICM prize change in bb equivalents. Without the
+    /// seven-deuce prize: `fold_values` adds it.
     #[inline]
     pub fn fold_payoff(&self, node_idx: u32, node: &crate::tree::Node, p: usize) -> f32 {
         match &self.icm {
@@ -389,7 +425,8 @@ impl Spot {
         }
     }
 
-    /// Player p's (win, lose, tie) payoffs at showdown terminal `node_idx`.
+    /// Player p's (win, lose, tie) payoffs at showdown terminal `node_idx`,
+    /// without the seven-deuce prize: `showdown_values` adds it.
     #[inline]
     pub fn showdown_payoffs(
         &self,
@@ -678,6 +715,39 @@ fn build_river_table(board: &[Card], board_mask: u64, hands: &[Vec<HandInfo>; 2]
 // Terminal node evaluation
 // ---------------------------------------------------------------------------
 
+/// Reach the opponent holds: in all, and with each card.
+///
+/// Cards are 0 to 51. The 64 slots only let the compiler see that a card
+/// masked with 63 is inside, so the loops below need no bounds checks.
+struct Held {
+    all: f64,
+    with: [f64; 64],
+}
+
+impl Held {
+    fn new() -> Held {
+        Held {
+            all: 0.0,
+            with: [0.0; 64],
+        }
+    }
+
+    #[inline(always)]
+    fn add(&mut self, h: &HandInfo, reach: f32) {
+        let r = reach as f64;
+        self.all += r;
+        self.with[(h.c1 & 63) as usize] += r;
+        self.with[(h.c2 & 63) as usize] += r;
+    }
+
+    /// Reach left once `h` blocks both its cards. The very same combo is taken
+    /// off twice; callers add it back where they counted it.
+    #[inline(always)]
+    fn beside(&self, h: &HandInfo) -> f64 {
+        self.all - self.with[(h.c1 & 63) as usize] - self.with[(h.c2 & 63) as usize]
+    }
+}
+
 /// Counterfactual value at a fold terminal: `amount` per unit of compatible
 /// opponent reach.
 pub fn fold_cfv(
@@ -688,36 +758,34 @@ pub fn fold_cfv(
     amount: f32,
     out: &mut [f32],
 ) {
-    debug_assert_eq!(hands_opp.len(), reach_opp.len());
-    debug_assert_eq!(hands_me.len(), same_combo_me.len());
-    debug_assert_eq!(hands_me.len(), out.len());
-    let mut t = 0f64;
-    let mut s = [0f64; 52];
-    for (&r_f32, h) in reach_opp.iter().zip(hands_opp) {
-        if r_f32 != 0.0 {
-            let r = r_f32 as f64;
-            t += r;
-            unsafe {
-                *s.get_unchecked_mut(h.c1 as usize) += r;
-                *s.get_unchecked_mut(h.c2 as usize) += r;
-            }
+    let mut held = Held::new();
+    // Hands come in runs that share their first card (combo order). Its sum
+    // stays in a register over the run: through memory, every hand would wait
+    // for the one before it.
+    let (mut first, mut sum) = (0u8, 0f64);
+    for (h, &r) in hands_opp.iter().zip(&reach_opp[..hands_opp.len()]) {
+        if h.c1 != first {
+            held.with[(first & 63) as usize] = sum;
+            first = h.c1;
+            sum = held.with[(first & 63) as usize];
         }
+        let r = r as f64;
+        held.all += r;
+        sum += r;
+        held.with[(h.c2 & 63) as usize] += r;
     }
-    if t == 0.0 {
-        return;
-    }
-    for ((o, h), &same) in out.iter_mut().zip(hands_me).zip(same_combo_me) {
-        unsafe {
-            let same_r = if same != SENTINEL {
-                *reach_opp.get_unchecked(same as usize)
-            } else {
-                0.0
-            };
-            // Restore the double-blocked combo in f64 before narrowing.
-            let valid = t - *s.get_unchecked(h.c1 as usize) - *s.get_unchecked(h.c2 as usize)
-                + same_r as f64;
-            *o = (amount as f64 * valid) as f32;
-        }
+    held.with[(first & 63) as usize] = sum;
+    let n = hands_me.len();
+    let mine = hands_me.iter().zip(&same_combo_me[..n]);
+    for ((h, &same), out) in mine.zip(&mut out[..n]) {
+        let same_r = if same != SENTINEL {
+            reach_opp[same as usize]
+        } else {
+            0.0
+        };
+        // Restore the double-blocked combo before narrowing.
+        let valid = held.beside(h) + same_r as f64;
+        *out = (amount as f64 * valid) as f32;
     }
 }
 
@@ -736,166 +804,84 @@ pub fn showdown_cfv(
     tie: f32,
     out: &mut [f32],
 ) {
+    // Without rake or prizes a split pot pays 0: no need to know who ties.
+    let price = if tie == 0.0 {
+        showdown::<false>
+    } else {
+        showdown::<true>
+    };
+    let pays = [win, lose, tie].map(f64::from);
+    price(
+        eval,
+        me,
+        hands_me,
+        hands_opp,
+        reach_opp,
+        same_combo_me,
+        pays,
+        out,
+    )
+}
+
+/// `showdown_cfv`. `TIES`: whether split pots are counted, or left out because
+/// they pay 0.
+#[allow(clippy::too_many_arguments)]
+fn showdown<const TIES: bool>(
+    eval: &RiverBoardEval,
+    me: usize,
+    hands_me: &[HandInfo],
+    hands_opp: &[HandInfo],
+    reach_opp: &[f32],
+    same_combo_me: &[u32],
+    [win, lose, tie]: [f64; 3],
+    out: &mut [f32],
+) {
     let mine = &eval.sorted[me];
     let opps = &eval.sorted[1 - me];
-    let n_opps = opps.len();
 
-    // Fast 2-pass path when tie payoff is zero (all rake-free chip-EV pots):
-    // skips full opponent reach sum, same_combo lookup, and tie computation.
-    // Keeps both sweeps in f64 until the payoff is complete (matching PR #219).
-    if tie == 0.0 {
-        let mut lower = [0f64; NUM_COMBOS];
-        // Pass 1 (ascending): strictly weaker opponent reach.
-        {
-            let mut t = 0f64;
-            let mut s = [0f64; 52];
-            let mut j = 0usize;
-            for &(stren, i) in mine {
-                unsafe {
-                    while j < n_opps && opps.get_unchecked(j).0 < stren {
-                        let jj = opps.get_unchecked(j).1 as usize;
-                        let r_f32 = *reach_opp.get_unchecked(jj);
-                        if r_f32 != 0.0 {
-                            let r = r_f32 as f64;
-                            let h = hands_opp.get_unchecked(jj);
-                            t += r;
-                            *s.get_unchecked_mut(h.c1 as usize) += r;
-                            *s.get_unchecked_mut(h.c2 as usize) += r;
-                        }
-                        j += 1;
-                    }
-                    let h = hands_me.get_unchecked(i as usize);
-                    *lower.get_unchecked_mut(i as usize) =
-                        t - *s.get_unchecked(h.c1 as usize) - *s.get_unchecked(h.c2 as usize);
-                }
-            }
-        }
-        // Pass 2 (descending): strictly stronger opponent reach.
-        {
-            let mut t = 0f64;
-            let mut s = [0f64; 52];
-            let mut j = n_opps;
-            for &(stren, i) in mine.iter().rev() {
-                unsafe {
-                    while j > 0 && opps.get_unchecked(j - 1).0 > stren {
-                        j -= 1;
-                        let jj = opps.get_unchecked(j).1 as usize;
-                        let r_f32 = *reach_opp.get_unchecked(jj);
-                        if r_f32 != 0.0 {
-                            let r = r_f32 as f64;
-                            let h = hands_opp.get_unchecked(jj);
-                            t += r;
-                            *s.get_unchecked_mut(h.c1 as usize) += r;
-                            *s.get_unchecked_mut(h.c2 as usize) += r;
-                        }
-                    }
-                    let h = hands_me.get_unchecked(i as usize);
-                    let higher =
-                        t - *s.get_unchecked(h.c1 as usize) - *s.get_unchecked(h.c2 as usize);
-                    let lo = *lower.get_unchecked(i as usize);
-                    *out.get_unchecked_mut(i as usize) =
-                        (win as f64 * lo + lose as f64 * higher) as f32;
-                }
-            }
-        }
-        return;
-    }
-
-    // 2-pass raked path (eliminates the separate t_all/s_all pre-pass and
-    // zero-fill of a 10.6 KiB [f64; 1326] array):
-    //   win*lo + lose*hi + tie*(valid - lo - hi)
-    //     = (win - tie)*lo + (lose - tie)*hi + tie*valid
-    // Pass 1 (ascending) stores `lo` sequentially in `lower[k]` and drains the
-    // tail of `opps` to obtain `t_all`/`s_all` for free.
-    let n_mine = mine.len();
-    if n_mine == 0 || n_opps == 0 {
-        return;
-    }
+    // Pass 1 (ascending): strictly weaker opponent reach for each of my hands,
+    // in the order of `mine`. Run on to the strongest hand, the same sums are
+    // the opponent's whole reach.
+    // Keep both sweeps in f64 until the tie mass and payoff are complete.
     let mut lower = [std::mem::MaybeUninit::<f64>::uninit(); NUM_COMBOS];
-    let mut t_all = 0f64;
-    let mut s_all = [0f64; 52];
-    {
-        let mut j = 0usize;
-        for (k, &(stren, i)) in mine.iter().enumerate() {
-            unsafe {
-                while j < n_opps && opps.get_unchecked(j).0 < stren {
-                    let jj = opps.get_unchecked(j).1 as usize;
-                    let r_f32 = *reach_opp.get_unchecked(jj);
-                    if r_f32 != 0.0 {
-                        let r = r_f32 as f64;
-                        let h = hands_opp.get_unchecked(jj);
-                        t_all += r;
-                        *s_all.get_unchecked_mut(h.c1 as usize) += r;
-                        *s_all.get_unchecked_mut(h.c2 as usize) += r;
-                    }
-                    j += 1;
-                }
-                let h = hands_me.get_unchecked(i as usize);
-                let lo =
-                    t_all - *s_all.get_unchecked(h.c1 as usize) - *s_all.get_unchecked(h.c2 as usize);
-                lower.get_unchecked_mut(k).write(lo);
-            }
+    let lower = &mut lower[..mine.len()];
+    let mut all = Held::new();
+    let mut weaker = opps.iter().peekable();
+    for (&(stren, i), lower) in mine.iter().zip(&mut *lower) {
+        while let Some(&(_, j)) = weaker.next_if(|opp| opp.0 < stren) {
+            all.add(&hands_opp[j as usize], reach_opp[j as usize]);
         }
-        // Drain remaining opponents to complete t_all / s_all in one pass.
-        while j < n_opps {
-            unsafe {
-                let jj = opps.get_unchecked(j).1 as usize;
-                let r_f32 = *reach_opp.get_unchecked(jj);
-                if r_f32 != 0.0 {
-                    let r = r_f32 as f64;
-                    let h = hands_opp.get_unchecked(jj);
-                    t_all += r;
-                    *s_all.get_unchecked_mut(h.c1 as usize) += r;
-                    *s_all.get_unchecked_mut(h.c2 as usize) += r;
-                }
-            }
-            j += 1;
-        }
+        lower.write(all.beside(&hands_me[i as usize]));
     }
-    if t_all == 0.0 {
-        return;
+    if TIES {
+        for &(_, j) in weaker {
+            all.add(&hands_opp[j as usize], reach_opp[j as usize]);
+        }
     }
 
     // Pass 2 (descending): strictly stronger opponent reach, then finalize.
-    let tie_f = tie as f64;
-    let win_m_tie = win as f64 - tie_f;
-    let lose_m_tie = lose as f64 - tie_f;
-    {
-        let mut t = 0f64;
-        let mut s = [0f64; 52];
-        let mut j = n_opps;
-        for (k, &(stren, i)) in mine.iter().enumerate().rev() {
-            unsafe {
-                while j > 0 && opps.get_unchecked(j - 1).0 > stren {
-                    j -= 1;
-                    let jj = opps.get_unchecked(j).1 as usize;
-                    let r_f32 = *reach_opp.get_unchecked(jj);
-                    if r_f32 != 0.0 {
-                        let r = r_f32 as f64;
-                        let h = hands_opp.get_unchecked(jj);
-                        t += r;
-                        *s.get_unchecked_mut(h.c1 as usize) += r;
-                        *s.get_unchecked_mut(h.c2 as usize) += r;
-                    }
-                }
-                let h = hands_me.get_unchecked(i as usize);
-                let higher =
-                    t - *s.get_unchecked(h.c1 as usize) - *s.get_unchecked(h.c2 as usize);
-                let same = *same_combo_me.get_unchecked(i as usize);
-                let same_r = if same != SENTINEL {
-                    *reach_opp.get_unchecked(same as usize)
-                } else {
-                    0.0
-                };
-                let valid = t_all
-                    - *s_all.get_unchecked(h.c1 as usize)
-                    - *s_all.get_unchecked(h.c2 as usize)
-                    + same_r as f64;
-                let lo = lower.get_unchecked(k).assume_init();
-                *out.get_unchecked_mut(i as usize) =
-                    (win_m_tie * lo + lose_m_tie * higher + tie_f * valid) as f32;
-            }
+    let mut above = Held::new();
+    let mut stronger = opps.iter().rev().peekable();
+    for (&(stren, i), &lo) in mine.iter().zip(&*lower).rev() {
+        while let Some(&(_, j)) = stronger.next_if(|opp| opp.0 > stren) {
+            above.add(&hands_opp[j as usize], reach_opp[j as usize]);
         }
+        let h = &hands_me[i as usize];
+        let higher = above.beside(h);
+        // SAFETY: pass 1 wrote every value
+        let lo = unsafe { lo.assume_init() };
+        let mut value = win * lo + lose * higher;
+        if TIES {
+            let same = same_combo_me[i as usize];
+            let same_r = if same != SENTINEL {
+                reach_opp[same as usize]
+            } else {
+                0.0
+            };
+            let valid = all.beside(h) + same_r as f64;
+            value += tie * (valid - lo - higher);
+        }
+        out[i as usize] = value as f32;
     }
 }
 
@@ -972,6 +958,175 @@ pub fn sweep_buckets(
             acc_win[i] += lower[k];
             acc_tie[i] += valid - lower[k] - higher;
             acc_valid[i] += valid;
+        }
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    // The terminals as they were first written, every sum on its own.
+
+    fn plain_fold(
+        hands_me: &[HandInfo],
+        hands_opp: &[HandInfo],
+        reach_opp: &[f32],
+        same_combo_me: &[u32],
+        amount: f32,
+        out: &mut [f32],
+    ) {
+        let mut t = 0f64;
+        let mut s = [0f64; 52];
+        for (j, h) in hands_opp.iter().enumerate() {
+            let r = reach_opp[j] as f64;
+            t += r;
+            s[h.c1 as usize] += r;
+            s[h.c2 as usize] += r;
+        }
+        for (i, h) in hands_me.iter().enumerate() {
+            let same = same_combo_me[i];
+            let same_r = if same != SENTINEL {
+                reach_opp[same as usize]
+            } else {
+                0.0
+            };
+            // Restore the double-blocked combo before narrowing.
+            let valid = t - s[h.c1 as usize] - s[h.c2 as usize] + same_r as f64;
+            out[i] = (amount as f64 * valid) as f32;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plain_showdown(
+        eval: &RiverBoardEval,
+        me: usize,
+        hands_me: &[HandInfo],
+        hands_opp: &[HandInfo],
+        reach_opp: &[f32],
+        same_combo_me: &[u32],
+        win: f32,
+        lose: f32,
+        tie: f32,
+        out: &mut [f32],
+    ) {
+        let mine = &eval.sorted[me];
+        let opps = &eval.sorted[1 - me];
+
+        let mut t_all = 0f64;
+        let mut s_all = [0f64; 52];
+        for &(_, j) in opps {
+            let r = reach_opp[j as usize] as f64;
+            let h = &hands_opp[j as usize];
+            t_all += r;
+            s_all[h.c1 as usize] += r;
+            s_all[h.c2 as usize] += r;
+        }
+
+        // Pass 1 (ascending): strictly weaker opponent reach for each of my hands.
+        // Keep both sweeps in f64 until the tie mass and payoff are complete.
+        let mut lower = [0f64; NUM_COMBOS];
+        {
+            let mut t = 0f64;
+            let mut s = [0f64; 52];
+            let mut j = 0usize;
+            for &(stren, i) in mine {
+                while j < opps.len() && opps[j].0 < stren {
+                    let jj = opps[j].1 as usize;
+                    let r = reach_opp[jj] as f64;
+                    let h = &hands_opp[jj];
+                    t += r;
+                    s[h.c1 as usize] += r;
+                    s[h.c2 as usize] += r;
+                    j += 1;
+                }
+                let h = &hands_me[i as usize];
+                lower[i as usize] = t - s[h.c1 as usize] - s[h.c2 as usize];
+            }
+        }
+
+        // Pass 2 (descending): strictly stronger opponent reach, then finalize.
+        {
+            let mut t = 0f64;
+            let mut s = [0f64; 52];
+            let mut j = opps.len();
+            for k in (0..mine.len()).rev() {
+                let (stren, i) = mine[k];
+                while j > 0 && opps[j - 1].0 > stren {
+                    j -= 1;
+                    let jj = opps[j].1 as usize;
+                    let r = reach_opp[jj] as f64;
+                    let h = &hands_opp[jj];
+                    t += r;
+                    s[h.c1 as usize] += r;
+                    s[h.c2 as usize] += r;
+                }
+                let h = &hands_me[i as usize];
+                let higher = t - s[h.c1 as usize] - s[h.c2 as usize];
+                let same = same_combo_me[i as usize];
+                let same_r = if same != SENTINEL {
+                    reach_opp[same as usize]
+                } else {
+                    0.0
+                };
+                let valid = t_all - s_all[h.c1 as usize] - s_all[h.c2 as usize] + same_r as f64;
+                let lo = lower[i as usize];
+                let ti = valid - lo - higher;
+                out[i as usize] = (win as f64 * lo + lose as f64 * higher + tie as f64 * ti) as f32;
+            }
+        }
+    }
+
+    /// `fold_cfv` and `showdown_cfv` take shortcuts, but every sum still adds
+    /// the same reaches in the same order.
+    #[test]
+    fn terminals_are_the_plain_sums_to_the_bit() {
+        let mut spot: SpotConfig =
+            serde_json::from_str(include_str!("../../../bench_spot.json")).unwrap();
+        let mut k = 11u32;
+        let mut next = move || {
+            k = k.wrapping_mul(1664525).wrapping_add(1013904223);
+            (k >> 8) as f32 / (1u32 << 24) as f32
+        };
+        for (board, range_oop) in [
+            ("Ks7h2d5c", spot.range_oop.clone()),
+            ("AsKsQsJs", "22+,A2s+,A2o+,K2s+,K2o+".into()), // one royal flush for everybody
+            ("7h7d2c2s", "AA,KK,72s".into()),
+        ] {
+            spot.board = board.into();
+            spot.range_oop = range_oop;
+            let spot = Spot::new(spot.clone()).unwrap();
+            for card in (0..52u8).filter(|&c| spot.board_mask & card_mask(c) == 0) {
+                let eval = spot.river.get(&Dealt::default().push(card));
+                for (p, hole) in [(0, 0.0), (1, 0.0), (0, 0.6), (1, 0.6), (0, 1.0)] {
+                    let (me, opp) = (&spot.hands[p], &spot.hands[1 - p]);
+                    let same = &spot.same_combo[p];
+                    let reach: Vec<f32> = opp
+                        .iter()
+                        .map(|h| {
+                            if h.mask & card_mask(card) != 0 || next() < hole {
+                                0.0
+                            } else {
+                                next() * 10f32.powf(-6.0 * next())
+                            }
+                        })
+                        .collect();
+                    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    let mut got = vec![0f32; me.len()];
+                    let mut want = got.clone();
+                    fold_cfv(me, opp, &reach, same, -31.7, &mut got);
+                    plain_fold(me, opp, &reach, same, -31.7, &mut want);
+                    assert_eq!(bits(&got), bits(&want), "fold, {board} {card} {p}");
+                    for (win, lose, tie) in [(29.3, -31.7, -1.2), (31.7, -31.7, 0.0)] {
+                        got.fill(0.0);
+                        want.fill(0.0);
+                        showdown_cfv(eval, p, me, opp, &reach, same, win, lose, tie, &mut got);
+                        plain_showdown(eval, p, me, opp, &reach, same, win, lose, tie, &mut want);
+                        let which = format!("showdown, {board} {card} {p} {tie}");
+                        assert_eq!(bits(&got), bits(&want), "{which}");
+                    }
+                }
+            }
         }
     }
 }

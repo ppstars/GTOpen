@@ -8,12 +8,14 @@
 //! Only solved play is dealt. An action the acting range takes under
 //! `PLAYED` of the time starts a line nobody was trained on (see
 //! `Solver::rare_step`), so the solve's own seat never picks one, and the
-//! caller ends the hand after the user does.
+//! caller ends the hand after the user does. And only solved play is asked
+//! for: what the user locked, or gave to a player model, is played as they
+//! said and never put to them as an answer to learn.
 
 use crate::cards::{card_mask, card_to_string, Card};
 use crate::cfr::Solver;
 use crate::datagen::Rng;
-use crate::query::{HistoryStep, NodeView, PathStep};
+use crate::query::{HistoryStep, NodeView, PathStep, PROFILE_LABEL};
 use crate::reasons::PLAYED;
 use crate::tree::{KIND_ACTION, KIND_CHANCE, KIND_TERM_FOLD, SENTINEL};
 
@@ -63,6 +65,25 @@ pub(crate) fn draw(weights: impl Iterator<Item = f64> + Clone, rng: &mut Rng) ->
 }
 
 impl Solver {
+    /// True when `seat` plays a player model in this solve: every decision of
+    /// it is locked, and none is an answer to learn.
+    pub fn plays_a_model(&self, seat: usize) -> bool {
+        let nodes = &self.spot.tree.nodes;
+        self.lock_labels.iter().any(|(&n, l)| {
+            l.starts_with(PROFILE_LABEL) && nodes[n as usize].player as usize == seat
+        })
+    }
+
+    /// True when the user locked how the decision at `path` is played. A lock
+    /// sits on the branch of its suit group that is solved.
+    fn settled(&self, path: &[PathStep]) -> Result<bool, String> {
+        if self.locks.is_empty() {
+            return Ok(false);
+        }
+        let at = self.walk_path(&self.canonical_path(path))?.node_idx;
+        Ok(self.locks.contains_key(&at))
+    }
+
     /// Where every step of `path` was taken and what could be done there
     /// (`NodeView::history`), without the values of the node it ends on.
     pub fn path_history(&self, path: &[PathStep]) -> Result<Vec<HistoryStep>, String> {
@@ -94,7 +115,8 @@ impl Solver {
     /// Play the hand on from the end of `path`, adding the steps to it: the
     /// next cards come off the deck, and both seats act as the solve does
     /// with their cards, until it is `hero`'s turn on street `from` or later
-    /// (0 flop, 1 turn, 2 river) or the hand is over.
+    /// (0 flop, 1 turn, 2 river) or the hand is over. A decision of `hero`'s
+    /// that the user locked is played as locked.
     pub fn play_on(
         &self,
         path: &mut Vec<PathStep>,
@@ -120,7 +142,7 @@ impl Solver {
             match node.kind {
                 KIND_ACTION => {
                     let p = node.player as usize;
-                    if p == hero && node.street >= from {
+                    if p == hero && node.street >= from && !self.settled(path)? {
                         return Ok(Stand::Turn);
                     }
                     let (na, nh) = (node.num_children as usize, spot.hands[p].len());
@@ -174,6 +196,9 @@ impl Solver {
     /// or later. Hands that end before that are thrown away and dealt again.
     pub fn deal_hand(&self, hero: usize, from: u8, rng: &mut Rng) -> Result<Dealt, String> {
         let spot = &*self.spot;
+        if self.plays_a_model(hero) {
+            return Err("that seat plays a player model in this solve, so there is no answer to learn in it: take the other one".into());
+        }
         for _ in 0..TRIES {
             let mut pick = |p: usize| draw(spot.weights[p].iter().map(|&w| w as f64), rng);
             let (Some(a), Some(b)) = (pick(0), pick(1)) else {
@@ -189,7 +214,64 @@ impl Solver {
                 return Ok(Dealt { cards, hero, path });
             }
         }
-        Err("the solve hardly ever gets to a decision of yours there".into())
+        Err(if self.locks.is_empty() {
+            "the solve hardly ever gets to a decision of yours there".into()
+        } else {
+            "the solve hardly ever gets to a decision of yours there that you did not lock".into()
+        })
+    }
+
+    /// True when the decision at `path` can be practiced: the solve gets there
+    /// by actions the acting ranges take at least `PLAYED` of the time, there
+    /// is something to decide, and the user did not lock how it is played. Not
+    /// while the solve is older than the locks: its play answers the game before.
+    pub fn can_deal_at(&self, path: &[PathStep]) -> Result<bool, String> {
+        let node = &self.spot.tree.nodes[self.walk_path(path)?.node_idx as usize];
+        Ok(self.iteration > 0
+            && !self.locks_moved()
+            && node.kind == KIND_ACTION
+            && node.num_children > 1
+            && !self.settled(path)?
+            && self.rare_step(path)?.is_none())
+    }
+
+    /// Deal a hand that stands at the decision at `path`: the player to act
+    /// there is the user, and both get cards as often as the solve brings
+    /// them there.
+    pub fn deal_at(&self, path: &[PathStep], rng: &mut Rng) -> Result<Dealt, String> {
+        let spot = &*self.spot;
+        let walk = self.walk_path(path)?;
+        let node = &spot.tree.nodes[walk.node_idx as usize];
+        if node.kind != KIND_ACTION {
+            return Err("nobody acts there".into());
+        }
+        if self.settled(path)? {
+            return Err(
+                "you locked how this decision is played, so there is no answer to learn there"
+                    .into(),
+            );
+        }
+        if self.locks_moved() {
+            return Err("the locks changed since this was solved: solve again first".into());
+        }
+        if !self.can_deal_at(path)? {
+            return Err("the solve hardly ever gets to this decision, so there is no play to practice there".into());
+        }
+        for _ in 0..TRIES {
+            let mut pick = |p: usize| draw(walk.reach[p].iter().map(|&w| w as f64), rng);
+            let (Some(a), Some(b)) = (pick(0), pick(1)) else {
+                break;
+            };
+            let (a, b) = (&spot.hands[0][a], &spot.hands[1][b]);
+            if a.mask & b.mask == 0 {
+                return Ok(Dealt {
+                    cards: [(a.c1, a.c2), (b.c1, b.c2)],
+                    hero: node.player as usize,
+                    path: path.to_vec(),
+                });
+            }
+        }
+        Err("no two hands get to this decision together".into())
     }
 
     /// Give the user other cards for the same decision: ones the solve also
@@ -327,6 +409,56 @@ mod tests {
     }
 
     #[test]
+    fn what_the_user_locked_is_played_and_never_asked() {
+        let mut s = solved();
+        let mut rng = Rng::new(3);
+        // the first player's first decision: their hands are asked about later ones
+        let mode = crate::query::LockMode::Range {
+            freqs: vec![0.5, 0.5],
+        };
+        s.lock_node(&[], mode, String::new()).unwrap();
+        s.ensure_symmetric();
+        let check = [PathStep::Action { index: 0 }];
+        // behind the lock the play is the one from before it until it is solved again
+        assert!(!s.can_deal_at(&check).unwrap());
+        let old = s.deal_at(&check, &mut rng).err().unwrap();
+        assert!(old.contains("solve again"), "{old}");
+        s.iterate();
+        s.ensure_symmetric();
+        assert!(!s.can_deal_at(&[]).unwrap());
+        let locked = s.deal_at(&[], &mut rng).err().unwrap();
+        assert!(locked.contains("locked"), "{locked}");
+        for _ in 0..30 {
+            assert!(!s.deal_hand(0, 0, &mut rng).unwrap().path.is_empty());
+        }
+        // a player model on the last seat: only the other one has something to learn
+        assert!(s.can_deal_at(&check).unwrap());
+        let station = crate::query::PostflopStats {
+            contextual_betting: None,
+            cbet: [40.0; 3],
+            fold_to_bet: [15.0; 3],
+            fold_to_pot: None,
+            raise_bet: 2.0,
+            donk: 10.0,
+            bet_size: "min".into(),
+            lead: None,
+            stab: None,
+            bet_pct: None,
+        };
+        s.lock_profile(1, &station, Some(1)).unwrap();
+        s.iterate();
+        s.ensure_symmetric();
+        assert_eq!([0, 1].map(|p| s.plays_a_model(p)), [false, true]);
+        assert!(!s.can_deal_at(&check).unwrap());
+        let none = s.deal_hand(1, 0, &mut rng).err().unwrap();
+        assert!(none.contains("player model"), "{none}");
+        for _ in 0..10 {
+            let d = s.deal_hand(0, 0, &mut rng).unwrap();
+            assert_eq!(s.node_view(&d.path).unwrap().player, Some(0));
+        }
+    }
+
+    #[test]
     fn a_hand_plays_on_to_its_end() {
         let s = solved();
         let mut rng = Rng::new(3);
@@ -363,6 +495,67 @@ mod tests {
             assert!(!s.betting_over(&d.path).unwrap());
         }
         assert!(folds > 0 && shown > 0);
+    }
+
+    #[test]
+    fn a_drill_deals_the_hands_that_get_to_its_decision() {
+        let s = solved();
+        let mut rng = Rng::new(5);
+        // decisions on every street that the solve plays its way to
+        let lines: Vec<_> = (0..6)
+            .map(|i| s.deal_hand(i % 2, i as u8 / 2, &mut rng).unwrap().path)
+            .collect();
+        for line in &lines {
+            let view = s.node_view(line).unwrap();
+            let hero = view.player.unwrap() as usize;
+            assert!(s.can_deal_at(line).unwrap());
+            for _ in 0..40 {
+                let d = s.deal_at(line, &mut rng).unwrap();
+                assert_eq!((d.hero, d.path.len()), (hero, line.len()));
+                let mut seen: Vec<Card> = view
+                    .board
+                    .iter()
+                    .map(|c| parse_cards(c).unwrap()[0])
+                    .collect();
+                for p in 0..2 {
+                    let c = d.cards[p];
+                    let held = view.players[p].hands.iter().find(|h| (h.c1, h.c2) == c);
+                    assert!(held.unwrap().reach > 0.0, "a hand that never gets there");
+                    seen.extend([c.0, c.1]);
+                }
+                let n = seen.len();
+                seen.sort_unstable();
+                seen.dedup();
+                assert_eq!(seen.len(), n, "a card was dealt twice");
+                // and it plays on from there
+                let mut on = d.path.clone();
+                on.push(PathStep::Action { index: 0 });
+                s.play_on(&mut on, d.cards, d.hero, 0, &mut rng).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_drill_needs_a_decision_the_solve_gets_to() {
+        let mut s = solved();
+        let mut rng = Rng::new(5);
+        // after a check, a bet and a fold nobody acts
+        let mut over = vec![PathStep::Action { index: 0 }, PathStep::Action { index: 1 }];
+        over.push(PathStep::Action { index: 0 });
+        assert!(!s.can_deal_at(&over).unwrap());
+        assert!(s.deal_at(&over, &mut rng).is_err());
+        assert!(s.can_deal_at(&[PathStep::Action { index: 9 }]).is_err());
+        // a bet the range is held to never making
+        let mode = crate::query::LockMode::Range {
+            freqs: vec![1.0, 0.0],
+        };
+        s.lock_node(&[], mode, String::new()).unwrap();
+        s.iterate();
+        s.ensure_symmetric();
+        let bet = [PathStep::Action { index: 1 }];
+        assert!(s.rare_step(&bet).unwrap().is_some());
+        assert!(!s.can_deal_at(&bet).unwrap());
+        assert!(s.deal_at(&bet, &mut rng).is_err());
     }
 
     #[test]

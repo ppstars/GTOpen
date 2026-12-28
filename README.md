@@ -7,7 +7,7 @@ An open-source GTO solver for no-limit hold'em that runs on your own machine. It
 ## What it does
 
 - **Heads-up postflop, solved to the river.** Start from the flop, turn or river. Discounted CFR over every combo, with exact card removal and no hand or board abstraction. Your bet-size menu is the only abstraction. Exploitability comes from a true best response and is shown as % of pot.
-- **Preflop for 2 to 9 players.** Cash or tournament, with per-seat stacks and side pots, rake and cap under three rake rules, antes or a big blind ante, straddles from UTG, the button or any seat, splash pots, and your own open, 3-bet and 4-bet sizes by seat. Flops are not played out: heads-up flop leaves are priced by a net trained on exact flop solves.
+- **Preflop for 2 to 9 players.** Cash or tournament, with per-seat stacks and side pots, rake and cap under three rake rules, antes or a big blind ante, straddles from UTG, the button or any seat, splash pots, side games (stand-up, squid, seven-deuce, a prize for one seat), and your own open, 3-bet and 4-bet sizes by seat. Flops are not played out: heads-up flop leaves are priced by a net trained on exact flop solves.
 - **Node locking.** Lock combos, a hand class or a whole range at any node. Then read the max-exploit best response at once, or re-solve so both players adjust around the lock.
 - **The reason behind every bet.** For each hand that bets or raises, the EV it gains over checking or calling is split exactly into value, bluff, equity denial and building the pot for a draw, against its costs, with the opposing hands behind each part.
 - **Player models.** Archetypes such as a nit or a calling station, measured Ignition and CoinPoker pools, or your own built from VPIP, PFR, 3-bet and fold-to-3-bet, with postflop c-bet, lead, stab and fold rates and a usual bet size. Solve the max exploit against them, or dial it back toward equilibrium when you are less sure of the read.
@@ -16,6 +16,7 @@ An open-source GTO solver for no-limit hold'em that runs on your own machine. It
 - **Your own hands, checked.** Load a hand history file and every hand is checked against the solve: before the flop against your Preflop Lab game, after it on a flop solved for that hand with the bet sizes really used. The list shows what each decision cost in big blinds, worst first, and the mistakes are added up into leaks, tracker stats beside the solve's, preflop charts and a trend over time.
 - **ICM.** Malmuth-Harville prize equity preflop and postflop, from a final table to a 1,000-player bubble.
 - **3-way postflop (beta).** Three-player flop, turn and river spots with per-seat stacks, side pots and ICM, set up, solved and browsed on the same pages as heads-up spots.
+- **4-way turns and rivers (beta).** Four-player spots with the same stacks, side pots, ICM and node locking, solved on the CPU. Flops work with short stacks and few bet sizes.
 
 It runs in your browser from a local server, on an NVIDIA GPU (CUDA) or on the CPU. On an RTX 3090 a 1.35M-node flop tree reaches 0.3% of pot in about 7 to 11 seconds ([benchmarks](docs/technical_reference.md#performance)).
 
@@ -24,9 +25,11 @@ It runs in your browser from a local server, on an NVIDIA GPU (CUDA) or on the C
 Install [Rust](https://www.rust-lang.org/tools/install) (1.98 or newer; `rustup update` brings an older install up to date) and Git, then get the code:
 
 ```sh
-git clone https://github.com/MatthewPDingle/GTOpen.git
+git clone --depth 1 https://github.com/MatthewPDingle/GTOpen.git
 cd GTOpen
 ```
+
+`--depth 1` leaves out the project's history, which the app does not need: the download is about 140 MB instead of more than 1 GB. If an earlier copy stopped on Windows with "Filename too long", see [Filename too long](docs/windows_updates.md#filename-too-long).
 
 ### Windows
 
@@ -81,22 +84,24 @@ Build a 2 to 9 handed game and solve it, then click through the action to read e
 ![Preflop Lab: the big blind's defence against a button open in a 6-max cash game, with the mix of A5o in the tip](docs/screenshots/preflop.png)
 
 - **Tree.** Several open sizes, 3-bet and 4-bet multipliers by seat, separate out-of-position sizes, limps on or off, a raise cap and an optional all-in at every decision. Sizes can follow the action: more over limpers, the callers' money added to a squeeze.
-- **Game.** Equal or per-seat stacks with side pots, a per-seat or big blind ante, a straddle (UTG, double or triple, button, any seat), a splash pot, or a built-in scenario, with CoinPoker's six-max tables from NL2 to NL500 among them.
+- **Game.** Equal or per-seat stacks with side pots, a per-seat or big blind ante, a straddle (UTG, double or triple, button, any seat), a splash pot, a side game (stand-up, squid, seven-deuce, or a prize for one seat), or a built-in scenario, with CoinPoker's six-max tables from NL2 to NL500 among them.
 - **Rake.** Percent and cap in bb, and a rake type: No Flop, No Drop, every pot raked, or GG Network's rule, where a pot that ends before the flop is raked once there has been a 3-bet.
 - **ICM.** Tick **tournament payouts (ICM)** and pick a stage, or enter your own payouts and the stacks at other tables. Knockout, progressive and mystery bounties count too, with each player's own bounty if you know it, before and after the flop.
+- **Node locking.** Fix what a player does at one decision, for the whole range or for hands you pick in the chart, and re-solve. The strip above the chart shows every action before and after.
 - **Exploits.** Give a seat a player model and re-solve for the max exploit. With a hero seat chosen, the **trust** slider runs from full exploit to equilibrium (Restricted Nash Response).
 - **Accuracy.** Each seat's best-response gap is shown in bb while the game solves. On an RTX 5090 the six-max 100 bb game in the picture reaches a gap of 0.005 bb in 23 seconds.
 - **To postflop.** At a flop with two or three players, **Send to postflop setup** carries the ranges, pot, stacks, rake and payouts over.
 
 ### 1 · Setup/Solve Postflop
 
-Paint the ranges or paste them as text (`AA,KQs:0.5,A5s-A2s,AhKh`), or load them from a Preflop Lab spot. Pick a flop, turn or river board, then set the pot, effective stack, rake and cap. The **Players** switch at the top right chooses a heads-up or a three-player spot.
+Paint the ranges or paste them as text (`AA,KQs:0.5,A5s-A2s,AhKh`, or as copied from PioSOLVER, GTO+, GTO Wizard, Flopzilla or Equilab), or load them from a Preflop Lab spot. Undo (Ctrl+Z) takes back each change of a range, also when a spot you opened replaced it. Pick a flop, turn or river board, then set the pot, effective stack, rake and cap. The **Players** switch at the top right chooses a heads-up, three-player or four-player spot.
 
 ![Setup/Solve Postflop: ranges, board, pot, bet sizes and the solve on one page](docs/screenshots/setup-solve.png)
 
 - **Sizes** are per player and per street: bets as % of pot, raises as % of pot or a multiple, donk bets for the out-of-position player, an all-in threshold and an optional all-in everywhere.
 - **Solve** runs to an exploitability target in % of pot (0.3 by default) and plots the convergence. Solves can be stopped, resumed and saved.
 - **Three players (beta).** One range and one stack per seat, side pots and ICM, a raise cap, and one bet menu and one raise menu shared by the three seats. The solve runs on the GPU when the tree fits, a part at a time when it nearly fits, and on the CPU otherwise.
+- **Four players (beta).** The same form with a fourth range and stack, solved on the CPU. Rivers take seconds and turns seconds to minutes. A flop grows quickly with the stacks and the number of sizes: the page shows the memory it needs before you solve.
 
 ![Setup/Solve Postflop with Players on 3: three ranges, a stack per seat and one size menu](docs/screenshots/three-way.png)
 
@@ -122,7 +127,7 @@ Walk any line of the solved tree, including lines the solution does not take, an
 
 ![Browse Postflop, WHY view: what each of the button's hands gains by betting after the big blind checks, the story by hand class, and the popup of 54s with its gains, costs and a line per combo](docs/screenshots/why.png)
 
-**Three-player spots (beta)** use the same page: strategy, EV, equity and the equity graph for all three ranges, the per-combo tiles, filters and blockers, and **Exploit** as one seat's best response to the other two. Node locking, best size, Why, the turn and river reports and Reports are heads-up only for now.
+**Three- and four-player spots (beta)** use the same page: strategy, EV, equity and the equity graph for every range, the per-combo tiles, filters and blockers, node locking (the whole range or single hands), and **Exploit** as one seat's best response to all the others. Best size, Why, the turn and river reports and Reports are heads-up only for now.
 
 ![Browse Postflop: a solved three-player turn spot, the button to act after two checks](docs/screenshots/three-way-browse.png)
 
@@ -174,15 +179,17 @@ Drop a hand history file on the tab, open the game you play in the Preflop Lab, 
 ![My Hands, PREFLOP CHART: what the big blind did against an open beside the solve's play with the same cards](docs/screenshots/my-hands-chart.png)
 
 - **Filters.** Narrow the list, the leaks, the numbers and the charts by date, kind of spot (the pot before the flop, your part in it, players on the flop), seat, the street of your costliest decision, hole cards and big blinds lost.
+- **Tags and notes.** Put a color tag and your own note on any hand from the list, and filter by them.
 - **A replay of every hand.** Click a hand and a table plays it back from the deal, with your seat marked green, yellow or red by what the play cost. Step through it with the arrow keys, or jump to the next mistake. The last step shows how the hand ended: who took the pot, the cards that were shown, and what you won or lost.
 - **WHY, for your own cards.** At each decision after the flop the replay compares your action with every other choice the solve has there: a call with a fold, a bet with a check, a raise with a call, one bet size with another. Each comparison lists what the bigger action gains and what it costs, in big blinds, and which hands of the other player each part comes from. Where your play lost chips the solve's best action comes first, so a call that should have been a fold opens with why the fold is better.
+- **SIZES, on the river.** Wherever you could bet, the river is solved again once per bet size, from 25% of the pot to all-in with your own size among them. You see what each size would have earned with your cards, which kinds of hand fold and call against it, what it earns as the one size of your whole range, and a chart of which of your hands like which size.
 - **Street by street.** Under the table, every decision you made beside the solve's mix for your cards. **Open in Browse** solves that flop again with the hand's own bet sizes and the common ones beside them, and opens it at your decision with your hand picked.
 - **Big files.** The flops are solved quickest first, on the GPU only if you say so, and a check can be stopped and picked up again. Drop a newer export of the same tables and only the hands you did not have yet are read in.
 - **Only solved play is judged.** Three or more players on the flop are checked before the flop only, and a line the solve never plays is checked up to where it leaves the solve. A grey tag says which.
 
 ![My Hands: aces played back at a river shove that cost 7.7 bb, with the solve's play for the cards and why the bet loses to a check](docs/screenshots/my-hands-replay.png)
 
-The reader takes the PokerStars-style text most sites and converters write, and CoinPoker's own export. Your hands stay on your computer and no player names are kept.
+It reads the files as your poker site writes them: PokerStars, GGPoker, CoinPoker, Winamax, Betclic, Ignition, Bovada, Bodog, 888poker, partypoker, ACR and the iPoker rooms, and the PokerStars-style text most converters write. A hand whose chips do not add up is listed but not checked. Your hands stay on your computer and no player names are kept.
 
 ### 5 · Practice
 
@@ -200,7 +207,7 @@ The table is dealt, you act, and the solve's answer comes after you do: its mix 
 ## Accuracy and limits
 
 - **Heads-up postflop is exact for the tree you give it.** The solution is an equilibrium of your ranges, sizes and rake, as close as the exploitability target you set. Use 0.2 to 0.3% of pot for serious study. Locks change the game being solved, so exploitability then measures the locked game.
-- **Preflop is a model, not a solve through the river.** It works on the 169 hand classes, with a blocker correction for the cards each hand removes from the other ranges. Heads-up flop leaves use learned values that depend on both ranges, the pot, the stack behind and the rake. Flops three players see use a second net trained on solved three-player flops (chip games; about 5% of the pot off per hand class against exact solves of real ranges, where showdown equity was off by 10 to 16%). Flops four or more players see are priced as showdown equity with no postflop play, so ranges that lead to them are the least reliable. ICM games use the same net with its answer turned into prize money. A triple straddle or a large splash pot (well over 10 bb) makes flop pots bigger than the ones the net was trained on, so read those results as rough.
+- **Preflop is a model, not a solve through the river.** It works on the 169 hand classes, with a blocker correction for the cards each hand removes from the other ranges. Heads-up flop leaves use learned values that depend on both ranges, the pot, the stack behind and the rake. Flops three players see use a second net trained on solved three-player flops (about 5% of the pot off per hand class against exact solves of real ranges, where showdown equity was off by 10 to 16%). Flops four or more players see are priced as showdown equity with no postflop play, so ranges that lead to them are the least reliable. ICM games use the same nets, which learned from flops played for chips, with their answers turned into prize money. A triple straddle or a large splash pot (well over 10 bb) makes flop pots bigger than the ones the net was trained on, so read those results as rough.
 - **Known preflop bias.** Flatting ranges against an open come out tighter than full-tree solutions. Treat close preflop decisions as close.
 - **Low-frequency lines are not converged.** CFR weights a node by how often it is reached, so the ranges behind an action taken under 0.1% of the time mean nothing. The Preflop Lab marks these spots and shows how to study them.
 - **Three or more players.** There is no guarantee of reaching a Nash equilibrium, and a multiway equilibrium is not unique. The best-response gap still measures how much each seat could gain by deviating.
@@ -218,18 +225,28 @@ The version and its date show at the right end of the top bar. Click it for the 
 
 ## Contribute compute
 
-Have an NVIDIA GPU that sits idle? GTOpen pools flop solves to train the neural net behind the Preflop Lab's hand values. One command builds the solver, generates examples and uploads them to a public dataset, with credit to your GitHub login. [How to contribute](docs/contribute-compute.md).
+Have a computer that sits idle? GTOpen pools solves from many people to train the neural nets that make it faster and price its preflop spots. One command builds the solver, solves spots and uploads them to a [public dataset](https://huggingface.co/datasets/GTOpen/gtopen-leaf-values), credited to the name you choose. You need what GTOpen itself needs, plus Python and a free Hugging Face account. An NVIDIA card with 6 GB or more is best; without one the processor solves the smaller spots. [How to contribute](docs/contribute-compute.md).
 
-You can also help just by studying. Turn on **SHARE SOLVES** at the right of the top bar and the flops you solve with your Preflop Lab ranges are added to the same dataset just as you solved them, with nothing solved twice and no account or name needed. Only the flop, the ranges, the pot, the stacks, the rake, your bet sizes and the solved values are sent, never a hand history, your cards or a screen name. It is off until you turn it on. [What is shared and how it is checked](docs/contribute-compute.md#sharing-solves-from-the-app).
+**What we have.** About 390,000 solved flops. They taught the Preflop Lab what a flop is worth to every hand, with two players and with three.
 
-[![Training data progress](https://raw.githubusercontent.com/MatthewPDingle/GTOpen/datagen-progress/progress.svg)](docs/contribute-compute.md)
+**What we are solving now: turn spots.** Most of a flop solve goes into the turns and rivers below it. The next net should know what each hand is worth when the turn card lands, so a solve can stop there. The aim is flop solves many times faster that fit on small graphics cards. To learn it, the net needs turn spots solved to the river: half with random ranges, so it can cope with anything, and half with the ranges a real flop solve arrives with.
+
+**First goal: 500,000 turn spots.** A first check comes at 50,000. Both charts here update by themselves:
+
+[![Training data by type, with the first goal for each](https://raw.githubusercontent.com/MatthewPDingle/GTOpen/datagen-progress/types.svg)](docs/contribute-compute.md)
+
+**Contributing already?** Update once: stop the generator, run `git pull` and start it again. Until then it keeps solving flops, which still count.
+
+**No setup at all: share what you study.** Turn on **SHARE SOLVES** at the right of the top bar and the flops you solve with your Preflop Lab ranges are added to the same dataset just as you solved them, with nothing solved twice and no account or name needed. Only the flop, the ranges, the pot, the stacks, the rake, your bet sizes and the solved values are sent, never a hand history, your cards or a screen name. It is off until you turn it on. [What is shared and how it is checked](docs/contribute-compute.md#sharing-solves-from-the-app).
+
+[![Training data over time, and what each batch was for](https://raw.githubusercontent.com/MatthewPDingle/GTOpen/datagen-progress/progress.svg)](docs/contribute-compute.md)
 
 ## More detail
 
 | Topic | Guide |
 | --- | --- |
 | Using the app | [Using GTOpen](docs/using_gtopen.md) · [Straddles](docs/straddles.md) · [Updating on Windows](docs/windows_updates.md) · [Change log](CHANGELOG.md) |
-| Player models | [Player types](docs/player_types.md) · [Ignition](docs/ignition_models.md) · [CoinPoker](docs/coinpoker_models.md) · [Evidence labels](docs/model_evidence.md) · [Raise corrections](docs/raise_corrections.md) |
+| Player models | [Player types](docs/player_types.md) · [Folds by bet size](docs/bet_sizes.md) · [Ignition](docs/ignition_models.md) · [CoinPoker](docs/coinpoker_models.md) · [Evidence labels](docs/model_evidence.md) · [Raise corrections](docs/raise_corrections.md) |
 | How it works | [Engine, settings, CLI and API](docs/technical_reference.md) · [Preflop values and rake](docs/preflop_balanced_model.md) · [Raise sizing](docs/preflop_action_sizing.md) |
 | Running studies | [Overnight reports](docs/overnight_reports.md) · [Contribute compute](docs/contribute-compute.md) |
 | Development and research | [Notes for developers](docs/development.md) |

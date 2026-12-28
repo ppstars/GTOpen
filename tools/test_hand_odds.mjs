@@ -68,6 +68,29 @@ const turn = (extra = {}) => ({
   near(callOdds(turn({ freqs: [0.97, 0.02, 0.01], chosen: 1 }), m).gain, 0.4);
 }
 
+// A payout or side payment changes what the pot is worth. The relative
+// price of Call remains available, including in an older check where Fold
+// still had a nonzero offset. The pure chip benchmark is unchanged for WTA.
+{
+  const h = hand(), m = moneyAt(h, 2), d = turn({ evs: [1.32, 1.2, 1.45] });
+  for (const spot of [{ icm: { payouts: [50, 50] } }, { side_gains: [[3, -3], [-3, 3]] }, { seven_deuce: { gain: 15, pay: 5 } }]) {
+    const c = callOdds(d, m, spot);
+    near(c.gain, -0.12);
+    assert.equal(c.got, null);
+    assert.equal(c.eqr, null);
+    const { rows } = oddsOf(h, 2, d, spot);
+    assert.ok(!rows.some(r => r.key === 'eqr'));
+    assert.equal(rows.find(r => r.key === 'eq').mark, null);
+    const net = rows.find(r => r.key === 'net');
+    assert.match(net.text, /folding earns more/);
+    assert.doesNotMatch(net.text, /%|of the pot/);
+    assert.equal(net.value, '−0.12');
+    const old = { ...d, eq: undefined, folds: undefined };
+    assert.doesNotMatch(oddsNote(old, oddsOf(h, 2, old, spot)), /EQR/);
+  }
+  assert.deepEqual(callOdds(d, m, { icm: { payouts: [1] } }), callOdds(d, m));
+}
+
 // ----- MDF beside what the solve continues -----
 {
   const f = mdfOf(turn(), moneyAt(hand(), 2));
@@ -159,6 +182,11 @@ const turn = (extra = {}) => ({
   near(own[0].risk, 5.5); near(own[0].needs, 5.5 / 12.8); near(own[0].folds, 0.52);
   const o = oddsOf(h, 2, d());
   assert.equal(o.head, 'how often a bluff has to get a fold from BB');
+  const trophy = oddsOf(h, 2, d(), { icm: { payouts: [60, 40] } });
+  assert.equal(trophy.head, 'bluffing against BB');
+  assert.equal(trophy.rows[0].label, 'Bluff (chips)');
+  assert.equal(trophy.rows[0].mark, null);
+  assert.equal(trophy.rows[0].over, null);
   assert.deepEqual(o.rows.map(r => r.key), ['bluff']);
   assert.equal(o.rows[0].label, 'Bluff needs');
   assert.equal(o.rows[0].value, '43%');
@@ -214,6 +242,45 @@ const turn = (extra = {}) => ({
   assert.match(oddsOf(hand(line), 2, d()).rows[0].text, /BB folds 52% · less with a draw$/);
 }
 
+// ----- no betting left after the call: EQR is 100% less rake, and says so -----
+{
+  // The big blind (100.5 left) shoves the river into 17.5; the cutoff covers.
+  // With 3% rake 6.555 bb of the 218.5 bb pot goes, so 45% equity gets 97% of itself.
+  const h = hand({ turn: [{ p: 5, a: 'bet', to: 5.1 }, { p: 2, a: 'call', to: 5.1 }], river: [{ p: 5, a: 'bet', to: 100.5, allin: true }, { p: 2, a: 'fold' }], board: ['4c', '3s', '5d', 'Js', '9h'] });
+  const k = timeline(h).length - 1, m = moneyAt(h, k);
+  near(m.pot, 118); near(m.call, 100.5); near(m.room, 100.5);
+  const FC = [{ kind: 'fold', label: 'Fold', amount: 0 }, { kind: 'call', label: 'Call', amount: 100.5 }];
+  const d = { street: 2, board: h.board, pot: 118, actions: FC, freqs: [0.6, 0.4], mine: [1, 0], chosen: 0, evs: [0, 0.45 * (218.5 - 6.555) - 100.5], loss: 0, eq: 0.45, folds: [null, null], why: { none: 'fold' }, whys: [] };
+  const raked = { rake_pct: 3, rake_cap: 0 };
+  const row = (hh, kk, dd, spot) => oddsOf(hh, kk, dd, spot).rows.find(r => r.key === 'eqr');
+  const r = row(h, k, d, raked);
+  assert.equal(r.value, '97%');
+  assert.equal(r.text, '45% equity × 97% after rake = 44% of the pot is what the call gets you');
+  assert.match(r.tip, /No betting is left after this call/);
+  assert.match(r.tip, /only because of rake: about 6\.6 bb of the 219 bb pot goes to rake\.$/);
+  // a river call with chips behind closes the betting just the same
+  const small = hand({ ...h, river: [{ p: 5, a: 'bet', to: 10 }, { p: 2, a: 'fold' }] });
+  const ks = timeline(small).length - 1;
+  const ds = { ...d, actions: [FC[0], { ...FC[1], amount: 10 }], evs: [0, 0.45 * 37.5 * 0.97 - 10] };
+  assert.match(row(small, ks, ds, raked).text, /× 97% after rake = /);
+  // no rake in the game, or none that shows: the tip says why it is 100%, the sum is as ever
+  const free = row(h, k, { ...d, evs: [0, 0.45 * 218.5 - 100.5] }, { rake_pct: 0 });
+  assert.equal(free.value, '100%');
+  assert.equal(free.text, '45% equity × 100% = 45% of the pot is what the call gets you');
+  assert.match(free.tip, /No betting is left after this call.*100%, less rake in a game that takes it\.$/);
+  assert.doesNotMatch(row(h, k, { ...d, evs: [0, 0.45 * 218.5 - 100.5] }, raked).text, /rake/);
+  // an all-in call before the river is the same case
+  const tu = hand({ turn: [{ p: 5, a: 'bet', to: 105.6, allin: true }, { p: 2, a: 'fold' }] });
+  const kt = timeline(tu).length - 1, mt = moneyAt(tu, kt);
+  near(mt.call, mt.room);
+  const dt = { ...d, street: 1, board: tu.board, actions: [FC[0], { ...FC[1], amount: mt.call }], evs: [0, 0.45 * (mt.pot + mt.call) * 0.97 - mt.call] };
+  assert.match(row(tu, kt, dt, raked).text, /× 97% after rake = /);
+  // betting still to come: rake is one cause among others, and the words stay
+  const open = row(hand(), 2, turn(), raked);
+  assert.equal(open.text, '34% equity × 92% = 31% of the pot is what the call gets you');
+  assert.match(open.tip, /betting still to come/);
+}
+
 // ----- a raise for more than the user has: every amount is the part they can call -----
 {
   // The hijack (100 bb) 4-bets to 24, the cutoff (120 bb) calls: 49.5 in the
@@ -265,6 +332,13 @@ const turn = (extra = {}) => ({
   near(m.call, 96.6); near(m.pot, 48.4 + 96.6); near(m.over, 106.4); assert.equal(m.players, 2); assert.equal(m.street, 0);
   const o = bareOdds(h, k, e);
   assert.equal(o.bare, true);
+  for (const spot of [{ icm: { payouts: [60, 40] } }, { side_gains: [[3, -3], [-3, 3]] }, { seven_deuce: { gain: 15, pay: 5 } }]) {
+    const { rows } = bareOdds(h, k, e, spot);
+    assert.deepEqual(rows.map(r => r.label), ['Chip odds', 'Equity', 'Chip MDF']);
+    assert.ok(rows.every(r => r.mark == null && r.over == null));
+    assert.deepEqual(rows.map(r => r.value), o.rows.map(r => r.value));
+  }
+  assert.deepEqual(bareOdds(h, k, e, { icm: { payouts: [100] } }), o);
   // the bet is named as it was made, with the part of it that counts
   assert.equal(o.head, 'SB bets 203 into 48.4 (419%, 96.6 effective)');
   assert.deepEqual(o.rows.map(r => r.key), ['odds', 'eq', 'mdf']);

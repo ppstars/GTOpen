@@ -5,16 +5,20 @@
 //!
 //! These need a CUDA card:
 //! `cargo test --release --features gpu -p solver --lib leaf3_tests -- --test-threads=1`.
-//! One does not, and holds the others up: `the_test_nets_move_the_values`.
+//! Two do not, and hold the others up: `the_test_nets_move_the_values` and
+//! `the_net_and_the_rate_move_the_values_of_a_tournament_game`.
 //! A refresh on the card is held to the host's in
 //! `a_refresh_on_the_card_matches_the_host_refresh`.
 use super::*;
-use crate::preflop::{
-    equity::EquityTable,
-    leaf3::{constant_net3, OUTPUTS3},
-    leafnet::constant_net,
-    three_way::tests::small,
-    PreflopConfig,
+use crate::{
+    preflop::{
+        equity::EquityTable,
+        leaf3::{constant_net3, OUTPUTS3},
+        leafnet::constant_net,
+        three_way::tests::small,
+        PreflopConfig,
+    },
+    side_game::SideGame,
 };
 
 fn table() -> Arc<EquityTable> {
@@ -38,21 +42,31 @@ fn pattern(scale: f32, tilt: f32) -> Vec<f32> {
 /// prices the check-down (the normal plans); without it the coupled kernels do
 /// (the only way large-game mode prices them).
 fn game(n: usize, blockers: bool, exact: bool) -> PreflopSolver {
+    game_with(n, blockers, exact, None)
+}
+
+fn game_with(n: usize, blockers: bool, exact: bool, side_game: Option<SideGame>) -> PreflopSolver {
     let mut posts = vec![0.0; n];
     posts[n - 2] = 0.5;
     posts[n - 1] = 1.0;
-    let cfg: PreflopConfig = serde_json::from_value(serde_json::json!({
+    let mut cfg: PreflopConfig = serde_json::from_value(serde_json::json!({
         "positions": (0..n).map(|p| format!("P{p}")).collect::<Vec<_>>(), "stack": 30.0,
         "posts": posts, "limp": true, "open_raises": [2.5], "raise_mults": [3.0], "max_raises": 3,
         "add_allin": true, "rake_pct": 5.0, "rake_cap": 2.0, "realization": "leafnet",
         "card_removal": blockers,
     }))
     .unwrap();
+    cfg.side_game = side_game;
     let mut s = PreflopSolver::new(cfg, table()).unwrap();
     if exact {
         s.set_three_way_table(small()).unwrap();
     }
-    // the heads-up net too, held still: both corrections are on at once
+    with_nets(s)
+}
+
+/// The three-player net, and the heads-up net too, held still: both
+/// corrections are on at once.
+fn with_nets(mut s: PreflopSolver) -> PreflopSolver {
     let heads_up: Vec<f32> = (0..2 * NUM_CLASSES)
         .map(|k| 0.03 * (((k * 5) % 7) as f32 - 3.0) / 3.0)
         .collect();
@@ -266,6 +280,128 @@ fn learning_with_the_three_player_net_mirrors_the_cpu() {
             effect > 50.0 * noise.max(1e-4),
             "3-way table {exact}, {plan} plan: the net moves regrets by only {effect}"
         );
+    }
+}
+
+/// A game with a side game reads the three-player net through its own prices:
+/// a pot is worth something else to every seat, and the net's share of the
+/// pot is taken of the pot before rake.
+#[test]
+fn a_side_game_reads_the_net_as_the_cpu_does() {
+    let squid = SideGame::Squid {
+        amount: 3.0,
+        held: vec![0, 2, 0, 0],
+        raised_from: 0,
+        raised_amount: 0.0,
+        pots_left: None,
+    };
+    let sevens = SideGame::SevenDeuce {
+        amount: 5.0,
+        suited: true,
+        everyone: true,
+    };
+    for (blockers, exact, side) in [
+        (true, false, &squid),
+        (false, true, &squid),
+        (true, false, &sevens),
+        (false, true, &sevens),
+    ] {
+        let at = format!("blockers {blockers}, 3-way table {exact}, {side:?}");
+        let mut s = game_with(4, blockers, exact, Some(side.clone()));
+        set_net(&mut s, FIRST);
+        for _ in 0..20 {
+            s.iterate();
+        }
+        s.refresh_leaf_values().unwrap();
+        assert!(s.refresh_leaf3_values().unwrap().priced > 0, "{at}");
+        let mut g = engine(&s, "server");
+        let priced = g.icm.is_some() || g.seven_deuce.is_some();
+        assert!(g.has_leaf3() && priced, "{at}");
+        let (cpu, gpu) = (s.gaps_and_evs(), g.gaps_and_evs().unwrap());
+        assert!(close(&cpu, &gpu), "{at}: cpu {cpu:?} gpu {gpu:?}");
+        let moved = moved_by_the_net(&mut s);
+        assert!(moved > SEEN, "{at}: the net moves values by only {moved}");
+        for _ in 0..10 {
+            g.iterate(&mut s).unwrap();
+        }
+        g.sync_to_cpu(&mut s).unwrap();
+        let (cpu, gpu) = (s.gaps_and_evs(), g.gaps_and_evs().unwrap());
+        assert!(
+            close(&cpu, &gpu),
+            "{at}, after learning: cpu {cpu:?} gpu {gpu:?}"
+        );
+    }
+}
+
+/// (blockers, the rate of three-player flops, net) of the tournament games.
+const PRIZES: [(bool, Option<f64>, (f32, f32)); 3] = [
+    (true, Some(0.1), FIRST),
+    (false, Some(0.1), SECOND),
+    (true, None, SECOND),
+];
+
+/// A tournament game with short stacks while everybody still plays most
+/// hands, so that three-player flops are common, with the net read.
+fn prize_game(blockers: bool, three: Option<f64>, net: (f32, f32)) -> (PreflopSolver, String) {
+    let mut cfg = game(4, blockers, false).cfg.clone();
+    (cfg.stack, cfg.add_allin, cfg.rake_pct, cfg.rake_cap) = (12.0, false, 0.0, 0.0);
+    cfg.icm = serde_json::from_value(serde_json::json!({
+        "payouts": [50.0, 30.0, 20.0], "field": [40.0], "stack_off_3p": three,
+    }))
+    .unwrap();
+    let mut s = with_nets(PreflopSolver::new(cfg, table()).unwrap());
+    set_net(&mut s, net);
+    for _ in 0..3 {
+        s.iterate();
+    }
+    s.refresh_leaf_values().unwrap();
+    let at = format!("blockers {blockers}, rate {three:?}");
+    assert!(s.refresh_leaf3_values().unwrap().priced > 0, "{at}");
+    (s, at)
+}
+
+/// Payouts swap the money a terminal pays before the correction is added, so
+/// the device has to scale it by the swapped amount, as the processor does,
+/// and to weigh the all-in of a three-player flop with the rate of its own.
+#[test]
+fn a_tournament_game_reads_the_net_and_the_rate_as_the_cpu_does() {
+    for (blockers, three, net) in PRIZES {
+        for plan in ["server", "normal"] {
+            let (mut s, at) = prize_game(blockers, three, net);
+            let at = format!("{at}, {plan} plan");
+            let mut g = engine(&s, plan);
+            assert!(g.has_leaf3() && g.icm.is_some(), "{at}");
+            assert_eq!(g.static_cdf.is_some(), plan == "server", "{at}");
+            let (cpu, gpu) = (s.gaps_and_evs(), g.gaps_and_evs().unwrap());
+            assert!(close(&cpu, &gpu), "{at}: cpu {cpu:?} gpu {gpu:?}");
+            for _ in 0..10 {
+                g.iterate(&mut s).unwrap();
+            }
+            g.sync_to_cpu(&mut s).unwrap();
+            let (cpu, gpu) = (s.gaps_and_evs(), g.gaps_and_evs().unwrap());
+            assert!(
+                close(&cpu, &gpu),
+                "{at}, after learning: cpu {cpu:?} gpu {gpu:?}"
+            );
+        }
+    }
+}
+
+/// What the test above leans on, held without a card: in its games the net
+/// and the rate each move a gap or a value by over five times the tolerance.
+#[test]
+fn the_net_and_the_rate_move_the_values_of_a_tournament_game() {
+    for (blockers, three, net) in PRIZES {
+        let (mut s, at) = prize_game(blockers, three, net);
+        let by_net = moved_by_the_net(&mut s);
+        let with = s.gaps_and_evs();
+        let mut icm = s.cfg.icm.clone().unwrap();
+        icm.stack_off_3p = None;
+        s.icm = Some(Arc::new(crate::preflop::icm::IcmTables::build(&s, &icm)));
+        let by_rate = largest(&with, &s.gaps_and_evs());
+        println!("{at}: the net moves {by_net:.4}, the rate {by_rate:.4}");
+        assert!(by_net > SEEN, "{at}: the net moves values by only {by_net}");
+        assert_eq!(by_rate > 5.0 * TOL, three.is_some(), "{at}: {by_rate}");
     }
 }
 

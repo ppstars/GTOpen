@@ -45,6 +45,31 @@ fn payouts(mut cfg: PreflopConfig) -> PreflopConfig {
     cfg
 }
 
+/// `game` with a stand-up game two of the seats still stand in, rake and all.
+fn standing(mut cfg: PreflopConfig) -> PreflopConfig {
+    let seats: Vec<bool> = (0..cfg.positions.len()).map(|p| p != 1).collect();
+    let seats = if seats.len() == 2 {
+        vec![true; 2]
+    } else {
+        seats
+    };
+    cfg.side_game = Some(crate::side_game::SideGame::StandUp {
+        amount: 4.0,
+        standing: seats,
+    });
+    cfg
+}
+
+/// `game` with a prize for winning with 7-2.
+fn sevens(mut cfg: PreflopConfig) -> PreflopConfig {
+    cfg.side_game = Some(crate::side_game::SideGame::SevenDeuce {
+        amount: 4.0,
+        suited: true,
+        everyone: true,
+    });
+    cfg
+}
+
 #[test]
 fn blockers_match_the_cpu() {
     let cases: Vec<(&str, PreflopConfig, bool)> = vec![
@@ -79,6 +104,36 @@ fn blockers_match_the_cpu() {
             payouts(game(4, "leafnet", Some(vec![12.0, 30.0, 6.0, 20.0]))),
             false,
         ),
+        (
+            "heads-up, side game",
+            standing(game(2, "balanced", None)),
+            false,
+        ),
+        (
+            "3 seats learned, side game",
+            standing(game(3, "leafnet", None)),
+            false,
+        ),
+        (
+            "4 seats learned, side pots, side game",
+            standing(game(4, "leafnet", Some(vec![12.0, 30.0, 6.0, 20.0]))),
+            false,
+        ),
+        (
+            "heads-up, seven-deuce",
+            sevens(game(2, "balanced", None)),
+            false,
+        ),
+        (
+            "3 seats learned, seven-deuce",
+            sevens(game(3, "leafnet", None)),
+            false,
+        ),
+        (
+            "4 seats learned, side pots, seven-deuce",
+            sevens(game(4, "leafnet", Some(vec![12.0, 30.0, 6.0, 20.0]))),
+            false,
+        ),
     ];
     let mut shared_runs = 0;
     for (name, cfg, three_way) in cases {
@@ -103,7 +158,7 @@ fn blockers_match_the_cpu() {
         }
         // The shared plan runs 3+ seat games without side pots or the 3-way
         // table; it must agree with the normal plan at the same strategies.
-        // Games with payouts always take the normal plan.
+        // Games with payouts or a side game always take the normal plan.
         let shared = s.n > 2
             && !three_way
             && s.icm.is_none()

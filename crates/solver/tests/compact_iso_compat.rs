@@ -24,6 +24,8 @@ fn make_spot(board: &str, rake_pct: f64, rake_cap: f64) -> Arc<Spot> {
         range_oop: "AA,KK,QQ,AKs,AQs,KQs".to_string(),
         range_ip: "AA,KK,QQ,JJ,AKs,AKo".to_string(),
         tree: TreeConfig {
+            seven_deuce: Default::default(),
+            side_gains: Default::default(),
             starting_pot: 55.0,
             effective_stack: 120.0,
             rake_pct,

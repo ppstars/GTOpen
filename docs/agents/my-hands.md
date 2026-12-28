@@ -5,9 +5,10 @@ Reading files, checking hands, typed-in hands, tournaments, filters, leaks and c
 ## Reading and checking hands
 
 MY HANDS, played hands checked against the solve (tab `hands`; reader
-`web/js/hand_history.js`, arithmetic `web/js/hand_check.js`, words
-`web/js/hand_words.js`, page `web/js/my_hands.js`, server
-`crates/server/src/hands.rs`; `node tools/test_hand_history.mjs`,
+`web/js/hand_history.js` with the sites of `web/js/hand_sites.js`, arithmetic
+`web/js/hand_check.js`, words `web/js/hand_words.js`, page
+`web/js/my_hands.js`, server `crates/server/src/hands.rs`;
+`node tools/test_hand_history.mjs`, `test_hand_sites.mjs`,
 `test_hand_check.mjs`, `test_hand_words.mjs`, `cargo test -p server hands`).
 A hand history file is read IN THE BROWSER into plain hands (amounts in bb,
 seats in preflop order, nobody's name kept) and stored as a session document
@@ -29,7 +30,8 @@ tree's nearest raise, and at each decision of the user it reads the solve's
 mix for the hand class and `POST /api/preflop/action-evs {path}`
 (`PreflopSolver::action_values`: bb per action and class, the seat's best
 reply afterwards against the others' solved play; a fold is minus what the
-seat has in). AFTER THE FLOP, two players only, the page builds one job per
+seat has in). AFTER THE FLOP (two players here; for three see "Three players on
+the flop" below; four and more are not checked) the page builds one job per
 hand (`flopJob`: the two ranges of `/api/preflop/export` at the line's end,
 the real pot and stacks, the report menus with every real bet size put in
 place of the nearest one, real raises as `N.NNx`) and `POST /api/hands/run
@@ -43,7 +45,9 @@ so each refuses to start while the other runs (`claim_report`,
 `hands::run`), and the worker starts the report queue when it ends. Rules:
 a decision's loss is the best SOLVED action's value less the chosen one's
 (solved: the range takes it 5% of the time after the flop, `PLAYED`, 1 in
-1,000 before it, `RARE_STEP`, or it is the one chosen), under 0.05 bb counts
+1,000 before it, `RARE_STEP`, or it is the one chosen, or it is a fold, which
+has no line after it; a check kept by 1.72.4 or older did not count such a fold
+and is graded again when it is read, `regraded`), under 0.05 bb counts
 as nothing (`NOISE_BB`), and so does an action the solve itself takes with
 the user's very cards 5% of the time or more (`MIXED`, `inTheMix`: a solve of
 finite accuracy does not price the two sides of its own mix alike, and
@@ -86,8 +90,55 @@ another program may make room). CHECK THE REST carries the number of hands
 it is for, and beside it how many of them were left out as too big (Pan,
 2026-12-11: "It's unclear to me how many of My Hands I can Check The Rest
 for"). Pan's overnight check once crawled on the processor for hours
-after a driver crash; that is what GPU only is for. Not built yet:
-three players on the flop.
+after a driver crash; that is what GPU only is for.
+
+## Three players on the flop
+
+Matt, 2026-12-28, of a 3-bet pot that three players saw: "Is it feasible to
+include 3 way flop hands when checking My Hands?", and of the options "Yup
+1&2": they join the normal check after the others, and each such hand has a
+button that solves it alone. Page `web/js/hand_three.js` (pure,
+`node tools/test_hand_three.mjs`), server `crates/server/src/hands_three.rs`
+(a module of `hands.rs`; `cargo test -p server hands`), reading a solve
+`crates/solver/src/multiway/played.rs` (`cargo test -p solver --lib
+multiway::played`), server level 50 (`THREE_LEVEL`).
+
+- THE JOB has `three` in place of `spot`: `{spot, menus}` with the three-player
+  spot of `/api/multiway` (ranges from `/api/preflop/export3`) and a ladder of
+  bet menus, the widest first (`THREE_MENUS`, the real sizes put into each). The
+  WORKER picks the menu (`choose`): the widest whose work fits a few minutes
+  and the memory there is, counted with `MwSpot::measure` without building
+  anything. Which one it took is the result's `menu`. A flop too big at the
+  narrowest is "too big for the GPU", as with two.
+- TIME on the RTX 5090: about 0.6 ns a round for every entry the solve goes
+  through (`MwSize::swept`), 40 to 60 rounds. `CARD_WORK` is set for about a
+  minute and a half. It stops at 0.5% of the pot (`TARGET`), and a play the
+  solve hardly makes is solved on for at most 60 rounds (`ASIDE_MOST`; what it
+  earns stood still after 30 to 50). With 4 billion entries, 0.3% and no such
+  limit, small pots with deep stacks took four to eight minutes. Six real hands
+  (28 Dec 2026) then took 37 s to 3 min 40, 114 s on average, and graded the
+  played actions the same. The results are saved after every flop of three.
+- ORDER: flops of three come after all flops of two, in both orders
+  (`solve_order`): they take many times as long, and a stopped check then has
+  the most hands done.
+- THE CHOICE "include 3-way flops" stands beside GPU only (`readOpts().three`,
+  on unless the tick is taken away). The jobs are built and kept either way, so
+  the button CHECK THIS FLOP (`threeButton`, `solveOne`) works without asking
+  the Preflop Lab again. A session checked before this has no such jobs:
+  `addThree` builds them from the game open in the Lab, which has to be the
+  session's own (`isGameOf`), and says so when it is not. `rowsOf` takes the
+  choice as its fourth argument; `waits` marks a hand CHECK THE REST would solve.
+- WHAT IS READ is as with two: the mix, what each action is worth to the user's
+  two cards (their best reply afterwards against the others' solved play), the
+  loss, the equity against BOTH ranges and how often both fold to a bet.
+  `players` on a decision is how many were still in; two-player results have no
+  such field. The accuracy asked for is 0.3% of the pot, but a solve of three has
+  no guarantee that it is an equilibrium: the "?" beside THE SOLVE WITH
+  (`THREE_TIP`) says to trust the big mistakes and not the small ones.
+- NOT BUILT: WHY (it splits a bet against one opponent), which hands a line
+  means, SHARE SOLVES, and four players or more.
+- OPEN IN BROWSE fills the three-player Setup (`browseThree`): one list of
+  sizes a street for all three, no wider than the menu the check used.
 
 ## Live hands, typed in
 
@@ -110,11 +161,14 @@ only) and `live` (the table it was played at), and its summary `typed`. A
 changed hand gets a NEW id in the old one's place, so nothing kept for the
 old hand is read for it. `check('new')` checks only the hands without a
 `pre` and keeps the others' results, unless the Lab has another game open
-now: then it checks everything. `gameFit` compares straddles: a hand with
-one needs a game with the same one, and the other way round. It takes the
-game's own config, never `gameInfo`'s summary: that one has no `posts` and
-no straddle, and up to 1.64.1 CHECK THIS HAND refused every straddle hand
-and every game with a big blind ante. A hand has ONE ante, from each player;
+now: then it checks everything. `rules` in the session's `game` tells the
+games apart, a number made from the config and the player models: as many seats
+and chips has a game with other raise sizes or another rake too. `gameFit`
+compares straddles: a hand with one needs a game with the same one, and the
+other way round. It takes the game's own config, never `gameInfo`'s summary:
+that one has no `posts` and no straddle, and up to 1.64.1 CHECK THIS HAND
+refused every straddle hand and every game with a big blind ante. A hand has
+ONE ante, from each player;
 a game's `bb_ante` is compared as each player's share of it.
 
 ## Tournament hands
@@ -134,7 +188,9 @@ against those still in when the user first acts (10 bb beside 100 and 12 needs
 the same solves: it refused nearly every hand and told good grades from bad
 ones less well. A cash hand keeps its note instead: there the odd stack is the
 exception, in a tournament it is every level. An ante the big blind
-alone paid is `odd`: a hand has no place for it yet. In a
+alone paid is `odd`: a check has no place for it yet. The replay has: where not
+everybody paid the same (a dead blind counts here too), the hand has `antes`, one
+per seat, beside `ante`, the biggest. In a
 game with payouts `handIcm` gives the flop the hand's OWN stacks, for every
 hand and not only a tournament's: the export's are the game's, and the
 server refuses a flop played deeper than `behind`. How many players are left
@@ -147,14 +203,16 @@ parts ("$4.60+$4.60+$0.80", the middle is the starting bounty) or the seat
 lines; `heads` is each seat's bounty in STARTING bounties and needs both the
 seat lines ("(1500 in chips, $6.90 bounty)", PokerStars) and the three parts.
 GGPoker writes no bounties: no `heads`, the game's are used, `gameNotes` says
-so. `bountyMisfit` is asked of EVERY hand in `gameFit`, not in `tourMisfit`:
-a typed or cash hand has no bounties and may not be graded in a game with
-them. With bounties `prizeMisfit` also takes the other player's side (a big
-bounty on the user's head changes who calls them, not their own price). In a
-stage preset a bounty of up to about 2.3 times the average stays within
+so. Betclic has the seat lines, and its start is worked out (site readers,
+below). `bountyMisfit` is asked of EVERY hand in `gameFit`, not in
+`tourMisfit`: a typed or cash hand has no bounties and may not be graded in a
+game with them. With bounties `prizeMisfit` also takes the other player's side
+(a big bounty on the user's head changes who calls them, not their own price).
+In a stage preset a bounty of up to about 2.3 times the average stays within
 `FAR_NEED`. `handIcm` sends the hand's own bounties; the shorter stack's
-`behind` must be `effective_stack` exactly, or an all-in leaves crumbs and
-no bounty is paid.
+`behind` must be `effective_stack`, or an all-in leaves crumbs and no bounty
+is paid: the server takes a difference in the sixth decimal as rounding and
+refuses anything more.
 
 ## The phone
 
@@ -190,7 +248,19 @@ and the worker gives it back when it ends. A program that crashes or is
 killed loses the lock with its process, so there is never a stale lock to
 clear; the file itself stays and holds nothing. The page needs nothing for this: it
 follows that check like any it did not start, and reads the session again
-when it ends (`finish(name, own)`) instead of writing back its own copy.
+when it ends (`finish`) instead of writing back its own copy. The same goes for
+the page's own check: a hand typed in on the phone while the PC checked the
+session was gone when that check ended, up to 1.72.4. `S.doc` and `S.results` are
+of the session SHOWN, not of the one checked: the user may look at another one
+and come back meanwhile. A check that ends with no page open leaves the numbers
+in the list as they were; `select` puts them right. The page also reads the
+session again before a check or a hand's WHY starts: CHECK THE REST on a page that had missed
+a newer check solved the older one's flops, with that game's ranges. The same
+before a typed hand is added, changed or deleted (`sessionNow`) and before the
+endings a dropped file brings are filled in: never write a session back from
+`S.doc`, another page may have added hands since. Dropped files are read one drop
+at a time (`addFiles`), because the next one has to know the hands and the
+session names the one before it took (`node tools/test_hand_run.mjs`).
 Reports and solves are NOT told of each other across programs. The server's
 `seconds` only moves when a flop ends, so until the first one has the page
 counts the time itself.
@@ -213,6 +283,36 @@ words on the buttons (`filtered(true)`), so the box keeps the focus. The
 tiles and In short stay the whole session's; the line gives the count and the
 loss of what is left. Filters go back to empty when another session opens.
 Page only. `.mh-chip` is the replay table's chips: the picks are `.mh-pick`.
+
+## Tag and note
+
+A hand can carry the user's own color TAG and NOTE (issue 226, PR 318;
+`web/js/hand_mark.js` the pure part, `node tools/test_hand_mark.mjs`). The
+place is the user's choice (Matt, 2026-12-26, "more elegantly and cleanly"):
+ONE mark in front of the hand's number (`markHtml`, a dot for a tag, a page for
+a note, in the tag's color; the note in its tooltip), and nothing in THE SPOT,
+so the rows stay slim and in line. A click on it opens a small box with the
+five colors and the note (`openMark`), without opening the hand. A hand with
+no mark shows a faint ring while the pointer is on its row or the hand is
+open; without a pointer that hovers only the open hand has it. The open hand
+shows its note beside the table (`noteHtml`) and nothing when there is none.
+The filter button (`mark`, "Tag") is there once a hand is marked. On a phone
+the mark stands beside the seat. The tags leave out green, yellow and red,
+which are verdicts against the solve.
+
+The marks are NOT in the session's document: the page writes that back whole
+(the end of a check, a typed hand), and a page open since before a phone's
+note would take the note away. They are in `saves/hands/<name>.notes.json` by
+hand id (server level 41, `NOTE_LEVEL`; hands.rs "tags and notes"), changed one
+hand at a time by `POST /api/hands/note {name, id, tag?, note?}` (a part left
+out stays, "" takes it off), and come as `notes` with every
+`/api/hands/get`, so a running check brings another window's marks along
+(`takeMarks`). Each row of the list has its hand's as `row.mark`. A change is
+sent 0.7 s after the last key, or at once when the box or the page closes
+(`keepalive`), and again every 5 s while GTOpen does not answer (`unsaved`).
+The box hangs on `document.body`, so a list drawn again under it leaves the
+typing alone (`placeMark`). A changed typed hand takes its mark along to its
+new id (`saveTyped`); deleting a session deletes the file.
 
 ## Leaks
 
@@ -323,3 +423,69 @@ boards part. One table has small blind = big blind = ante, where the small
 blind may check: `gameFit` does not check a hand whose ante or small blind
 is more than `FAR_BB` from the game's. One export holds every stake the user
 played, so a session is named by the usual one (`usualBb`).
+
+## Sites with a format of their own
+
+SITE READERS (`web/js/hand_sites.js`; `node tools/test_hand_sites.mjs`) for
+Winamax, Betclic (its own program; its files from before December 2024 are
+iPoker's), Ignition / Bovada / Bodog, 888poker, partypoker (the old client's
+text, and the one of today's client and of the histories sent by mail), ACR
+and its network (before and since 2019) and iPoker (XML). What each format
+looks like stands above its reader. `readHistory` stays the one way in: a
+hand's first line says whose it is (`siteOf`), so one file may hold hands of
+several sites, and the PokerStars and CoinPoker hands go the way they always
+went.
+
+A reader only says what happened (`Deal`: the seats, every chip put in, the
+cards, who was paid). `writeOut` goes through that once with the chips counted
+and writes it down as PokerStars-style lines for the players P1, P2 and so on;
+`readHand` reads those, and `readSite` puts the id, the date and the
+tournament back. So the rules of a hand stand in one place, and no name leaves
+the file. The id has the site in front (`winamax-`, `ignition-` for all three
+brands, `888-`, `party-`, `acr-`, `ipoker-`, `betclic-`), since two sites may
+use the same number; the page shows it without (`siteNumber`).
+
+A WRONG NUMBER IS WORSE THAN NO HAND. `writeOut` says "the amounts do not add
+up" when somebody puts in more than they have, a call is not what it had to
+be, the two amounts of a raise disagree, or the winners took something other
+than the pot less the rake; "a move is missing" when a player with chips was
+passed over; "the end of the hand is missing" when two are still in and the
+board is not full. After the first and the last the hand has no `end` either.
+Where a file names no rake (888poker, the old partypoker, some iPoker and
+Ignition hands) up to 10% of a cash pot is let go as rake. The part of a bet
+nobody called is in what the winner collected at some sites (`withBack`), at
+Betclic in some hands, which the pot it names tells apart; `settle` takes it
+out, so `won` never has it. What only the whole file knows (the full blind of
+a table where the big blind is all-in, that a tournament has bounties,
+888poker's cards in Spanish letters) is gathered first (`siteNotes`). A hand
+whose big blind stays unknown is counted as unread.
+
+Ignition's files show everybody's cards: `shown` keeps only those of players
+still in at the showdown. In a knockout tournament of these sites a hand has
+`ko` and no `heads`: none of them writes what a bounty was at the start.
+Betclic is the exception. Its seat lines have every bounty, and at the start
+of its knockouts that is half of the buy-in. A bounty only grows, so there are
+`heads` when the tournament's smallest one in the file is just that, and else
+only `ko` (`betclicNotes`). Its SKO ("Smash Knockout") draws lots for how much
+of a bounty is paid, on average all of it: 'ko', not 'mystery'.
+
+Not seen by the reader: a player whose only line was a fold, when that line
+is missing, looks like one who sits out (partypoker does not say who does).
+Betclic writes of a raise only what it comes to, so a wrong amount in one
+passes when the same player raises again on that street.
+
+They were tried on almost 12,000 real hold'em hands (December 2026). Thin:
+seven hands of ACR's format since 2019, few cash hands of Winamax and
+partypoker, of iPoker's clients since 2019 only Omaha hands and one made-up
+hold'em file, and of Betclic 4,416 hands of Spin & Rush but only 4 of cash
+games and 29 of one knockout, all from Betclic.fr, none with a straddle, a
+blind posted to come in or a board run twice. A user's file that is not read
+right is the best sample there is: ask for it, and keep it out of the repo.
+The files in `tools/fixtures/` are made up and tell the same few hands in
+every format. The test holds each against `hands_twins.txt`, the same in
+PokerStars' words; then it changes each amount and leaves out each move in
+turn, and the hand has to come out odd or unchanged. A new site is a reader in
+`SITES` and such a file. Then hold real samples against what their file names
+say (cash or tournament, stakes, seats): that found a cash hand read as a
+tournament's, because the euro sign stood behind the number, which adding up
+chips could not.

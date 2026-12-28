@@ -1738,6 +1738,7 @@ mod tests {
             rnr_solver.iterate();
         }
         let profile = PostflopStats {
+            fold_to_pot: Default::default(),
             contextual_betting: None,
             cbet: [60.0, 55.0, 50.0],
             fold_to_bet: [60.0, 60.0, 65.0],

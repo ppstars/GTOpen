@@ -22,8 +22,13 @@
 //! side-pot shares the chip-EV game already uses. Who else wins the pots
 //! the seat loses is weighted by the other seats' range-against-range
 //! chances, which do not depend on the seat's own hand: an approximation
-//! that only matters with three or more live seats. Ties count as fractional
-//! wins, as in the chip-EV game.
+//! that only matters with three or more live seats. Because prize equity is
+//! concave in chips (nobody busts in a split pot), half a win and half a loss
+//! undervalues a tie; all-ins between two players therefore get a correction,
+//! `P(split) * (V_split - (V_win + V_lose) / 2)`, with the exact chance of a
+//! split (`TieTable`), whenever the extra value is non-zero (skipped for
+//! winner-take-all payouts without bounties). With three or more players all
+//! in, and in pots with chips behind, ties still count as fractional wins.
 //!
 //! Terminals that see a flop with chips behind are priced as a pot lottery:
 //! the continuation model's share of the pot becomes the chance of winning
@@ -31,13 +36,18 @@
 //! the risk premium on the preflop pot but not on the chips still behind.
 //!
 //! With `IcmConfig.bounties` every outcome also counts the bounties taken in
-//! it and a share, by chips, of the ones left (icm/bounty.rs). Everything
-//! above stays as it is, but for one thing: nobody busts in a split pot, so
-//! half a win is not worth half a bounty. All-ins between two players
-//! therefore get a correction, `P(split) * (V_split - (V_win + V_lose) / 2)`,
-//! with the exact chance of a split (`TieTable`). With three or more
-//! players all in, and in pots that go all in after the flop, splits still
-//! count as fractional wins.
+//! it and a share, by chips, of the ones left (icm/bounty.rs), and the same
+//! two-player all-in split-pot correction accounts for the bounties nobody
+//! wins in a tie.
+//!
+//! A cash game with a side game (`PreflopConfig.side_game`) is priced here
+//! too (`IcmTables::build_side`): an outcome is then worth each seat's chips,
+//! net of rake, plus what the side game pays it when a given seat wins the
+//! pot (with side pots, the main pot). The same weights apply, so the chip
+//! value of every hand is that of the game without the side game, and the
+//! continuation model's share of a flop pot is also the chance of winning
+//! it. A split pot pays nobody, which all-ins between two players take apart
+//! as they do for bounties.
 
 use std::collections::HashMap;
 
@@ -46,10 +56,13 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     equity::{TieTable, NUM_CLASSES},
-    removal, PNode, PreflopConfig, PreflopSolver, KIND_FOLD_WIN, KIND_POT_SHARE,
+    reach_mass, removal, PNode, PreflopConfig, PreflopSolver, KIND_FOLD_WIN, KIND_POT_SHARE,
 };
 pub use crate::icm::bounty::Bounties;
-use crate::icm::{icm_after_hand, malmuth_harville_groups, state_count, Group};
+use crate::{
+    icm::{icm_after_hand, malmuth_harville_groups, state_count, Group},
+    side_game::Gains,
+};
 
 /// Tournament payout settings for an ICM game.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,6 +87,11 @@ pub struct IcmConfig {
     /// bubble charts' ICM shifts (BB folds vs a button open) in a sweep.
     #[serde(default = "default_stack_off")]
     pub stack_off: f64,
+    /// The same rate for a flop that three or more players see with chips
+    /// behind. All of them going all-in is rarer than two of them doing it.
+    /// Without it (every game from before it) they count at `stack_off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_off_3p: Option<f64>,
     /// Bounties of a knockout tournament, in the payouts' unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounties: Option<Bounties>,
@@ -102,7 +120,7 @@ impl IcmConfig {
             .chain(self.field_groups.iter().map(|g| (g.stack, g.count)));
         for (stack, count) in all {
             match out.iter_mut().find(|g| g.stack == stack) {
-                Some(g) => g.count += count,
+                Some(g) => g.count = g.count.saturating_add(count),
                 None => out.push(Group { stack, count }),
             }
         }
@@ -112,7 +130,9 @@ impl IcmConfig {
 
     /// Players still in the tournament: the table plus every field player.
     pub fn players(&self, table: usize) -> usize {
-        table + self.groups().iter().map(|g| g.count).sum::<usize>()
+        self.groups()
+            .iter()
+            .fold(table, |acc, g| acc.saturating_add(g.count))
     }
 
     pub(super) fn validate(&self, cfg: &PreflopConfig, n: usize) -> Result<(), String> {
@@ -130,24 +150,54 @@ impl IcmConfig {
         {
             return Err("ICM field stacks must be positive bb amounts".into());
         }
-        let players = self.players(n);
-        if self.payouts.iter().take(players).sum::<f64>() <= 0.0 {
-            return Err("ICM payouts must pay something to the players still in".into());
+        let mut players = n
+            .checked_add(self.field.len())
+            .ok_or_else(|| "this ICM field has too many players".to_string())?;
+        for g in &self.field_groups {
+            players = players
+                .checked_add(g.count)
+                .ok_or_else(|| "this ICM field has too many players".to_string())?;
         }
-        if state_count(n, &self.groups(), self.payouts.len()).is_none() {
+        let groups = self.groups();
+        let chips: f64 = (0..n)
+            .map(|i| cfg.stack_of(i) + cfg.ante_of(i))
+            .sum::<f64>()
+            + groups.iter().map(|g| g.stack * g.count as f64).sum::<f64>();
+        if !chips.is_finite() || chips <= 0.0 {
+            return Err("ICM total chips must be positive and finite".into());
+        }
+        let prizes: f64 = self.payouts.iter().take(players).sum();
+        if !prizes.is_finite() || prizes <= 0.0 {
+            return Err(
+                "ICM payouts must pay a finite positive amount to the players still in".into(),
+            );
+        }
+        if state_count(n, &groups, self.payouts.len()).is_none() {
             return Err(format!(
                 "this ICM field is too large to price exactly: give the players at other tables fewer distinct stacks ({} distinct now)",
-                self.groups().len()
+                groups.len()
             ));
         }
-        if !self.stack_off.is_finite() || self.stack_off < 0.0 {
-            return Err("ICM stack_off must be 0 or more".into());
+        for (name, rate) in [
+            ("stack_off", Some(self.stack_off)),
+            ("stack_off_3p", self.stack_off_3p),
+        ] {
+            if rate.is_some_and(|k| !k.is_finite() || k < 0.0) {
+                return Err(format!("ICM {name} must be 0 or more"));
+            }
         }
         if cfg.rake_pct != 0.0 {
             return Err("ICM games have no rake: set rake_pct to 0".into());
         }
-        if let Some(b) = &self.bounties {
-            b.validate(n)?;
+        let pool = match &self.bounties {
+            Some(b) => {
+                b.validate(n)?;
+                b.pool()
+            }
+            None => 0.0,
+        };
+        if !(prizes + pool).is_finite() {
+            return Err("ICM payouts and bounties must have a finite total".into());
         }
         Ok(())
     }
@@ -161,9 +211,13 @@ struct Term {
     outcomes: Vec<(Vec<u8>, Vec<f32>)>,
     /// Flop pots with chips behind: the all-in the hand can turn into.
     stack_off: Option<StackOff>,
-    /// All-ins between two players in a game with bounties: what a split pot
+    /// All-ins between two players with a non-zero split-pot correction
+    /// (non-linear ICM payouts, bounties, or a side game): what a split pot
     /// is worth to each seat beyond half a win and half a loss.
     split: Option<Vec<f32>>,
+    /// Bit `p` is set iff at least one `icm_v` evaluation for seat `p` has
+    /// two or more structurally compatible outcomes with distinct `value[p]`.
+    needs_odds: u16,
 }
 
 /// The all-in a flop pot turns into with chance `weight`: every live seat
@@ -186,6 +240,8 @@ pub(crate) struct IcmTables {
     /// Node index -> term index (u32::MAX for action nodes).
     index: Vec<u32>,
     terms: Vec<Term>,
+    /// Whether some all-in takes split pots apart (`Term::split`).
+    splits: bool,
     /// Big blinds per unit of prize: total chips over total prizes, bounties
     /// included.
     pub scale: f64,
@@ -271,6 +327,18 @@ fn pots_of(nd: &PNode) -> Vec<(f64, u32)> {
     }
 }
 
+/// Symmetrized heads-up equity by opponent class: `[j * 169 + h]` is class h
+/// against class j.
+fn pair_equities(s: &PreflopSolver) -> Vec<f32> {
+    let mut bal = vec![0f32; NUM_CLASSES * NUM_CLASSES];
+    for j in 0..NUM_CLASSES {
+        for h in 0..NUM_CLASSES {
+            bal[j * NUM_CLASSES + h] = s.balanced_raw_equity(h, j);
+        }
+    }
+    bal
+}
+
 /// Every consistent assignment of a winner to each pot: the winner of a pot
 /// also wins every later (smaller) pot it is eligible for.
 fn enumerate(pots: &[(f64, u32)], k: usize, cur: &mut Vec<u8>, out: &mut Vec<Vec<u8>>) {
@@ -296,6 +364,17 @@ fn enumerate(pots: &[(f64, u32)], k: usize, cur: &mut Vec<u8>, out: &mut Vec<Vec
     }
 }
 
+/// True when Malmuth–Harville prize equity is affine in chips for every chip
+/// distribution among `players` remaining players (winner-take-all, heads-up,
+/// or any structure where places 2..=`players` all pay the same amount).
+fn payouts_affine(payouts: &[f64], players: usize) -> bool {
+    if players <= 1 {
+        return true;
+    }
+    let tail = payouts.get(1).copied().unwrap_or(0.0);
+    (2..players).all(|k| payouts.get(k).copied().unwrap_or(0.0) == tail)
+}
+
 impl IcmTables {
     pub(super) fn build(s: &PreflopSolver, icm: &IcmConfig) -> IcmTables {
         let n = s.n;
@@ -304,6 +383,7 @@ impl IcmTables {
             .collect();
         let groups = icm.groups();
         let players = icm.players(n);
+        let maybe_splits = icm.bounties.is_some() || !payouts_affine(&icm.payouts, players);
         let prizes: f64 = icm.payouts.iter().take(players).sum();
         let chips = start.iter().sum::<f64>()
             + groups.iter().map(|g| g.stack * g.count as f64).sum::<f64>();
@@ -348,14 +428,21 @@ impl IcmTables {
                 .collect();
             behind.sort_by(|a, b| b.partial_cmp(a).unwrap());
             let cover = behind.get(1).copied().unwrap_or(0.0);
-            let all_in = nd.kind == KIND_POT_SHARE && behind.len() == 2 && cover <= 1e-9;
-            let split = (icm.bounties.is_some() && all_in).then(|| {
+            // Its own rate only where three can still go all in: when somebody
+            // is all in already and two called, those two play on as two do.
+            let rate = match icm.stack_off_3p {
+                Some(k) if behind.get(2).is_some_and(|&left| left > 1e-9) => k,
+                _ => icm.stack_off,
+            };
+            let all_in =
+                maybe_splits && nd.kind == KIND_POT_SHARE && behind.len() == 2 && cover <= 1e-9;
+            let split = all_in.then(|| {
                 let shared: Vec<u32> = pots.iter().map(|&(_, mask)| mask).collect();
                 endings.end(&pots, &nd.invested, &shared)
             });
             if nd.kind == KIND_POT_SHARE
                 && nd.side_pots.is_empty()
-                && icm.stack_off > 0.0
+                && rate > 0.0
                 && cover > 1e-9
                 && nd.pot > 0.0
             {
@@ -384,7 +471,7 @@ impl IcmTables {
                     .collect();
                 let (a_winners, a_ids) = endings.outcomes(&a_pots, &paid);
                 stack_off = Some(StackOff {
-                    weight: icm.stack_off / (icm.stack_off + cover / nd.pot),
+                    weight: rate / (rate + cover / nd.pot),
                     pot: nd.pot,
                     pots: a_pots,
                     outcomes: a_winners.into_iter().map(|w| (w, Vec::new())).collect(),
@@ -399,6 +486,7 @@ impl IcmTables {
                 outcomes: winners.into_iter().map(|w| (w, Vec::new())).collect(),
                 stack_off,
                 split: None,
+                needs_odds: 0,
             });
             refs.push(term_refs);
             stack_off_refs.push(off_refs);
@@ -424,24 +512,102 @@ impl IcmTables {
                 }
             }
             if let (Some(split), [a, b]) = (&split_refs[t], &refs[t][..]) {
-                let extra = |i| change(split, i) - 0.5 * (change(a, i) + change(b, i));
-                term.split = Some((0..n).map(|i| extra(i) as f32).collect());
+                let extra: Vec<f64> = (0..n)
+                    .map(|i| change(split, i) - 0.5 * (change(a, i) + change(b, i)))
+                    .collect();
+                let pot: f64 = term.pots.iter().map(|(amt, _)| *amt).sum();
+                let tol = (1e-9 * pot).max(1e-12 * chips);
+                if extra.iter().any(|x| x.abs() > tol) {
+                    term.split = Some(extra.into_iter().map(|x| x as f32).collect());
+                }
             }
+            term.needs_odds = term_needs_odds(term, n);
         }
-        let mut bal = vec![0f32; NUM_CLASSES * NUM_CLASSES];
-        for j in 0..NUM_CLASSES {
-            for h in 0..NUM_CLASSES {
-                bal[j * NUM_CLASSES + h] = s.balanced_raw_equity(h, j);
-            }
-        }
+        let splits = terms.iter().any(|t| t.split.is_some());
         IcmTables {
             index,
+            splits,
             terms,
             scale,
             start_equity,
             groups,
             group_equity,
-            bal,
+            bal: pair_equities(s),
+        }
+    }
+
+    /// The same tables for a cash game with a side game: chips net of rake,
+    /// and `gains[w]` when seat w wins the main pot.
+    pub(super) fn build_side(s: &PreflopSolver, gains: &Gains) -> IcmTables {
+        let n = s.n;
+        let mut index = vec![u32::MAX; s.nodes.len()];
+        let mut terms = Vec::new();
+        for (node, nd) in s.nodes.iter().enumerate() {
+            if nd.kind != KIND_FOLD_WIN && nd.kind != KIND_POT_SHARE {
+                continue;
+            }
+            let rake = if nd.kind == KIND_FOLD_WIN {
+                s.fold_win_rake(nd)
+            } else {
+                s.rake_of(nd.pot)
+            };
+            // rake comes off the whole pot once, shared by the size of each pot
+            let kept = if nd.pot > 0.0 {
+                (nd.pot - rake) / nd.pot
+            } else {
+                0.0
+            };
+            let pots = pots_of(nd);
+            let mut winners = Vec::new();
+            enumerate(&pots, 0, &mut Vec::new(), &mut winners);
+            let outcomes: Vec<(Vec<u8>, Vec<f32>)> = winners
+                .into_iter()
+                .map(|w| {
+                    let mut money: Vec<f64> = nd.invested.iter().map(|x| -x).collect();
+                    for (&(amount, _), &q) in pots.iter().zip(&w) {
+                        money[q as usize] += amount * kept;
+                    }
+                    for (m, g) in money.iter_mut().zip(&gains[w[0] as usize]) {
+                        *m += g;
+                    }
+                    let money = money.into_iter().map(|x| x as f32).collect();
+                    (w, money)
+                })
+                .collect();
+            let live: Vec<usize> = (0..n).filter(|&q| nd.live & (1 << q) != 0).collect();
+            let split = match live[..] {
+                [a, b] if nd.kind == KIND_POT_SHARE => {
+                    let left = |q: usize| s.cfg.left(q, nd.invested[q]);
+                    // half a win and half a loss are the chips of a split pot already
+                    (left(a).min(left(b)) <= 1e-9).then(|| {
+                        (0..n)
+                            .map(|i| (-0.5 * (gains[a][i] + gains[b][i])) as f32)
+                            .collect()
+                    })
+                }
+                _ => None,
+            };
+            index[node] = terms.len() as u32;
+            let mut term = Term {
+                pots,
+                outcomes,
+                stack_off: None,
+                split,
+                needs_odds: 0,
+            };
+            term.needs_odds = term_needs_odds(&term, n);
+            terms.push(term);
+        }
+        let splits = terms.iter().any(|t| t.split.is_some());
+        IcmTables {
+            index,
+            splits,
+            terms,
+            scale: 1.0,
+            start_equity: Vec::new(),
+            groups: Vec::new(),
+            group_equity: Vec::new(),
+            bal: pair_equities(s),
         }
     }
 
@@ -469,7 +635,11 @@ impl IcmTables {
                 return None;
             }
             let nd = &s.nodes[node];
-            if s.cfg.has_bounties() {
+            // the chip kernels add the learned part of a flop on the pot before rake
+            let kept = nd.pot - s.rake_of(nd.pot);
+            f.gross
+                .push(if kept > 0.0 { nd.pot / kept } else { 1.0 } as f32);
+            if self.splits {
                 if term.split.is_some() {
                     f.split_terms.push(f.nodes.len() as u32);
                 }
@@ -514,9 +684,16 @@ impl IcmTables {
                 f.values.extend_from_slice(value);
             }
             f.out_start.push(f.winners.len() as u32);
+            f.needs_odds.push(term.needs_odds as u32);
         }
         f.bal = self.bal.clone();
         Some(f)
+    }
+
+    /// Whether all-ins between two players take split pots apart.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn has_splits(&self) -> bool {
+        self.splits
     }
 
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
@@ -524,7 +701,7 @@ impl IcmTables {
         self.terms.len()
     }
 
-    fn outcomes(&self) -> usize {
+    pub(crate) fn outcomes(&self) -> usize {
         self.terms
             .iter()
             .map(|t| t.outcomes.len() + t.stack_off.as_ref().map_or(0, |a| a.outcomes.len()))
@@ -548,6 +725,8 @@ pub(crate) struct IcmFlat {
     pub winners: Vec<u32>,
     pub values: Vec<f32>,
     pub bal: Vec<f32>,
+    /// The pot before rake over the pot after it (1 without rake).
+    pub gross: Vec<f32>,
     /// The stack-off all-in of each flop pot (empty ranges elsewhere): its
     /// chance, the flop pot, each seat's added chips and eligible pots
     /// (`[t * n + q]`), and its pots and outcomes laid out as above.
@@ -560,11 +739,14 @@ pub(crate) struct IcmFlat {
     pub a_out_start: Vec<u32>,
     pub a_winners: Vec<u32>,
     pub a_values: Vec<f32>,
-    /// With bounties: what a split pot is worth to each seat beyond half a
-    /// win and half a loss (`[t * n + q]`, zeros where nothing splits), and
-    /// the terminals t that have one. Empty without bounties.
+    /// When split-pot corrections are active (non-linear ICM payouts,
+    /// bounties, or a side game): what a split pot is worth to each seat
+    /// beyond half a win and half a loss (`[t * n + q]`, zeros where nothing
+    /// splits), and the terminals t that have one. Empty otherwise.
     pub split: Vec<f32>,
     pub split_terms: Vec<u32>,
+    /// Per-terminal seat bitmask (`Term::needs_odds`).
+    pub needs_odds: Vec<u32>,
 }
 
 /// What an ICM game's values mean, for API readers.
@@ -588,8 +770,8 @@ pub struct IcmSummary {
 impl PreflopSolver {
     /// Present when the game pays ICM prizes rather than chips.
     pub fn icm_summary(&self) -> Option<IcmSummary> {
+        let bounties = self.cfg.icm.as_ref()?.bounties.as_ref();
         let t = self.icm.as_ref()?;
-        let bounties = self.cfg.icm.as_ref().and_then(|c| c.bounties.as_ref());
         Some(IcmSummary {
             bb_per_prize: t.scale,
             seat_equity: t.start_equity.clone(),
@@ -607,63 +789,150 @@ impl PreflopSolver {
     }
 }
 
+/// Reusable per-thread scratch for `icm_terminal_value` (non-reentrant leaf
+/// function) so calls pay neither heap allocations nor ~9 KB stack zeroing.
+const MAX_ODDS_CACHE: usize = 32;
+
+struct IcmScratch {
+    dists: [[f32; NUM_CLASSES]; 9],
+    odds_sets: [u32; MAX_ODDS_CACHE],
+    odds_vals: [[f64; 9]; MAX_ODDS_CACHE],
+    pairs: [f64; 81],
+}
+
+thread_local! {
+    static ICM_SCRATCH: std::cell::RefCell<IcmScratch> = const {
+        std::cell::RefCell::new(IcmScratch {
+            dists: [[0.0; NUM_CLASSES]; 9],
+            odds_sets: [0; MAX_ODDS_CACHE],
+            odds_vals: [[0.0; 9]; MAX_ODDS_CACHE],
+            pairs: [0.0; 81],
+        })
+    };
+}
+
+/// Lazy normalized reach distributions per seat (at most 9 seats), backed by
+/// thread-local scratch so unused seats pay zero memset cost.
+struct LazyDists<'a> {
+    live: u32,
+    reaches: &'a [Vec<f32>],
+    buf: &'a mut [[f32; NUM_CLASSES]; 9],
+    done: u16,
+    valid: u16,
+}
+
+impl<'a> LazyDists<'a> {
+    fn new(live: u32, reaches: &'a [Vec<f32>], buf: &'a mut [[f32; NUM_CLASSES]; 9]) -> Self {
+        Self {
+            live,
+            reaches,
+            buf,
+            done: 0,
+            valid: 0,
+        }
+    }
+
+    fn ensure(&mut self, q: usize) -> bool {
+        let bit = 1u16 << q;
+        if self.done & bit == 0 {
+            self.done |= bit;
+            if self.live & (1u32 << q) != 0 {
+                let s = reach_mass(&self.reaches[q]);
+                if s > 0.0 {
+                    for (d, &r) in self.buf[q].iter_mut().zip(&self.reaches[q]) {
+                        *d = r / s;
+                    }
+                    self.valid |= bit;
+                }
+            }
+        }
+        self.valid & bit != 0
+    }
+}
+
 impl PreflopSolver {
     /// Chance that a hand from range `a` beats one from range `b` (both
     /// normalized), ties split, from the symmetrized pairwise table.
+    /// Exploits `bal[j * 169 + h] + bal[h * 169 + j] == 1.0` to iterate rows
+    /// over whichever range has fewer nonzero classes.
     fn icm_pair_odds(tables: &IcmTables, a: &[f32], b: &[f32]) -> f64 {
-        let mut total = 0f32;
-        for j in 0..NUM_CLASSES {
-            let db = b[j];
-            if db == 0.0 {
-                continue;
-            }
-            total += db * dot(&tables.bal[j * NUM_CLASSES..(j + 1) * NUM_CLASSES], a);
+        let nnz_a = a.iter().filter(|&&x| x != 0.0).count();
+        let nnz_b = b.iter().filter(|&&x| x != 0.0).count();
+        if nnz_a == 0 || nnz_b == 0 {
+            return 0.0;
         }
-        total as f64
+        let sum = |x: &[f32], y: &[f32]| -> f64 {
+            let mut total = 0f32;
+            for (j, &dy) in y.iter().enumerate() {
+                if dy == 0.0 {
+                    continue;
+                }
+                total += dy * dot(&tables.bal[j * NUM_CLASSES..(j + 1) * NUM_CLASSES], x);
+            }
+            total as f64
+        };
+        if nnz_a < nnz_b {
+            (1.0 - sum(b, a)).clamp(0.0, 1.0)
+        } else {
+            sum(a, b)
+        }
     }
 
     /// Range-against-range chance of each seat in `set` holding the best
     /// hand among `set`: the product of its heads-up chances against each
     /// other seat, normalized to sum to one. `pairs[w * 9 + x]` caches the
-    /// heads-up chances (negative until computed).
+    /// heads-up chances, guarded by the `pairs_valid` bitmask.
     fn icm_range_odds(
         &self,
         tables: &IcmTables,
-        dists: &[Option<Vec<f32>>],
+        dists: &mut LazyDists<'_>,
         set: u32,
         pairs: &mut [f64; 81],
-    ) -> Vec<f64> {
-        let mut out = vec![0.0; self.n];
-        let seats: Vec<usize> = (0..self.n).filter(|&q| set & (1 << q) != 0).collect();
-        if let [only] = seats[..] {
-            out[only] = 1.0;
+        pairs_valid: &mut u128,
+    ) -> [f64; 9] {
+        let mut out = [0.0f64; 9];
+        let count = set.count_ones();
+        if count == 1 {
+            out[set.trailing_zeros() as usize] = 1.0;
             return out;
         }
-        for &w in &seats {
+        for w in 0..self.n {
+            if set & (1 << w) == 0 {
+                continue;
+            }
             let mut v = 1f64;
-            for &x in &seats {
-                if x == w {
+            for x in 0..self.n {
+                if x == w || set & (1 << x) == 0 {
                     continue;
                 }
-                if pairs[w * 9 + x] < 0.0 {
-                    let r = match (&dists[w], &dists[x]) {
-                        (Some(a), Some(b)) => Self::icm_pair_odds(tables, a, b),
-                        _ => 0.5,
+                let wx = w * 9 + x;
+                let bit = 1u128 << wx;
+                if *pairs_valid & bit == 0 {
+                    let r = if dists.ensure(w) && dists.ensure(x) {
+                        Self::icm_pair_odds(tables, &dists.buf[w], &dists.buf[x])
+                    } else {
+                        0.5
                     };
-                    pairs[w * 9 + x] = r;
-                    pairs[x * 9 + w] = 1.0 - r;
+                    let xw = x * 9 + w;
+                    pairs[wx] = r;
+                    pairs[xw] = 1.0 - r;
+                    *pairs_valid |= bit | (1u128 << xw);
                 }
-                v *= pairs[w * 9 + x];
+                v *= pairs[wx];
             }
             out[w] = v;
         }
-        let total: f64 = out.iter().sum();
+        let total: f64 = out[..self.n].iter().sum();
         if total > 0.0 {
-            out.iter_mut().for_each(|x| *x /= total);
-        } else {
-            let k = seats.len() as f64;
-            for &w in &seats {
-                out[w] = 1.0 / k;
+            for x in &mut out[..self.n] {
+                *x /= total;
+            }
+        } else if count > 0 {
+            let inv = 1.0 / count as f64;
+            for (w, slot) in out.iter_mut().enumerate().take(self.n) {
+                if set & (1 << w) != 0 {
+                    *slot = inv;
+                }
             }
         }
         out
@@ -692,110 +961,164 @@ impl PreflopSolver {
             }
             return;
         }
-        let dists: Vec<Option<Vec<f32>>> = (0..self.n)
-            .map(|q| {
-                if nd.live & (1 << q) == 0 {
-                    return None;
+        ICM_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let IcmScratch {
+                dists: dist_buf,
+                odds_sets,
+                odds_vals,
+                pairs,
+            } = &mut *scratch;
+            let mut dists = LazyDists::new(nd.live, reaches, dist_buf);
+            let pots = &term.pots;
+            let me = 1u32 << p;
+            let j = pots.iter().take_while(|(_, mask)| mask & me != 0).count();
+
+            // V[t]: average prize change given the traverser first wins pot t
+            // (t = j: wins nothing), over how the other pots fall.
+            let use_odds = (term.needs_odds & (1u16 << p)) != 0;
+            let mut v_t = [0f64; 10];
+            let (mut base, c) = {
+                let mut odds_len = 0usize;
+                let mut pairs_valid = 0u128;
+                let mut odds_of = |set: u32| -> [f64; 9] {
+                    if let Some(i) = odds_sets[..odds_len].iter().position(|&s| s == set) {
+                        return odds_vals[i];
+                    }
+                    let v = self.icm_range_odds(tables, &mut dists, set, pairs, &mut pairs_valid);
+                    if odds_len < MAX_ODDS_CACHE {
+                        odds_sets[odds_len] = set;
+                        odds_vals[odds_len] = v;
+                        odds_len += 1;
+                    }
+                    v
+                };
+                for (t, slot) in v_t.iter_mut().enumerate().take(j + 1) {
+                    *slot = icm_v(pots, &term.outcomes, p, t, j, use_odds, &mut odds_of);
                 }
-                let s: f32 = reaches[q].iter().sum();
-                (s > 0.0).then(|| reaches[q].iter().map(|&x| x / s).collect())
-            })
-            .collect();
-        let pots = &term.pots;
-        let j = pots
-            .iter()
-            .take_while(|(_, mask)| mask & (1 << p) != 0)
-            .count();
+                // A flop pot that may end all-in: blend in the all-in's values.
+                let (mut base, mut c) = if j == 0 {
+                    (v_t[0], 0.0)
+                } else {
+                    (v_t[1], v_t[0] - v_t[1])
+                };
+                if let Some(a) = &term.stack_off {
+                    let ja = a.pots.iter().take_while(|(_, mask)| mask & me != 0).count();
+                    let w = a.weight;
+                    if ja == 0 {
+                        base = (1.0 - w) * base
+                            + w * icm_v(&a.pots, &a.outcomes, p, 0, 0, use_odds, &mut odds_of);
+                    } else {
+                        let win = icm_v(&a.pots, &a.outcomes, p, 0, ja, use_odds, &mut odds_of);
+                        let lose = icm_v(&a.pots, &a.outcomes, p, ja, ja, use_odds, &mut odds_of);
+                        base =
+                            (1.0 - w) * base + w * (lose + a.commit[p] / a.wins[p] * (win - lose));
+                        c = (1.0 - w) * c + w * a.pot / a.wins[p] * (win - lose);
+                    }
+                }
+                (base, c)
+            };
 
-        // V[t]: average prize change given the traverser first wins pot t
-        // (t = j: wins nothing), over how the other pots fall.
-        let mut odds: Vec<(u32, Vec<f64>)> = Vec::new();
-        let mut pairs = [-1f64; 81];
-        let mut odds_of = |set: u32| -> Vec<f64> {
-            if let Some((_, v)) = odds.iter().find(|(s, _)| *s == set) {
-                return v.clone();
+            if j == 0 {
+                // a folded seat: the other two's split counts range against range
+                if let Some(split) = &term.split {
+                    let extra = split[p] as f64;
+                    if extra != 0.0 {
+                        base += Self::icm_split_odds(self.n, &mut dists) * extra;
+                    }
+                }
+                for (x, prob) in out.iter_mut().zip(prob) {
+                    *x = (prob * base) as f32;
+                }
+                return;
             }
-            let v = self.icm_range_odds(tables, &dists, set, &mut pairs);
-            odds.push((set, v.clone()));
-            v
-        };
-        let me = 1u32 << p;
-        let v_t: Vec<f64> = (0..=j)
-            .map(|t| icm_v(pots, &term.outcomes, p, t, j, &mut odds_of))
-            .collect();
-        // A flop pot that may end all-in: blend in the all-in's values.
-        let (mut base, mut c) = if j == 0 {
-            (v_t[0], 0.0)
-        } else {
-            (v_t[1], v_t[0] - v_t[1])
-        };
-        if let Some(a) = &term.stack_off {
-            let ja = a.pots.iter().take_while(|(_, mask)| mask & me != 0).count();
-            let w = a.weight;
-            if ja == 0 {
-                base = (1.0 - w) * base + w * icm_v(&a.pots, &a.outcomes, p, 0, 0, &mut odds_of);
-            } else {
-                let win = icm_v(&a.pots, &a.outcomes, p, 0, ja, &mut odds_of);
-                let lose = icm_v(&a.pots, &a.outcomes, p, ja, ja, &mut odds_of);
-                base = (1.0 - w) * base + w * (lose + a.commit[p] / a.wins[p] * (win - lose));
-                c = (1.0 - w) * c + w * a.pot / a.wins[p] * (win - lose);
+            // The value is linear in b[t][h], the chance class h holds the best
+            // hand among pot t's seats: V[j] + sum over t < j of b[t] (V[t] - V[t+1]).
+            // The GPU prices it with the chip-EV kernels by swapping the pot
+            // amounts for those coefficients, so the two must stay identical.
+            if nd.side_pots.is_empty() {
+                // One pot: b is the chip-EV share, which carries the game's
+                // showdown or continuation model (the pot lottery at flop leaves).
+                // What the winner takes in chips: the pot, net of rake in a cash game.
+                let kept = nd.pot - self.rake_of(nd.pot);
+                if kept > 0.0 {
+                    let mut chip = [0f32; NUM_CLASSES];
+                    self.chip_terminal_value(node, p, reaches, &mut chip);
+                    let inv = nd.invested[p];
+                    let c = c.max(0.0);
+                    for h in 0..NUM_CLASSES {
+                        out[h] =
+                            (prob[h] * base + (chip[h] as f64 + prob[h] * inv) * c / kept) as f32;
+                    }
+                } else {
+                    for (x, pr) in out.iter_mut().zip(prob) {
+                        *x = (pr * base) as f32;
+                    }
+                }
+                self.icm_add_split(term, p, nd.live, reaches, prob, out);
+                return;
             }
-        }
-
-        if j == 0 {
-            // a folded seat: the other two's split counts range against range
-            if let Some(split) = &term.split {
-                base += Self::icm_split_odds(&dists) * split[p] as f64;
+            let mut value = [v_t[j]; NUM_CLASSES];
+            for (t, &(_, mask)) in pots[..j].iter().enumerate() {
+                let mut opp_seats = [0usize; 9];
+                let mut n_opp = 0usize;
+                for q in 0..self.n {
+                    if q != p && mask & (1 << q) != 0 && dists.ensure(q) {
+                        opp_seats[n_opp] = q;
+                        n_opp += 1;
+                    }
+                }
+                let mut opponents: [&[f32]; 9] = [&[]; 9];
+                for (dst, &q) in opponents[..n_opp].iter_mut().zip(&opp_seats[..n_opp]) {
+                    *dst = &dists.buf[q];
+                }
+                let b = self.showdown_shares(&opponents[..n_opp]);
+                let c = v_t[t] - v_t[t + 1];
+                for h in 0..NUM_CLASSES {
+                    value[h] += b[h] * c;
+                }
             }
-            for (x, prob) in out.iter_mut().zip(prob) {
-                *x = (prob * base) as f32;
-            }
-            return;
-        }
-        // The value is linear in b[t][h], the chance class h holds the best
-        // hand among pot t's seats: V[j] + sum over t < j of b[t] (V[t] - V[t+1]).
-        // The GPU prices it with the chip-EV kernels by swapping the pot
-        // amounts for those coefficients, so the two must stay identical.
-        if nd.side_pots.is_empty() {
-            // One pot: b is the chip-EV share, which carries the game's
-            // showdown or continuation model (the pot lottery at flop leaves).
-            let mut chip = vec![0f32; NUM_CLASSES];
-            self.chip_terminal_value(node, p, reaches, &mut chip);
-            let inv = nd.invested[p];
-            let c = c.max(0.0);
             for h in 0..NUM_CLASSES {
-                out[h] = (prob[h] * base + (chip[h] as f64 + prob[h] * inv) * c / nd.pot) as f32;
+                out[h] = (prob[h] * value[h]) as f32;
             }
             self.icm_add_split(term, p, nd.live, reaches, prob, out);
-            return;
-        }
-        let mut value = vec![v_t[j]; NUM_CLASSES];
-        for (t, &(_, mask)) in pots[..j].iter().enumerate() {
-            let opponents: Vec<Vec<f32>> = (0..self.n)
-                .filter(|&q| q != p && mask & (1 << q) != 0)
-                .filter_map(|q| dists[q].clone())
-                .collect();
-            let b = self.showdown_shares(&opponents);
-            let c = v_t[t] - v_t[t + 1];
-            for h in 0..NUM_CLASSES {
-                value[h] += b[h] * c;
-            }
-        }
-        for h in 0..NUM_CLASSES {
-            out[h] = (prob[h] * value[h]) as f32;
-        }
-        self.icm_add_split(term, p, nd.live, reaches, prob, out);
+        });
     }
 
     /// Chance that the two players still in split the pot, range against
     /// range (0 when either has no hand left).
-    fn icm_split_odds(dists: &[Option<Vec<f32>>]) -> f64 {
-        let live: Vec<&Vec<f32>> = dists.iter().flatten().collect();
-        let [a, b] = live[..] else { return 0.0 };
+    fn icm_split_odds(n: usize, dists: &mut LazyDists<'_>) -> f64 {
+        let mut seats = [0usize; 2];
+        let mut count = 0usize;
+        for q in 0..n {
+            if dists.ensure(q) {
+                if count == 2 {
+                    return 0.0;
+                }
+                seats[count] = q;
+                count += 1;
+            }
+        }
+        if count != 2 {
+            return 0.0;
+        }
+        let (a, b) = (&dists.buf[seats[0]], &dists.buf[seats[1]]);
+        let nnz_a = a.iter().filter(|&&x| x != 0.0).count();
+        let nnz_b = b.iter().filter(|&&x| x != 0.0).count();
+        if nnz_a == 0 || nnz_b == 0 {
+            return 0.0;
+        }
+        // TieTable is symmetric, so iterate rows over whichever range has fewer nonzeros.
+        let (outer, inner) = if nnz_a < nnz_b { (a, b) } else { (b, a) };
         let ties = &TieTable::standard().t;
-        (0..NUM_CLASSES)
-            .map(|j| b[j] * dot(&ties[j * NUM_CLASSES..(j + 1) * NUM_CLASSES], a))
-            .sum::<f32>() as f64
+        let mut total = 0f32;
+        for (j, &d) in outer.iter().enumerate() {
+            if d == 0.0 {
+                continue;
+            }
+            total += d * dot(&ties[j * NUM_CLASSES..(j + 1) * NUM_CLASSES], inner);
+        }
+        total as f64
     }
 
     /// Add what each hand's split pots are worth beyond half a win and half
@@ -810,9 +1133,12 @@ impl PreflopSolver {
         out: &mut [f32],
     ) {
         let Some(split) = &term.split else { return };
+        let extra = split[p] as f64;
+        if extra == 0.0 {
+            return;
+        }
         let q = (live & !(1 << p)).trailing_zeros() as usize;
         let ties = &TieTable::standard().t; // symmetric: by hero and by opponent alike
-        let extra = split[p] as f64;
         let mut add = |h: usize, tied: f64, all: f64| {
             if all > 0.0 {
                 out[h] = (out[h] as f64 + prob[h] * extra * tied / all) as f32;
@@ -820,14 +1146,96 @@ impl PreflopSolver {
         };
         if self.cfg.card_removal {
             let w = removal::weights_by_opponent();
-            let (all, tied, _) = super::pairwise::conditioned_shares(&reaches[q], w, ties, ties);
+            let (all, tied) = super::pairwise::conditioned_share(&reaches[q], w, ties);
             (0..NUM_CLASSES).for_each(|h| add(h, tied[h], all[h]));
         } else {
             let all: f64 = reaches[q].iter().map(|&x| x as f64).sum();
-            let (tied, _) = super::pairwise::shares(&reaches[q], ties, ties);
+            let tied = super::pairwise::share(&reaches[q], ties);
             (0..NUM_CLASSES).for_each(|h| add(h, tied[h] as f64, all));
         }
     }
+}
+
+/// True when `icm_v(pots, outcomes, p, t, j, _)` can depend on opponent range
+/// odds (at least two structurally compatible outcomes with distinct `value[p]`).
+fn call_needs_odds(
+    pots: &[(f64, u32)],
+    outcomes: &[(Vec<u8>, Vec<f32>)],
+    p: usize,
+    t: usize,
+    j: usize,
+) -> bool {
+    let me = 1u32 << p;
+    let mut first: Option<u32> = None;
+    for (w, value) in outcomes {
+        let mut ok = true;
+        for (k, &(_, mask)) in pots.iter().enumerate() {
+            let wk = w[k] as usize;
+            if k > 0 && mask & (1 << w[k - 1]) != 0 {
+                if w[k] != w[k - 1] {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            let cand = if mask & me != 0 {
+                if k == t {
+                    if wk != p {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                if t == j {
+                    mask & !me
+                } else if k < t {
+                    mask & !pots[t].1 & !me
+                } else {
+                    0
+                }
+            } else {
+                mask
+            };
+            if cand & (1 << wk) == 0 {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let bits = value[p].to_bits();
+        match first {
+            None => first = Some(bits),
+            Some(prev) if prev != bits => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+/// Bitmask over seats `0..n` whose `icm_v` evaluations at `term` depend on
+/// opponent range odds.
+fn term_needs_odds(term: &Term, n: usize) -> u16 {
+    let mut mask = 0u16;
+    for p in 0..n {
+        let me = 1u32 << p;
+        let j = term.pots.iter().take_while(|(_, m)| m & me != 0).count();
+        let needed = (0..=j).any(|t| call_needs_odds(&term.pots, &term.outcomes, p, t, j))
+            || term.stack_off.as_ref().is_some_and(|a| {
+                let ja = a.pots.iter().take_while(|(_, m)| m & me != 0).count();
+                if ja == 0 {
+                    call_needs_odds(&a.pots, &a.outcomes, p, 0, 0)
+                } else {
+                    call_needs_odds(&a.pots, &a.outcomes, p, 0, ja)
+                        || call_needs_odds(&a.pots, &a.outcomes, p, ja, ja)
+                }
+            });
+        if needed {
+            mask |= 1u16 << p;
+        }
+    }
+    mask
 }
 
 /// The traverser's average prize change when it first wins pot `t` of
@@ -839,7 +1247,8 @@ fn icm_v(
     p: usize,
     t: usize,
     j: usize,
-    odds_of: &mut dyn FnMut(u32) -> Vec<f64>,
+    use_odds: bool,
+    odds_of: &mut dyn FnMut(u32) -> [f64; 9],
 ) -> f64 {
     let me = 1u32 << p;
     let (mut num, mut den) = (0f64, 0f64);
@@ -876,7 +1285,7 @@ fn icm_v(
                 q = 0.0;
                 break;
             }
-            if cand.count_ones() > 1 {
+            if use_odds && cand.count_ones() > 1 {
                 q *= odds_of(cand)[wk];
             }
             if q == 0.0 {
@@ -884,6 +1293,9 @@ fn icm_v(
             }
         }
         if q > 0.0 {
+            if !use_odds {
+                return value[p] as f64;
+            }
             num += q * value[p] as f64;
             den += q;
         }

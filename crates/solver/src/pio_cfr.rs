@@ -1949,6 +1949,8 @@ fn infer_tree_config_from_pio(
     }
 
     let cfg = TreeConfig {
+            seven_deuce: Default::default(),
+            side_gains: Default::default(),
         starting_pot,
         effective_stack,
         rake_pct,

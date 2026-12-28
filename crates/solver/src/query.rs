@@ -126,7 +126,9 @@ fn rake_to_target_impl<const N: usize>(
             }
         }
     }
+    const MIN_MULT: f64 = 1e-100;
     let mut agg = vec![0f64; na];
+    let mut prev_m = vec![0f64; na];
     for _ in 0..400 {
         agg.fill(0.0);
         let mut total = 0f64;
@@ -139,7 +141,7 @@ fn rake_to_target_impl<const N: usize>(
             for a in 0..na {
                 denom += m[a] * sigma[a * nh + i] as f64;
             }
-            if denom <= 1e-12 {
+            if denom <= 0.0 {
                 continue;
             }
             total += w;
@@ -150,6 +152,7 @@ fn rake_to_target_impl<const N: usize>(
         if total <= 1e-12 {
             break;
         }
+        prev_m.copy_from_slice(&m);
         let mut max_err = 0f64;
         for a in 0..na {
             if target[a] <= 1e-9 {
@@ -161,28 +164,36 @@ fn rake_to_target_impl<const N: usize>(
                 m[a] *= target[a] as f64 / f;
             }
         }
-        // keep multipliers bounded
+        // keep multipliers bounded away from underflow so pure hands on
+        // infeasible targets are never evicted
         let msum: f64 = m.iter().sum();
-        if msum > 1e-12 {
+        if msum > 0.0 {
             let scale = na as f64 / msum;
-            for x in m.iter_mut() {
-                *x *= scale;
+            for (a, x) in m.iter_mut().enumerate() {
+                if target[a] > 1e-9 {
+                    *x = (*x * scale).max(MIN_MULT);
+                }
             }
         }
         if max_err < 1e-4 {
+            break;
+        }
+        if m.iter()
+            .zip(&prev_m)
+            .all(|(&cur, &old)| (cur - old).abs() <= 1e-12 * old.max(MIN_MULT))
+        {
             break;
         }
     }
     for i in 0..nh {
         let mut s = 0f64;
         for a in 0..na {
-            let v = m[a] * sigma[a * nh + i] as f64;
-            sigma[a * nh + i] = v as f32;
-            s += v;
+            s += m[a] * sigma[a * nh + i] as f64;
         }
-        if s > 1e-12 {
+        if s > 0.0 {
             for a in 0..na {
-                sigma[a * nh + i] = (sigma[a * nh + i] as f64 / s) as f32;
+                let v = m[a] * sigma[a * nh + i] as f64;
+                sigma[a * nh + i] = (v / s) as f32;
             }
         } else {
             // unreachable after the pre-pass above, but keep the fallback
@@ -216,7 +227,9 @@ pub struct HandView {
     pub valid: f32,
     /// Equity vs opponent reach range (NaN -> null in JSON).
     pub eq: Option<f32>,
-    /// EV in pot-share convention (chips owned of final pot, incl. future bets).
+    /// EV over giving up this pot, in bb (prize-equivalent bb for ICM).
+    /// With three players the fold can depend on the hand. Without a
+    /// fold decision the other live players are equally likely winners.
     pub ev: Option<f32>,
     /// Acting player only: average strategy per action.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -262,7 +275,7 @@ pub struct ExploitHandView {
     /// Aggregates of br_ev/cur_ev/gain/evs must weight by reach x valid, same
     /// convention as `HandView::valid`.
     pub valid: f32,
-    /// EV of best-responding from here on (pot-share convention).
+    /// EV of best-responding from here on, on the same basis as `HandView::ev`.
     pub br_ev: Option<f32>,
     /// EV of the current average strategy (same convention).
     pub cur_ev: Option<f32>,
@@ -287,7 +300,7 @@ pub struct ExploitView {
     pub locked: bool,
     pub hands: Vec<ExploitHandView>,
     /// Reach x valid weighted average EV under best response / current
-    /// strategy, and the difference (chips) — the headline "how exploitable
+    /// strategy, and the difference — the headline "how exploitable
     /// is this node". Same weighting as every other range-average EV, so the
     /// levels line up with the strategy-mode EVs at the same node.
     pub avg_br_ev: Option<f32>,
@@ -320,8 +333,7 @@ pub struct RunoutRow {
     pub freqs: Vec<f32>,
     /// Average equity for [OOP, IP] on this runout.
     pub eq: [Option<f32>; 2],
-    /// Reach-weighted average EV for [OOP, IP] (pot-share convention), so
-    /// the report can rank runouts by EV and derive EQR = EV / (pot x EQ).
+    /// Reach × valid weighted EV for [OOP, IP], as in `HandView::ev`.
     pub ev: [Option<f32>; 2],
 }
 
@@ -329,7 +341,8 @@ pub struct RunoutRow {
 pub struct RunoutsReport {
     pub actions: Vec<ActionView>,
     pub player: Option<u8>,
-    /// Pot at the runout nodes (same for every card), for EQR.
+    /// Chip pot at the runout nodes, the same for every card.
+    /// Only a denominator for EQR in a chip EV game.
     pub pot: f64,
     pub rows: Vec<RunoutRow>,
 }
@@ -341,6 +354,40 @@ pub struct Walk {
 }
 
 impl Solver {
+    /// What p ends with on giving up the pot, in the same units as the CFVs.
+    /// The loss depends only on p's contribution, even when p cannot fold.
+    /// A seven-deuce prize comes on top, hand by hand: `Spot::prize_given_up`.
+    pub(crate) fn given_up(&self, idx: u32, p: usize) -> f64 {
+        let i = idx as usize;
+        match &self.spot.icm {
+            Some(pay) => pay.lose[p][i] as f64, // includes side games
+            None => -self.spot.tree.nodes[i].put[p],
+        }
+    }
+
+    /// Convert a CFV to EV over giving up. Match `fold_cfv`'s f32 rounding
+    /// before subtracting so Fold is exactly +0 even for fractional ranges.
+    /// The result takes hand i's CFV for `reach_o`, i, and i's mass there.
+    pub(crate) fn display_ev(
+        &self,
+        idx: u32,
+        p: usize,
+        reach_o: &[f32],
+    ) -> impl Fn(f32, usize, f64) -> f64 {
+        let loss = self.given_up(idx, p);
+        let priced = self.spot.icm.is_some();
+        let prize = self.spot.prize_given_up(p, reach_o);
+        move |cfv, i, mass| match &prize {
+            // the pot's part in f32, as the terminal has it
+            Some(prize) => {
+                let pot = (loss as f32 as f64 * mass) as f32;
+                (cfv as f64 - (pot + prize[i]) as f64) / mass
+            }
+            None if priced => (cfv as f64 - (loss * mass) as f32 as f64) / mass,
+            None => cfv as f64 / mass - loss,
+        }
+    }
+
     /// Walk a path from the root, multiplying strategy reach along the way.
     pub fn walk_path(&self, path: &[PathStep]) -> Result<Walk, String> {
         let spot = &*self.spot;
@@ -725,6 +772,7 @@ impl Solver {
             let eq = self.equity(p, reach_o, walk.dealt);
 
             // EV via average-strategy traversal from this node.
+            let display = self.display_ev(walk.node_idx, p, reach_o);
             let is_actor = node.kind == KIND_ACTION && node.player as usize == p;
             let (ev_total, evs_per_action, sigma) = if is_actor {
                 let na = node.num_children as usize;
@@ -737,7 +785,7 @@ impl Solver {
                     if let Some(cfv) = self.traverse_avg_query(child, p, reach_o, walk.dealt) {
                         for i in 0..nh {
                             if valid[i] > 1e-9 {
-                                let ev = cfv[i] as f64 / valid[i] + node.put[p];
+                                let ev = display(cfv[i], i, valid[i]);
                                 evs[i][a] = Some(ev as f32);
                                 total[i] += sigma[a * nh + i] as f64 * ev;
                             }
@@ -766,9 +814,10 @@ impl Solver {
                         Some(cfv) => cfv
                             .iter()
                             .zip(valid.iter())
-                            .map(|(&c, &v)| {
+                            .enumerate()
+                            .map(|(i, (&c, &v))| {
                                 if v > 1e-9 {
-                                    Some((c as f64 / v + node.put[p]) as f32)
+                                    Some(display(c, i, v) as f32)
                                 } else {
                                     None
                                 }
@@ -1154,7 +1203,15 @@ impl Solver {
         } else {
             0
         };
-        let lock = self.locks.get(&walk.node_idx);
+        let fitted = if is_actor && !self.fits.is_empty() && self.fits.contains_key(&walk.node_idx)
+        {
+            let mut s = vec![0f32; na * nh];
+            self.solved_strategy_into(walk.node_idx, node, &mut s);
+            Some(s)
+        } else {
+            None
+        };
+        let lock = self.locks.get(&walk.node_idx).or(fitted.as_ref());
 
         // Per-action BR continuation values at actor nodes, then the per-hand
         // BR value here (argmax, or the lock-weighted sum when constrained).
@@ -1177,14 +1234,9 @@ impl Solver {
         };
         let cur_cfv = self.traverse_avg(walk.node_idx, p, reach_o, walk.dealt);
 
-        let put = node.put[p];
-        let ev_of = |cfv: f32, i: usize| -> Option<f32> {
-            if valid[i] > 1e-9 {
-                Some((cfv as f64 / valid[i] + put) as f32)
-            } else {
-                None
-            }
-        };
+        let display = self.display_ev(walk.node_idx, p, reach_o);
+        let ev_of =
+            |cfv: f32, i: usize| (valid[i] > 1e-9).then(|| display(cfv, i, valid[i]) as f32);
 
         let hands: Vec<ExploitHandView> = (0..nh)
             .map(|i| {
@@ -1273,7 +1325,8 @@ impl Solver {
                 None
             },
             actions: self.action_views(walk.node_idx),
-            locked: self.locks.contains_key(&walk.node_idx),
+            locked: self.locks.contains_key(&walk.node_idx)
+                || self.fits.contains_key(&walk.node_idx),
             hands,
             avg_br_ev,
             avg_cur_ev,
@@ -1341,12 +1394,7 @@ impl Solver {
                     })
                     .collect();
             }
-            // average equities and average-strategy EVs on this runout (EVs
-            // in the node_view convention: cfv normalized by non-blocking
-            // opponent mass, plus own contribution => pot-share). Averages
-            // weight by reach x valid (pair mass): per-hand values are
-            // normalized by that hand's valid mass, so only this weighting
-            // keeps EV_OOP + EV_IP = pot.
+            // As in node_view, average over the mass of compatible pairs.
             let mut eq_avg: [Option<f32>; 2] = [None, None];
             let mut ev_avg: [Option<f32>; 2] = [None, None];
             for p in 0..2 {
@@ -1366,13 +1414,14 @@ impl Solver {
                 } else {
                     None
                 };
+                let display = self.display_ev(child_idx, p, &reach[1 - p]);
                 ev_avg[p] = if let Some(cfv) =
                     self.traverse_avg_query(child_idx, p, &reach[1 - p], dealt2)
                 {
                     let (mut n, mut d) = (0f64, 0f64);
                     for i in 0..spot.hands[p].len() {
                         if valid[i] > 1e-9 && reach[p][i] > 0.0 {
-                            let ev = cfv[i] as f64 / valid[i] + child.put[p];
+                            let ev = display(cfv[i], i, valid[i]);
                             let w = reach[p][i] as f64 * valid[i];
                             n += w * ev;
                             d += w;
@@ -1436,6 +1485,138 @@ mod tests {
             );
         }
     }
+
+    /// Pure hands on an infeasible target (where non-pure mass cannot reach
+    /// `target`) must stay pure: IPF multipliers must not underflow and
+    /// overwrite pure hands with `target`.
+    #[test]
+    fn rake_preserves_pure_hands_on_infeasible_target() {
+        for target in [[0.8f32, 0.2], [0.2, 0.8]] {
+            // 2 actions (0 = Fold, 1 = Call) x 2 pure hands:
+            // hand 0 is pure Fold [1, 0], hand 1 is pure Call [0, 1].
+            let mut sigma = vec![
+                1.0, 0.0, // action 0 (Fold)
+                0.0, 1.0, // action 1 (Call)
+            ];
+            let reach = [1.0f32, 1.0];
+            rake_to_target(&mut sigma, 2, 2, &reach, &target);
+            assert!(
+                (sigma[0] - 1.0).abs() < 1e-6 && sigma[2].abs() < 1e-6,
+                "target {target:?}: pure Fold must never Call, got [{}, {}]",
+                sigma[0],
+                sigma[2]
+            );
+            assert!(
+                sigma[1].abs() < 1e-6 && (sigma[3] - 1.0).abs() < 1e-6,
+                "target {target:?}: pure Call must never Fold, got [{}, {}]",
+                sigma[1],
+                sigma[3]
+            );
+
+            // With a mixed hand whose mass still cannot satisfy 0.8:
+            // pure hands stay pure while the mixed hand shifts toward target.
+            let mut sigma3 = vec![
+                1.0, 0.5, 0.0, // action 0
+                0.0, 0.5, 1.0, // action 1
+            ];
+            let reach3 = [1.0f32, 1.0, 1.0];
+            rake_to_target(&mut sigma3, 2, 3, &reach3, &target);
+            assert!(
+                (sigma3[0] - 1.0).abs() < 1e-6 && sigma3[3].abs() < 1e-6,
+                "target {target:?}: pure hand 0 corrupted to [{}, {}]",
+                sigma3[0],
+                sigma3[3]
+            );
+            assert!(
+                sigma3[2].abs() < 1e-6 && (sigma3[5] - 1.0).abs() < 1e-6,
+                "target {target:?}: pure hand 2 corrupted to [{}, {}]",
+                sigma3[2],
+                sigma3[5]
+            );
+            if target[0] > target[1] {
+                assert!(
+                    sigma3[1] > 0.99,
+                    "target {target:?}: mixed hand should shift to action 0, got {}",
+                    sigma3[1]
+                );
+            } else {
+                assert!(
+                    sigma3[4] > 0.99,
+                    "target {target:?}: mixed hand should shift to action 1, got {}",
+                    sigma3[4]
+                );
+            }
+        }
+
+        // Tiny surviving mass on a pushed-down action must normalize cleanly in
+        // f64 instead of underflowing to target or zeroing via f32 truncation.
+        let mut sigma = vec![1.0, 0.0, 0.0, 1e-5, 0.0, 1.0 - 1e-5];
+        let reach = [1.0f32, 1.0];
+        let target = [0.8f32, 0.2, 0.0];
+        rake_to_target(&mut sigma, 3, 2, &reach, &target);
+        assert!(
+            (sigma[0] - 1.0).abs() < 1e-6 && sigma[2].abs() < 1e-6 && sigma[4].abs() < 1e-6,
+            "hand 0 should stay pure on action 0, got [{}, {}, {}]",
+            sigma[0],
+            sigma[2],
+            sigma[4]
+        );
+        assert!(
+            sigma[1].abs() < 1e-6 && (sigma[3] - 1.0).abs() < 1e-6 && sigma[5].abs() < 1e-6,
+            "hand 1 should stay pure on action 1, got [{}, {}, {}]",
+            sigma[1],
+            sigma[3],
+            sigma[5]
+        );
+    }
+
+    /// A feasible target starting from a tiny (1e-8) action probability needs
+    /// a ~1e10 multiplier ratio and must still converge instead of hitting an
+    /// overly high multiplier floor.
+    #[test]
+    fn rake_converges_on_feasible_small_probability_target() {
+        let mut sigma = vec![1e-8f32, 1.0 - 1e-8];
+        let reach = [1.0f32];
+        let target = [0.99f32, 0.01];
+        rake_to_target(&mut sigma, 2, 1, &reach, &target);
+        assert!(
+            (sigma[0] - 0.99).abs() < 1e-3 && (sigma[1] - 0.01).abs() < 1e-3,
+            "expected [0.99, 0.01], got {sigma:?}"
+        );
+    }
+
+    /// When a feasible target requires ramping a tiny-mass mixed hand past
+    /// dominant pure hands, `max_err` barely changes during early multiplier
+    /// growth; stopping only when normalized `m` stops moving lets IPF reach
+    /// the feasible target instead of aborting early.
+    #[test]
+    fn rake_converges_on_feasible_ramping_target_without_stalling() {
+        // 2 actions x 3 hands: pure [1, 0] (0.5), pure [0, 1] (0.4), mixed [1e-7, 1-1e-7] (0.1).
+        let mut sigma = vec![1.0f32, 0.0, 1e-7, 0.0, 1.0, 1.0 - 1e-7];
+        let reach = [0.5f32, 0.4, 0.1];
+        let target = [0.55f32, 0.45];
+        rake_to_target(&mut sigma, 2, 3, &reach, &target);
+        assert!(
+            (sigma[0] - 1.0).abs() < 1e-6 && sigma[3].abs() < 1e-6,
+            "pure hand 0 must stay [1, 0], got [{}, {}]",
+            sigma[0],
+            sigma[3]
+        );
+        assert!(
+            sigma[1].abs() < 1e-6 && (sigma[4] - 1.0).abs() < 1e-6,
+            "pure hand 1 must stay [0, 1], got [{}, {}]",
+            sigma[1],
+            sigma[4]
+        );
+        let agg0: f64 = (0..3).map(|i| reach[i] as f64 * sigma[i] as f64).sum();
+        let agg1: f64 = (0..3).map(|i| reach[i] as f64 * sigma[3 + i] as f64).sum();
+        assert!(
+            (agg0 - 0.55).abs() < 1e-3 && (agg1 - 0.45).abs() < 1e-3,
+            "expected aggregate [0.55, 0.45], got [{agg0:.5}, {agg1:.5}] (mixed hand [{}, {}])",
+            sigma[2],
+            sigma[5]
+        );
+    }
 }
 
 // ======================= postflop player profiles ==========================
@@ -1459,10 +1640,15 @@ pub struct PostflopStats {
     /// Bet frequency WITH the initiative, per street [flop, turn, river]
     /// (flop = c-bet, turn/river = barrels).
     pub cbet: [f32; 3],
-    /// Fold frequency facing a bet or raise, per street. Applies at every
-    /// raise depth (same simplification as preflop fold-to-3bet+).
+    /// Fold frequency facing a bet of the usual size (`USUAL_BET`), per
+    /// street. Other sizes, raises and all-ins: see `fold_at`.
     pub fold_to_bet: [f32; 3],
-    /// Raise frequency facing a bet (any street, any depth).
+    /// Fold frequency facing a bet the size of the pot, the average over the
+    /// streets: how much this player minds the size. Unset = as most players.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_to_pot: Option<f32>,
+    /// Raise frequency facing a bet of the usual size, any street. Others: see
+    /// `raise_at`.
     #[serde(default)]
     pub raise_bet: f32,
     /// Bet frequency WITHOUT the initiative (donk / stab), any street. The
@@ -1490,7 +1676,61 @@ pub struct PostflopStats {
     pub bet_pct: Option<f32>,
 }
 
+// How players answer a bet, counted over 8.1 million hands: docs/bet_sizes.md.
+
+/// The bet players usually meet on the flop, the turn and the river, against
+/// the pot it goes into: the one `fold_to_bet` is about. As of 2025; the flop
+/// bets of the 2009 hands were bigger, 0.6.
+const USUAL_BET: [f64; 3] = [0.4, 0.55, 0.5];
+/// How far the folds of most players follow the size of a bet: what the log
+/// odds of a fold gain per ln of the size. 1 is what a bluff of that size risks.
+const SIZE_SENSE: f64 = 1.0;
+/// A raise of the player's own bet counts as a bet this much smaller: who has
+/// bet holds more to go on with than who has only checked.
+const RAISE_COUNTS: f64 = 0.27;
+/// So does a bet for the last chips: nothing more can be lost by calling it.
+const ALL_IN_COUNTS: f64 = 0.5;
+
+fn log_odds(p: f64) -> f64 {
+    (p / (1.0 - p)).ln()
+}
+
 impl PostflopStats {
+    /// What `log_odds` of a fold gains per ln of the size faced.
+    fn size_sense(&self) -> f64 {
+        let Some(pot) = self.fold_to_pot else {
+            return SIZE_SENSE;
+        };
+        let odds = |pct: f32| log_odds((pct as f64 / 100.0).clamp(0.005, 0.995));
+        let more: f64 = self.fold_to_bet.iter().map(|&f| odds(pot) - odds(f)).sum();
+        let bigger: f64 = USUAL_BET.iter().map(|u| -u.ln()).sum();
+        (more / bigger).max(0.0)
+    }
+
+    /// The share of the range folded on `street` to a bet or raise that counts
+    /// as `size` times the pot (`ProfileWalk::counts_as`).
+    fn fold_at(&self, street: usize, size: f64) -> f64 {
+        let usual = (self.fold_to_bet[street] as f64 / 100.0).clamp(0.0, 1.0);
+        let sense = self.size_sense();
+        if usual <= 0.0 || usual >= 1.0 || size <= 0.0 || sense == 0.0 {
+            return usual;
+        }
+        let odds = log_odds(usual) + sense * (size / USUAL_BET[street]).ln();
+        1.0 / (1.0 + (-odds).exp())
+    }
+
+    /// The share that raises it: of the hands that stay in the same part at
+    /// every size, as players do.
+    fn raise_at(&self, street: usize, size: f64) -> f64 {
+        let raise = (self.raise_bet as f64 / 100.0).clamp(0.0, 1.0);
+        let usual = 1.0 - (self.fold_to_bet[street] as f64 / 100.0).clamp(0.0, 1.0);
+        let stay = 1.0 - self.fold_at(street, size);
+        if usual <= 0.0 {
+            return raise.min(stay);
+        }
+        (raise / usual).min(1.0) * stay
+    }
+
     /// The rates must be percents and the usual bet a size that exists.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(data) = &self.contextual_betting {
@@ -1503,7 +1743,11 @@ impl PostflopStats {
                 ));
             }
         }
-        for (name, v) in [("lead", self.lead), ("stab", self.stab)] {
+        for (name, v) in [
+            ("lead", self.lead),
+            ("stab", self.stab),
+            ("fold_to_pot", self.fold_to_pot),
+        ] {
             if let Some(v) = v {
                 if !v.is_finite() || !(0.0..=100.0).contains(&v) {
                     return Err(format!("{name} must be between 0 and 100, got {v}"));
@@ -1635,13 +1879,14 @@ impl Solver {
         };
         let history = BettingHistory::new(pf_aggressor, self.spot.tree.nodes[0].street);
         let mut found = ProfileLocks::default();
-        walk.node(0, &reach, Dealt::default(), history, &mut found);
-        let mut acc = [(0f64, 0f64); PROFILE_ROWS];
-        for (slot, mass, done) in found.played {
-            acc[slot].0 += mass;
-            acc[slot].1 += done;
+        walk.node(0, &reach, 1.0, Dealt::default(), history, 0.0, &mut found);
+        let mut sums = [Played::default(); PROFILE_ROWS];
+        for p in found.played {
+            let sum = &mut sums[p.row];
+            sum.mass += p.mass;
+            sum.wanted += p.wanted;
+            sum.done += p.done;
         }
-        let contextual_target: f64 = found.contextual_targets.iter().sum();
         let (locked, root_evidence) = (found.locks.len(), found.root_evidence);
         for (node, sigma, label) in found.locks {
             self.put_lock(node, sigma, label);
@@ -1649,55 +1894,34 @@ impl Solver {
         if locked > 0 {
             self.mark_sym_dirty();
         }
-        let street_name = |s: usize| ["flop", "turn", "river"][s.min(2)];
-        let mut rows = Vec::new();
-        for s in 0..3 {
-            if acc[s].0 > 0.0 {
-                rows.push(ProfileLockRow {
-                    label: format!("{} bet (initiative)", street_name(s)),
-                    target: stats.cbet[s],
-                    achieved: (acc[s].1 / acc[s].0 * 100.0) as f32,
-                });
-            }
-            if acc[3 + s].0 > 0.0 {
-                rows.push(ProfileLockRow {
-                    label: format!("{} fold vs bet", street_name(s)),
-                    target: stats.fold_to_bet[s],
-                    achieved: (acc[3 + s].1 / acc[3 + s].0 * 100.0) as f32,
-                });
-            }
-        }
-        if acc[6].0 > 0.0 {
-            rows.push(ProfileLockRow {
-                label: "raise vs bet".into(),
-                target: stats.raise_bet,
-                achieved: (acc[6].1 / acc[6].0 * 100.0) as f32,
-            });
-        }
-        if acc[7].0 > 0.0 {
-            let contextual = stats.contextual_betting.is_some();
-            rows.push(ProfileLockRow {
-                label: if contextual {
-                    "bet (no initiative)"
-                } else {
-                    "lead (into the raiser)"
+        let no_initiative = if stats.contextual_betting.is_some() {
+            "bet (no initiative)"
+        } else {
+            "lead (into the raiser)"
+        };
+        let labels = [
+            (0, "flop bet (initiative)"),
+            (3, "flop fold vs bet"),
+            (1, "turn bet (initiative)"),
+            (4, "turn fold vs bet"),
+            (2, "river bet (initiative)"),
+            (5, "river fold vs bet"),
+            (6, "raise vs bet"),
+            (7, no_initiative),
+            (8, "stab (after a check)"),
+        ];
+        let rows = labels
+            .iter()
+            .filter(|&&(row, _)| sums[row].mass > 0.0)
+            .map(|&(row, label)| {
+                let sum = &sums[row];
+                ProfileLockRow {
+                    label: label.into(),
+                    target: (sum.wanted / sum.mass * 100.0) as f32,
+                    achieved: (sum.done / sum.mass * 100.0) as f32,
                 }
-                .into(),
-                target: if contextual {
-                    (contextual_target / acc[7].0 * 100.0) as f32
-                } else {
-                    stats.no_initiative_pct(true)
-                },
-                achieved: (acc[7].1 / acc[7].0 * 100.0) as f32,
-            });
-        }
-        if acc[8].0 > 0.0 {
-            rows.push(ProfileLockRow {
-                label: "stab (after a check)".into(),
-                target: stats.no_initiative_pct(false),
-                achieved: (acc[8].1 / acc[8].0 * 100.0) as f32,
-            });
-        }
+            })
+            .collect();
         Ok(ProfileLockSummary {
             locked,
             rows,
@@ -1721,15 +1945,23 @@ struct ProfileWalk<'a> {
     pot_type: Option<PostflopPotType>,
 }
 
+/// What one locked node adds to a row of the summary: the mass that arrives,
+/// and of it the part that should take the action and the part that does.
+#[derive(Default, Clone, Copy)]
+struct Played {
+    row: usize,
+    mass: f64,
+    wanted: f64,
+    done: f64,
+}
+
 /// What the walk found below a node, in the order of the walk, so sums come
 /// out the same however the work was shared.
 #[derive(Default)]
 struct ProfileLocks {
     /// Node, strategy and label of each lock.
     locks: Vec<(u32, Vec<f32>, String)>,
-    /// Row of the summary, mass that arrives, mass that takes the action.
-    played: Vec<(usize, f64, f64)>,
-    contextual_targets: Vec<f64>,
+    played: Vec<Played>,
     root_evidence: Option<ProfileRootEvidence>,
 }
 
@@ -1737,21 +1969,39 @@ impl ProfileLocks {
     fn append(&mut self, mut below: ProfileLocks) {
         self.locks.append(&mut below.locks);
         self.played.append(&mut below.played);
-        self.contextual_targets
-            .append(&mut below.contextual_targets);
     }
 }
 
 impl ProfileWalk<'_> {
+    /// The size a bet or raise at `node` up to `put` chips counts as: what it
+    /// risks against the pot it goes into, and less where players fold less.
+    fn counts_as(&self, node: &crate::tree::Node, put: f64) -> f64 {
+        let (actor, config) = (node.player as usize, &self.solver.spot.tree.config);
+        let mut size = (put - node.put[actor]) / (node.put[0] + node.put[1]).max(1e-9);
+        if node.put[1 - actor] > node.put[actor] + 1e-9 {
+            size *= RAISE_COUNTS;
+        }
+        if put + 1e-6 >= config.effective_stack + config.starting_pot / 2.0 {
+            size *= ALL_IN_COUNTS;
+        }
+        size
+    }
+
     /// Every lock from node `node_idx` down, where the villain arrives with
-    /// `reach`. The cards of a street are walked side by side, and what they
-    /// give is put together in the order of the cards.
+    /// conditional reach `reach` (on the dealt board) and `chance_weight` is
+    /// the accumulated orbit-weighted runout probability for summary readback.
+    /// `size` is what the last bet or raise of the street counts as
+    /// (`counts_as`). The cards of a street are walked side by side, and what
+    /// they give is put together in the order of the cards.
+    #[allow(clippy::too_many_arguments)]
     fn node(
         &self,
         node_idx: u32,
         reach: &[f32],
+        chance_weight: f64,
         dealt: Dealt,
         history: BettingHistory,
+        size: f64,
         found: &mut ProfileLocks,
     ) {
         let mass: f32 = reach.iter().sum();
@@ -1765,13 +2015,12 @@ impl ProfileWalk<'_> {
             KIND_CHANCE => {
                 // Orbit representatives only, mirroring chance_node(): those
                 // are the branches CFR visits (siblings are synthesized).
-                // Reach is scaled by orbit_size/divisor so downstream masses
-                // are probability-weighted — otherwise every runout branch
-                // counts at full weight and the cross-street summary rows
-                // drown the flop. (A per-node scalar cancels inside the rake
-                // itself, but the eps skip and the readback need real mass.)
+                // Keep `reach` conditional on the dealt board so card
+                // probabilities (up to 1 / (45 * 44) on rainbow flops) don't
+                // eat the `eps` skip budget and leave deep river lines
+                // unlocked; carry `chance_weight` separately for summary rows.
                 let cs = node.children_start as usize;
-                let divisor = (46 - node.street as i32) as f32;
+                let divisor = (46 - node.street as i32) as f64;
                 let mut rep_of = [255u8; 52];
                 let use_iso = self.solver.use_isomorphism && spot.suit_perms.len() > 1;
                 let valid = if use_iso {
@@ -1800,18 +2049,19 @@ impl ProfileWalk<'_> {
                 let below: Vec<ProfileLocks> = cards
                     .into_par_iter()
                     .map(|c| {
-                        let orbit = rep_of.iter().filter(|&&r| r == c).count() as f32;
+                        let orbit = rep_of.iter().filter(|&&r| r == c).count() as f64;
                         let child = spot.tree.children[cs + c as usize];
                         let cm = 1u64 << c;
-                        let scale = orbit / divisor;
+                        let child_weight = chance_weight * (orbit / divisor);
                         let mut r = vec![0f32; hands.len()];
                         for (i, hand) in hands.iter().enumerate() {
                             if hand.mask & cm == 0 {
-                                r[i] = reach[i] * scale;
+                                r[i] = reach[i];
                             }
                         }
                         let mut part = ProfileLocks::default();
-                        self.node(child, &r, dealt.push(c), history.next_street(), &mut part);
+                        let (dealt, history) = (dealt.push(c), history.next_street());
+                        self.node(child, &r, child_weight, dealt, history, 0.0, &mut part);
                         part
                     })
                     .collect();
@@ -1825,19 +2075,34 @@ impl ProfileWalk<'_> {
                 let acts = &spot.tree.actions[a0..a0 + na];
                 let actor = node.player as usize;
                 let nh = spot.hands[actor].len();
-                let sigma = (actor == self.villain)
-                    .then(|| self.lock_node(node_idx, node, acts, reach, history, found));
+                let sigma = (actor == self.villain).then(|| {
+                    self.lock_node(
+                        node_idx,
+                        node,
+                        acts,
+                        reach,
+                        chance_weight,
+                        history,
+                        size,
+                        found,
+                    )
+                });
                 for (a, act) in acts.iter().enumerate() {
                     let child = spot.tree.children[node.children_start as usize + a];
                     let next = history.after(actor, act);
+                    let size = if act.is_aggressive() {
+                        self.counts_as(node, spot.tree.nodes[child as usize].put[actor])
+                    } else {
+                        size
+                    };
                     match &sigma {
                         Some(sig) => {
                             let played = &sig[a * nh..(a + 1) * nh];
                             let r: Vec<f32> =
                                 reach.iter().zip(played).map(|(r, s)| r * s).collect();
-                            self.node(child, &r, dealt, next, found);
+                            self.node(child, &r, chance_weight, dealt, next, size, found);
                         }
-                        None => self.node(child, reach, dealt, next, found),
+                        None => self.node(child, reach, chance_weight, dealt, next, size, found),
                     }
                 }
             }
@@ -1847,13 +2112,16 @@ impl ProfileWalk<'_> {
 
     /// Build the lock for one villain node; returns the sigma the villain
     /// plays there (the fresh lock, or a pre-existing manual lock).
+    #[allow(clippy::too_many_arguments)]
     fn lock_node(
         &self,
         node_idx: u32,
         node: &crate::tree::Node,
         acts: &[Action],
         reach: &[f32],
+        chance_weight: f64,
         history: BettingHistory,
+        size: f64,
         found: &mut ProfileLocks,
     ) -> Vec<f32> {
         let (villain, stats) = (self.villain, self.stats);
@@ -1916,12 +2184,14 @@ impl ProfileWalk<'_> {
                     node.street,
                     self.pot_type,
                 );
-                let mass: f64 = reach.iter().map(|&w| w as f64).sum();
+                let mass: f64 = reach.iter().map(|&w| w as f64).sum::<f64>() * chance_weight;
                 if !aggro.is_empty() {
-                    let done = mass * evidence.achieved as f64 / 100.0;
-                    found.played.push((7, mass, done));
-                    let target = mass * evidence.target as f64 / 100.0;
-                    found.contextual_targets.push(target);
+                    found.played.push(Played {
+                        row: 7,
+                        mass,
+                        wanted: mass * evidence.target as f64 / 100.0,
+                        done: mass * evidence.achieved as f64 / 100.0,
+                    });
                 }
                 let label = format!(
                     "{PROFILE_LABEL} {} {} {:.1}% ({} observations; bounded, solved hand/size mix)",
@@ -1941,8 +2211,8 @@ impl ProfileWalk<'_> {
         let mut target = vec![0f32; na];
 
         let label = if facing {
-            let f = (stats.fold_to_bet[st] / 100.0).clamp(0.0, 1.0);
-            let mut r = (stats.raise_bet / 100.0).clamp(0.0, 1.0).min(1.0 - f);
+            let f = stats.fold_at(st, size) as f32;
+            let mut r = (stats.raise_at(st, size) as f32).min(1.0 - f);
             if pref.is_none() {
                 r = 0.0; // facing an all-in: no raise exists, mass goes to call
             }
@@ -2011,7 +2281,7 @@ impl ProfileWalk<'_> {
         found.locks.push((node_idx, sigma.clone(), label));
 
         // achieved-frequency accounting (reach-weighted)
-        let mass: f64 = reach.iter().map(|&x| x as f64).sum();
+        let raw_mass: f64 = reach.iter().map(|&x| x as f64).sum();
         let freq_of = |set: &dyn Fn(usize) -> bool| -> f64 {
             let mut s = 0f64;
             for a in 0..na {
@@ -2021,30 +2291,37 @@ impl ProfileWalk<'_> {
                     }
                 }
             }
-            s / mass.max(1e-12)
+            s / raw_mass.max(1e-12)
         };
+        let mass = raw_mass * chance_weight;
         // aggro rows only count nodes where an aggressive action EXISTS —
         // a street with no raise size configured can't meet any raise
         // target, and folding that impossibility into the average misleads
         let is_aggro = |a: usize| acts[a].is_aggressive();
+        let mut count = |row: usize, wanted: f64, done: f64| {
+            found.played.push(Played {
+                row,
+                mass,
+                wanted: mass * wanted,
+                done: mass * done,
+            });
+        };
+        let share = |pct: f32| pct as f64 / 100.0;
         if facing {
             let fi = fold_i.unwrap();
-            let fold_f = freq_of(&|a| a == fi);
-            found.played.push((3 + st, mass, mass * fold_f));
+            count(3 + st, stats.fold_at(st, size), freq_of(&|a| a == fi));
             if pref.is_some() {
-                let raise_f = freq_of(&is_aggro);
-                found.played.push((6, mass, mass * raise_f));
+                count(6, stats.raise_at(st, size), freq_of(&is_aggro));
             }
         } else if pref.is_some() {
-            let bet_f = freq_of(&is_aggro);
-            let slot = if aggressor == Some(villain) {
-                st
+            let (row, wanted) = if aggressor == Some(villain) {
+                (st, stats.cbet[st])
             } else if history.leads_into(villain) {
-                7
+                (7, stats.no_initiative_pct(true))
             } else {
-                8
+                (8, stats.no_initiative_pct(false))
             };
-            found.played.push((slot, mass, mass * bet_f));
+            count(row, share(wanted), freq_of(&is_aggro));
         }
         sigma
     }
@@ -2077,13 +2354,16 @@ pub struct RealizationObs {
 }
 
 impl Solver {
-    /// Reach-weighted per-class realization observations at the root.
+    /// Per-class realization observations at the root for chip EV games.
     /// Classes with reach under 1% of the busiest class are dropped
     /// (noise), as are classes with negligible equity (r_obs explodes).
     pub fn realization_observations(&self) -> Result<Vec<RealizationObs>, String> {
         use crate::preflop::equity::{class_index, class_label};
-        let view = self.node_view(&[])?;
         let tc = &self.spot.tree.config;
+        if !tc.chip_ev() {
+            return Err("equity realization requires chip EV".into());
+        }
+        let view = self.node_view(&[])?;
         let pot = tc.starting_pot;
         let spr = tc.effective_stack / pot.max(1e-9);
         let mut out = Vec::new();

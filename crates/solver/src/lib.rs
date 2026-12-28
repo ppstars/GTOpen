@@ -16,6 +16,7 @@ mod contextual_postflop;
 pub mod datagen;
 pub mod datagen3;
 pub mod datagen_mix;
+pub mod datagen_turn;
 pub mod deal;
 pub mod evaluator;
 #[cfg(feature = "gpu")]
@@ -26,9 +27,14 @@ pub mod game;
 pub mod gpu;
 pub mod gpu_plan;
 pub mod gpu_turn;
+#[cfg(all(test, not(feature = "gpu")))]
+#[path = "gpu/wddm.rs"]
+mod gpu_wddm_tests;
 pub mod icm;
 pub mod lock_history;
 pub mod multiway;
+pub mod multiway4;
+mod pack;
 pub mod pio_cfr;
 pub mod preflop;
 pub mod query;
@@ -39,7 +45,9 @@ pub mod river_solve;
 pub mod rnr;
 pub mod save;
 pub mod scratch;
+pub mod seven_deuce;
 pub mod share;
+pub mod side_game;
 pub mod simplify;
 pub mod size_sweep;
 pub mod store;

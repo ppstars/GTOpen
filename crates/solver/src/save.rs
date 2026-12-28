@@ -1,8 +1,14 @@
-//! Save/load of solved spots:
-//! - Legacy `GTOSOLVE2\n` / `GTOSOLVE3\n`: JSON header line followed by raw f32 arenas.
-//! - Native v4 `GTOSOLVE4\n`: JSON header line followed by a zstd-compressed stream of
-//!   either quantized 16-bit canonical action-node arenas (`SaveMode::Full` / `SaveMode::Small`),
-//!   or strategy-only Compact arenas, with optional Turn-leaf CFVs.
+//! Save/load of solved spots, in two kinds. Both start with a magic line and a
+//! JSON header line.
+//!
+//! * The full one (`Solver::save`) holds the raw f32 arenas and goes on to
+//!   the last bit. It is always full precision regardless of the in-RAM
+//!   storage mode, so files written by compressed and uncompressed solvers
+//!   are interchangeable (and older saves keep loading).
+//! * The small one (`Solver::save_small`) holds how often each hand takes
+//!   each action, packed (`pack.rs`): about a thirtieth of the size. The app
+//!   writes this kind. It answers everything the full one does; solving on
+//!   from it takes more rounds (docs/technical_reference.md, "Small saves").
 
 use std::{
     collections::HashMap,
@@ -17,8 +23,12 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    cards::permute_card,
     cfr::{Algorithm, Solver},
-    game::{Dealt, Spot, SpotConfig},
+    game::{Dealt, HandInfo, Spot, SpotConfig},
+    pack::{self, PackedSolve, Step},
+    query::PROFILE_LABEL,
+    rnr::FreeArenas,
     scratch::Buf,
     store::{decode_i16, decode_u16, encode_i16, encode_u16, Storage, Store},
     tree::{KIND_ACTION, KIND_CHANCE, SENTINEL},
@@ -79,6 +89,83 @@ pub struct LoadProgress {
     pub nodes_done: u64,
     pub nodes_total: u64,
 }
+/// Saves of a cash game with a side game: older binaries would drop it.
+const MAGIC_SIDE_GAME: &[u8] = b"GTOSOLVE4\n";
+/// Saves of a solve with "trust the read" below 100% (rnr.rs): older binaries
+/// would drop the level and go on as if the read were certain. A superset of
+/// the others (ICM and a side game may each be present or not).
+const MAGIC_TRUST: &[u8] = b"GTOSOLVE5\n";
+/// Saves with the seven-deuce prize, whatever else they have: a program that
+/// does not know it would solve on without it.
+const MAGIC_SEVEN_DEUCE: &[u8] = b"GTOSOLVE6\n";
+/// Small saves, with payouts, a side game or neither. Letters, where the full
+/// ones count.
+const MAGIC_SMALL: &[u8] = b"GTOSOLVER\n";
+/// Small saves with "trust the read" below 100%: without and with a side game.
+const MAGIC_TRUST_SMALL: &[u8] = b"GTOSOLVEV\n";
+const MAGIC_TRUST_SIDE_GAME_SMALL: &[u8] = b"GTOSOLVEW\n";
+/// Small saves with the seven-deuce prize, whatever else they have.
+const MAGIC_SEVEN_DEUCE_SMALL: &[u8] = b"GTOSOLVEX\n";
+/// The same four as the fork gag0712/GTOpen wrote them first, without the
+/// traces of what a hand hardly ever does (`pack.rs`). Read, never written.
+const FORK_SMALL: &[u8] = b"GTOSOLVEP\n";
+const FORK_TRUST_SMALL: &[u8] = b"GTOSOLVET\n";
+const FORK_TRUST_SIDE_GAME_SMALL: &[u8] = b"GTOSOLVES\n";
+const FORK_SEVEN_DEUCE_SMALL: &[u8] = b"GTOSOLVED\n";
+
+/// Whether a file that starts with `magic` is a save this version reads.
+pub fn known_magic(magic: &[u8]) -> bool {
+    let full = [
+        MAGIC,
+        MAGIC_ICM,
+        MAGIC_SIDE_GAME,
+        MAGIC_TRUST,
+        MAGIC_SEVEN_DEUCE,
+    ];
+    full.contains(&magic) || is_small(magic)
+}
+
+/// Whether a save that starts with `magic` is a small one.
+pub fn is_small(magic: &[u8]) -> bool {
+    let fork = [
+        FORK_SMALL,
+        FORK_TRUST_SMALL,
+        FORK_TRUST_SIDE_GAME_SMALL,
+        FORK_SEVEN_DEUCE_SMALL,
+    ];
+    has_traces(magic) || fork.contains(&magic)
+}
+
+/// Whether it is a small one that says how rare the rarest actions are.
+fn has_traces(magic: &[u8]) -> bool {
+    [
+        MAGIC_SMALL,
+        MAGIC_TRUST_SMALL,
+        MAGIC_TRUST_SIDE_GAME_SMALL,
+        MAGIC_SEVEN_DEUCE_SMALL,
+    ]
+    .contains(&magic)
+}
+
+/// The "trust the read" level in the header of a save.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SavedTrust {
+    /// The level alone: in a full save, and in a small one it does not shape.
+    Level(f32),
+    /// In a small save the level shapes. `free`: the free villain's own play
+    /// (rnr.rs) follows that of the two players. Before the first round he has
+    /// none, and the loaded solve makes him as this one would.
+    InForce { level: f32, free: bool },
+}
+
+impl SavedTrust {
+    pub fn level(self) -> f32 {
+        match self {
+            SavedTrust::Level(level) | SavedTrust::InForce { level, .. } => level,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -117,6 +204,52 @@ struct Header {
     // step, so that the next solve of the loaded spot restarts for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     locks_moved: Option<bool>,
+    // The "trust the read" level (`Solver::set_trust`), left out when it was
+    // never set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trust: Option<SavedTrust>,
+    // The player whose free version (rnr.rs) follows the four arenas with a
+    // regret and a strategy arena of his own (full saves; see `SavedTrust`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    free_villain: Option<usize>,
+    // Small saves only: the measured accuracy in percent of the pot, and
+    // `shape` of the tree the shares belong to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exploit_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shape: Option<[u64; 3]>,
+    // Whether they come with how large each hand's regrets are. Small saves of
+    // the fork say it of groups of hands (`pack::Holds`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    regret_sizes: Option<bool>,
+}
+
+/// Nodes of the tree and numbers held for each player.
+fn shape(spot: &Spot) -> [u64; 3] {
+    let [a, b] = spot.tree.data_size;
+    [spot.tree.nodes.len() as u64, a, b]
+}
+
+/// A small save says what each hand does decision by decision, so its tree
+/// must come out the same. `saved` is the header's `shape`.
+fn fits(spot: &Spot, saved: Option<[u64; 3]>) -> Result<(), String> {
+    match saved == Some(shape(spot)) {
+        true => Ok(()),
+        false => Err("the save does not fit its tree (tree config changed?)".into()),
+    }
+}
+
+/// See that the rest of a small save, from behind its header line, is whole
+/// and belongs to `spot`. `saved` is the header's `shape`; `free` says that the
+/// free villain's play is in it too (`validate_trust`).
+pub fn check_small(
+    spot: &Spot,
+    saved: Option<[u64; 3]>,
+    free: bool,
+    r: &mut impl Read,
+) -> Result<(), String> {
+    fits(spot, saved)?;
+    pack::check(r, 1 + free as usize)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -227,11 +360,7 @@ pub fn validate_locks(spot: &Spot, locks: &[(u32, Vec<f32>)]) -> Result<(), Stri
 
 /// Collect canonical (orbit-representative) action node indices in deterministic
 /// DFS order. Small saves skip River action nodes.
-fn collect_canonical_action_nodes(
-    spot: &Spot,
-    iso_folded: bool,
-    mode: SaveMode,
-) -> Vec<u32> {
+fn collect_canonical_action_nodes(spot: &Spot, iso_folded: bool, mode: SaveMode) -> Vec<u32> {
     let mut out = Vec::new();
     fn dfs(
         spot: &Spot,
@@ -427,7 +556,14 @@ fn compute_turn_leaf_evs(solver: &Solver, iso_folded: bool) -> Vec<(u32, [Vec<f3
     }
 
     let root_reach = [spot.weights[0].clone(), spot.weights[1].clone()];
-    collect_leaves(solver, 0, &root_reach, Dealt::default(), iso_folded, &mut leaves);
+    collect_leaves(
+        solver,
+        0,
+        &root_reach,
+        Dealt::default(),
+        iso_folded,
+        &mut leaves,
+    );
 
     // If re-saving an already-loaded Small Save, reuse its stored turn_leaf_evs.
     if solver.is_small_save {
@@ -457,10 +593,7 @@ fn compute_turn_leaf_evs(solver: &Solver, iso_folded: bool) -> Vec<(u32, [Vec<f3
 /// Symmetrize Flop/Turn (`street < 2`) action arenas and Turn-leaf EVs from
 /// canonical turn branches onto their isomorphic turn siblings (without touching
 /// omitted river nodes).
-fn symmetrize_small_save(
-    solver: &mut Solver,
-    turn_evs: &mut Option<HashMap<u32, [Vec<f32>; 2]>>,
-) {
+fn symmetrize_small_save(solver: &mut Solver, turn_evs: &mut Option<HashMap<u32, [Vec<f32>; 2]>>) {
     if !solver.use_isomorphism || solver.spot.suit_perms.len() < 2 {
         return;
     }
@@ -487,28 +620,42 @@ fn symmetrize_small_save(
                 let na = src.num_children as usize;
                 let n = na * nh;
                 let tbl = &spot.hand_perm[p][k];
-                let lock = solver.locks.get(&src_idx).cloned();
-                let mut src_r = Buf::zeroed(n);
-                let mut src_s = Buf::zeroed(n);
+                // Preserve quantized entries and their scale exactly across suits.
+                // SAFETY: the two branches own distinct arena blocks in this unpacked solver.
+                let lock = solver.locks.get(&src_idx);
                 unsafe {
-                    solver.regrets[p].read_f32(src_idx, src.data_offset, n, &mut src_r);
-                    solver.strat[p].read_f32(src_idx, src.data_offset, n, &mut src_s);
-                }
-                let mut dst_r = Buf::zeroed(n);
-                let mut dst_s = Buf::zeroed(n);
-                for a in 0..na {
-                    for i in 0..nh {
-                        let j = tbl[i] as usize;
-                        dst_r[a * nh + i] = src_r[a * nh + j];
-                        dst_s[a * nh + i] = match &lock {
-                            Some(l) => l[a * nh + j],
-                            None => src_s[a * nh + j],
-                        };
+                    Solver::permute_store(
+                        &solver.regrets[p],
+                        src_idx,
+                        src.data_offset,
+                        dst_idx,
+                        dst.data_offset,
+                        na,
+                        nh,
+                        tbl,
+                    );
+                    if let Some(l) = lock {
+                        // locked source: materialize the locked sigma so
+                        // average_strategy() on the copy matches it
+                        let mut dst_s = Buf::for_overwrite(n);
+                        for a in 0..na {
+                            for i in 0..nh {
+                                dst_s[a * nh + i] = l[a * nh + tbl[i] as usize];
+                            }
+                        }
+                        solver.strat[p].write_f32(dst_idx, dst.data_offset, n, &dst_s);
+                    } else {
+                        Solver::permute_store(
+                            &solver.strat[p],
+                            src_idx,
+                            src.data_offset,
+                            dst_idx,
+                            dst.data_offset,
+                            na,
+                            nh,
+                            tbl,
+                        );
                     }
-                }
-                unsafe {
-                    solver.regrets[p].write_f32(dst_idx, dst.data_offset, n, &dst_r);
-                    solver.strat[p].write_f32(dst_idx, dst.data_offset, n, &dst_s);
                 }
                 for a in 0..na {
                     let sc = spot.tree.children[src.children_start as usize + a];
@@ -610,6 +757,91 @@ fn symmetrize_small_save(
     }
 
     walk(solver, &spot, 0, Dealt::default(), turn_evs);
+}
+
+/// Validate saved `lock_labels` entries against `spot` and the validated
+/// `locks` slice: every labeled node index must be in range and present in
+/// `locks` (consumers index `tree.nodes[idx]` and `locks[&idx]` directly).
+pub fn validate_lock_labels(
+    spot: &Spot,
+    locks: &[(u32, Vec<f32>)],
+    lock_labels: &[(u32, String)],
+) -> Result<(), String> {
+    if lock_labels.is_empty() {
+        return Ok(());
+    }
+    let locked: std::collections::HashSet<u32> = locks.iter().map(|(idx, _)| *idx).collect();
+    for (idx, _) in lock_labels {
+        if (*idx as usize) >= spot.tree.nodes.len() {
+            return Err(format!(
+                "lock label at node {idx}: index out of range (tree has {} nodes)",
+                spot.tree.nodes.len()
+            ));
+        }
+        if !locked.contains(idx) {
+            return Err(format!(
+                "lock label at node {idx}: node is not present in locks"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a save's "trust the read" entries against `spot` and its validated
+/// lock labels: a level between 0 and 1, there at all when the file's `magic`
+/// says so, and a free villain only for the player whose profile locks that
+/// level is about. Returns the player whose free version is in the file.
+pub fn validate_trust(
+    magic: &[u8],
+    spot: &Spot,
+    lock_labels: &[(u32, String)],
+    trust: Option<SavedTrust>,
+    free_villain: Option<usize>,
+) -> Result<Option<usize>, String> {
+    let level = trust.map(SavedTrust::level);
+    if let Some(t) = level {
+        if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+            return Err(format!("trust must be between 0 and 1, got {t}"));
+        }
+    }
+    let promised = [
+        MAGIC_TRUST,
+        MAGIC_TRUST_SMALL,
+        MAGIC_TRUST_SIDE_GAME_SMALL,
+        FORK_TRUST_SMALL,
+        FORK_TRUST_SIDE_GAME_SMALL,
+    ];
+    if promised.contains(&magic) && trust.is_none() {
+        return Err("the trust level of this save is missing".into());
+    }
+    // the player all profile locks belong to, if the level is below 1
+    let mut read = (lock_labels.iter())
+        .filter(|(_, label)| label.starts_with(PROFILE_LABEL))
+        .map(|(idx, _)| spot.tree.nodes[*idx as usize].player as usize);
+    let villain = (read.next())
+        .filter(|&v| read.all(|p| p == v))
+        .filter(|_| level.is_some_and(|t| t < 1.0));
+    if let Some(v) = free_villain.filter(|_| free_villain != villain) {
+        return Err(format!(
+            "a free villain is saved for player {v}, but the read trusted below 1 is not that player's"
+        ));
+    }
+    match trust {
+        Some(SavedTrust::InForce { .. }) if villain.is_none() => {
+            Err("a trust level is saved as in force, but there is no read to trust below 1".into())
+        }
+        Some(SavedTrust::InForce { free, .. }) => Ok(villain.filter(|_| free)),
+        _ => Ok(free_villain),
+    }
+}
+
+fn write_slice(w: &mut BufWriter<std::fs::File>, slice: &[f32]) -> Result<(), String> {
+    w.write_all(&(slice.len() as u64).to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    // f32 slice as raw little-endian bytes
+    let bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) };
+    w.write_all(bytes).map_err(|e| e.to_string())
 }
 
 impl Solver {
@@ -815,7 +1047,8 @@ impl Solver {
                             Store::I16 { q, scale } => {
                                 let sc = unsafe { scale.read_at(src_idx as usize) };
                                 let qs = unsafe { q.read_slice(off, n) };
-                                enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                                enc.write_all(&sc.to_le_bytes())
+                                    .map_err(|e| e.to_string())?;
                                 let bytes: &[u8] = unsafe {
                                     std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
                                 };
@@ -825,12 +1058,10 @@ impl Solver {
                                 tmp_i16.resize(n, 0);
                                 let src = unsafe { b.read_slice(off, n) };
                                 let sc = encode_i16(src, &mut tmp_i16);
-                                enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                                enc.write_all(&sc.to_le_bytes())
+                                    .map_err(|e| e.to_string())?;
                                 let bytes: &[u8] = unsafe {
-                                    std::slice::from_raw_parts(
-                                        tmp_i16.as_ptr() as *const u8,
-                                        n * 2,
-                                    )
+                                    std::slice::from_raw_parts(tmp_i16.as_ptr() as *const u8, n * 2)
                                 };
                                 enc.write_all(bytes).map_err(|e| e.to_string())?;
                             }
@@ -842,7 +1073,8 @@ impl Solver {
                             Store::U16 { q, scale } => {
                                 let sc = unsafe { scale.read_at(src_idx as usize) };
                                 let qs = unsafe { q.read_slice(off, n) };
-                                enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                                enc.write_all(&sc.to_le_bytes())
+                                    .map_err(|e| e.to_string())?;
                                 let bytes: &[u8] = unsafe {
                                     std::slice::from_raw_parts(qs.as_ptr() as *const u8, n * 2)
                                 };
@@ -852,12 +1084,10 @@ impl Solver {
                                 tmp_u16.resize(n, 0);
                                 let src = unsafe { b.read_slice(off, n) };
                                 let sc = encode_u16(src, &mut tmp_u16);
-                                enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                                enc.write_all(&sc.to_le_bytes())
+                                    .map_err(|e| e.to_string())?;
                                 let bytes: &[u8] = unsafe {
-                                    std::slice::from_raw_parts(
-                                        tmp_u16.as_ptr() as *const u8,
-                                        n * 2,
-                                    )
+                                    std::slice::from_raw_parts(tmp_u16.as_ptr() as *const u8, n * 2)
                                 };
                                 enc.write_all(bytes).map_err(|e| e.to_string())?;
                             }
@@ -870,7 +1100,8 @@ impl Solver {
                         self.read_node_f32(&self.regrets[p], node_idx, node, &mut tmp_f32[..n]);
                         tmp_i16.resize(n, 0);
                         let sc = encode_i16(&tmp_f32[..n], &mut tmp_i16);
-                        enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                        enc.write_all(&sc.to_le_bytes())
+                            .map_err(|e| e.to_string())?;
                         let bytes: &[u8] = unsafe {
                             std::slice::from_raw_parts(tmp_i16.as_ptr() as *const u8, n * 2)
                         };
@@ -879,7 +1110,8 @@ impl Solver {
                         self.read_node_f32(&self.strat[p], node_idx, node, &mut tmp_f32[..n]);
                         tmp_u16.resize(n, 0);
                         let sc = encode_u16(&tmp_f32[..n], &mut tmp_u16);
-                        enc.write_all(&sc.to_le_bytes()).map_err(|e| e.to_string())?;
+                        enc.write_all(&sc.to_le_bytes())
+                            .map_err(|e| e.to_string())?;
                         let bytes: &[u8] = unsafe {
                             std::slice::from_raw_parts(tmp_u16.as_ptr() as *const u8, n * 2)
                         };
@@ -985,8 +1217,7 @@ impl Solver {
                     let nh = spot.hands[p].len();
                     let active_reach = if p == 0 { reach0 } else { reach1 };
 
-                    if node.street == 2
-                        && !active_reach.iter().any(|&r| r > COMPACT_ZERO_REACH_EPS)
+                    if node.street == 2 && !active_reach.iter().any(|&r| r > COMPACT_ZERO_REACH_EPS)
                     {
                         return Ok(());
                     }
@@ -1004,8 +1235,8 @@ impl Solver {
                             for i in 0..nh {
                                 let mut sum = 0u32;
                                 for a in 1..na {
-                                    let q = (sigma[a * nh + i].clamp(0.0, 1.0) * 65535.0)
-                                        .round() as u32;
+                                    let q = (sigma[a * nh + i].clamp(0.0, 1.0) * 65535.0).round()
+                                        as u32;
                                     ctx.q16_buf[(a - 1) * nh + i] = q as u16;
                                     sum += q;
                                 }
@@ -1048,8 +1279,8 @@ impl Solver {
                                 }
                                 let mut sum = 0u32;
                                 for a in 1..na {
-                                    let q = (sigma[a * nh + i].clamp(0.0, 1.0) * 255.0)
-                                        .round() as u32;
+                                    let q =
+                                        (sigma[a * nh + i].clamp(0.0, 1.0) * 255.0).round() as u32;
                                     ctx.q8_buf[(a - 1) * nh + i] = q as u8;
                                     sum += q;
                                 }
@@ -1174,7 +1405,13 @@ impl Solver {
             f32_pool: Vec::new(),
         };
         let spot = &*self.spot;
-        dfs(&mut ctx, 0, Dealt::default(), &spot.weights[0], &spot.weights[1])?;
+        dfs(
+            &mut ctx,
+            0,
+            Dealt::default(),
+            &spot.weights[0],
+            &spot.weights[1],
+        )?;
         ctx.enc
             .write_all(&u32::MAX.to_le_bytes())
             .map_err(|e| e.to_string())?;
@@ -1193,29 +1430,61 @@ impl Solver {
             self.expand_compact_iso();
         }
         self.ensure_symmetric();
-        // Stage into `{path}.tmp`, then rename over the destination (the
-        // idiom the server's report writer uses): creating the destination
-        // directly truncates the previous valid save BEFORE the new bytes
-        // exist, so disk-full or a kill mid-write destroyed the only copy.
-        let tmp = format!("{path}.tmp");
-        let res = self
-            .write_save(&tmp)
-            .and_then(|()| std::fs::rename(&tmp, path).map_err(|e| e.to_string()));
-        if res.is_err() {
-            std::fs::remove_file(&tmp).ok();
-        }
-        res
+        replace_file(path, |w| self.write_full(w))
     }
 
-    fn write_save(&self, path: &str) -> Result<(), String> {
-        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-        let mut w = BufWriter::new(file);
-        let magic = if self.spot.config.tree.icm.is_some() {
-            MAGIC_ICM
+    /// Write the solved spot to `path` in the small kind, with the accuracy
+    /// it was measured at (percent of the pot) if that is known.
+    ///
+    /// What each hand does is kept to about a tenth of a percent, and what it
+    /// hardly ever does to a factor of two or so, so the loaded solve answers
+    /// what this one does, also to a player model put on it. Its regrets are a
+    /// stand-in: solving on takes a little longer than from a full save.
+    ///
+    /// With "trust the read" below 100% the level and the free villain go
+    /// with it, so that it is the same game that goes on.
+    pub fn save_small(&self, path: &str, exploit_pct: Option<f64>) -> Result<(), String> {
+        let tree = &self.spot.config.tree;
+        let rnr = self.rnr_active();
+        let magic = if tree.seven_deuce.is_some() {
+            MAGIC_SEVEN_DEUCE_SMALL
+        } else if rnr.is_none() {
+            MAGIC_SMALL
+        } else if tree.side_gains.is_some() {
+            MAGIC_TRUST_SIDE_GAME_SMALL
         } else {
-            MAGIC
+            MAGIC_TRUST_SMALL
         };
-        w.write_all(magic).map_err(|e| e.to_string())?;
+        let mut header = Header {
+            free_villain: None,
+            exploit_pct,
+            shape: Some(shape(&self.spot)),
+            regret_sizes: Some(true),
+            ..self.header()
+        };
+        if let Some(r) = rnr {
+            header.trust = Some(SavedTrust::InForce {
+                level: r.trust,
+                free: self.free_in_force().is_some(),
+            });
+        }
+        replace_file(path, |w| {
+            w.write_all(magic).map_err(|e| e.to_string())?;
+            write_header(w, &header)?;
+            let traces = has_traces(magic);
+            Played::all(self)
+                .try_for_each(|play| pack::write(&play, self.algo, self.iteration, traces, w))
+        })
+    }
+
+    /// The free villain a save holds: the one in force. One the next round
+    /// would drop stays out.
+    fn free_in_force(&self) -> Option<&FreeArenas> {
+        let villain = self.rnr_active()?.villain;
+        (self.free_arenas.as_deref()).filter(|f| f.villain == villain)
+    }
+
+    fn header(&self) -> Header {
         // Node-index order, not HashMap order: the header is part of the file
         // identity, and a load-then-save round trip must reproduce it byte for
         // byte even with several locks.
@@ -1228,7 +1497,7 @@ impl Solver {
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         lock_labels.sort_unstable_by_key(|(idx, _)| *idx);
-        let header = Header {
+        Header {
             config: self.spot.config.clone(),
             iteration: self.iteration,
             algo: Some(self.algo.name().to_string()),
@@ -1239,33 +1508,44 @@ impl Solver {
             lines: self.spot.lines.clone(),
             board_swaps: self.spot.symmetry_moves_board().then_some(true),
             locks_moved: self.locks_moved().then_some(true),
+            trust: self.trust().map(SavedTrust::Level),
+            free_villain: self.free_in_force().map(|f| f.villain),
+            exploit_pct: None,
+            shape: None,
+            regret_sizes: None,
+        }
+    }
+
+    fn write_full(&self, w: &mut BufWriter<std::fs::File>) -> Result<(), String> {
+        let magic = if self.spot.config.tree.seven_deuce.is_some() {
+            MAGIC_SEVEN_DEUCE
+        } else if self.rnr_active().is_some() {
+            MAGIC_TRUST
+        } else if self.spot.config.tree.icm.is_some() {
+            MAGIC_ICM
+        } else if self.spot.config.tree.side_gains.is_some() {
+            MAGIC_SIDE_GAME
+        } else {
+            MAGIC
         };
-        let hjson = serde_json::to_string(&header).map_err(|e| e.to_string())?;
-        w.write_all(hjson.as_bytes()).map_err(|e| e.to_string())?;
-        w.write_all(b"\n").map_err(|e| e.to_string())?;
-        for (store, p) in [
+        w.write_all(magic).map_err(|e| e.to_string())?;
+        write_header(w, &self.header())?;
+        let mut arenas = vec![
             (&self.regrets[0], 0usize),
             (&self.regrets[1], 1),
             (&self.strat[0], 0),
             (&self.strat[1], 1),
-        ] {
-            let write_slice = |w: &mut BufWriter<std::fs::File>, slice: &[f32]| {
-                w.write_all(&(slice.len() as u64).to_le_bytes())
-                    .map_err(|e| e.to_string())?;
-                // f32 slice as raw little-endian bytes
-                let bytes: &[u8] = unsafe {
-                    std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4)
-                };
-                w.write_all(bytes).map_err(|e| e.to_string())
-            };
+        ];
+        if let Some(f) = self.free_in_force() {
+            arenas.extend([(&f.regrets, f.villain), (&f.strat, f.villain)]);
+        }
+        for (store, p) in arenas {
             match store {
-                Store::F32(b) => write_slice(&mut w, b.as_slice())?,
-                _ => write_slice(&mut w, &self.arena_to_f32(store, p))?,
+                Store::F32(b) => write_slice(w, b.as_slice())?,
+                _ => write_slice(w, &self.arena_to_f32(store, p))?,
             }
         }
-        w.flush().map_err(|e| e.to_string())?;
-        // the data must be durable before the rename unlinks the old save
-        w.get_ref().sync_all().map_err(|e| e.to_string())
+        Ok(())
     }
 
     pub fn load(path: &str) -> Result<Solver, String> {
@@ -1314,30 +1594,45 @@ impl Solver {
         let stream = std::io::Cursor::new(head).chain(r);
         if head == [0x28, 0xB5, 0x2F, 0xFD] {
             let decoder = zstd::stream::read::Decoder::new(stream).map_err(|e| e.to_string())?;
-            return Self::read_progress(decoder, storage, bytes_total, bytes_counter, expected_mode, on_progress);
+            return Self::read_progress(
+                decoder,
+                storage,
+                bytes_total,
+                bytes_counter,
+                expected_mode,
+                on_progress,
+            );
         }
-        Self::read_progress(stream, storage, bytes_total, bytes_counter, expected_mode, on_progress)
+        Self::read_progress(
+            stream,
+            storage,
+            bytes_total,
+            bytes_counter,
+            expected_mode,
+            on_progress,
+        )
     }
 
     pub fn load_from_reader<R: Read>(r: &mut R, storage: Storage) -> Result<Solver, String> {
         let count = Arc::new(AtomicU64::new(0));
-        let reader = CountingReader { inner: r, count: count.clone() };
+        let reader = CountingReader {
+            inner: r,
+            count: count.clone(),
+        };
         Self::read_progress(reader, storage, 0, count, None, |_| {})
     }
 
     fn read_progress<R: Read, F: FnMut(LoadProgress)>(
-        mut r: R, storage: Storage, bytes_total: u64, bytes_counter: Arc<AtomicU64>,
-        expected_mode: Option<SaveMode>, mut on_progress: F,
+        mut r: R,
+        storage: Storage,
+        bytes_total: u64,
+        bytes_counter: Arc<AtomicU64>,
+        expected_mode: Option<SaveMode>,
+        mut on_progress: F,
     ) -> Result<Solver, String> {
         let mut magic = [0u8; 10];
         r.read_exact(&mut magic).map_err(|e| e.to_string())?;
-        if magic == MAGIC_V4 {
-            return Self::load_v4(&mut r, storage, bytes_total, &bytes_counter, expected_mode, &mut on_progress);
-        }
-        if expected_mode.is_some() {
-            return Err("input must be a full Compact GTO archive".into());
-        }
-        if magic != MAGIC && magic != MAGIC_ICM {
+        if !known_magic(&magic) {
             return Err("not a solver save file".to_string());
         }
         let mut header_line = Vec::new();
@@ -1348,6 +1643,24 @@ impl Solver {
                 break;
             }
             header_line.push(b[0]);
+        }
+        // A side-game full save uses the same magic, but lacks the local mode field.
+        if magic == MAGIC_V4
+            && serde_json::from_slice::<serde_json::Value>(&header_line)
+                .is_ok_and(|h| h.get("mode").is_some())
+        {
+            return Self::load_v4(
+                &mut r,
+                &header_line,
+                storage,
+                bytes_total,
+                &bytes_counter,
+                expected_mode,
+                &mut on_progress,
+            );
+        }
+        if expected_mode.is_some() {
+            return Err("input must be a full Compact GTO archive".into());
         }
         let header: Header =
             serde_json::from_slice(&header_line).map_err(|e| format!("bad header: {e}"))?;
@@ -1373,9 +1686,23 @@ impl Solver {
         } else {
             Spot::new_with_lines_lenient(config, &header.lines, None)?
         };
+        let small = is_small(&magic);
+        if small {
+            fits(&spot, header.shape)?;
+        }
         // Refuse malformed lock entries here, while no state depends on them:
         // installed unchecked they would panic at the first query instead.
         validate_locks(&spot, &header.locks).map_err(|e| format!("bad lock section: {e}"))?;
+        validate_lock_labels(&spot, &header.locks, &header.lock_labels)
+            .map_err(|e| format!("bad lock_labels section: {e}"))?;
+        let free = validate_trust(
+            &magic,
+            &spot,
+            &header.lock_labels,
+            header.trust,
+            header.free_villain,
+        )
+        .map_err(|e| format!("bad header: {e}"))?;
         let mut solver = Solver::with_storage_uncompacted(Arc::new(spot), storage);
         solver.iteration = header.iteration;
         // A save without these fields predates them and was solved with the
@@ -1405,69 +1732,38 @@ impl Solver {
         solver.lock_labels = header.lock_labels.into_iter().collect();
         solver.positions = header.positions;
         solver.locks_moved = header.locks_moved.unwrap_or(false);
+        solver.trust = header.trust.map(SavedTrust::level);
+        if free.is_some() {
+            solver.sync_free_arenas(solver.rnr_active());
+        }
         if !solver.locks.is_empty() {
             // sibling branches must re-materialize the locked sigmas
             solver.mark_sym_dirty();
         }
-        for arena in [0usize, 1, 2, 3] {
-            let p = arena % 2;
-            let mut len_bytes = [0u8; 8];
-            r.read_exact(&mut len_bytes).map_err(|e| e.to_string())?;
-            let len = u64::from_le_bytes(len_bytes) as usize;
-            let expected = solver.spot.tree.data_size[p] as usize;
-            if len != expected {
-                return Err(format!(
-                    "arena size mismatch: file {len}, expected {expected} (tree config changed?)"
-                ));
-            }
-            let store = match arena {
-                0 | 1 => &solver.regrets[p],
-                _ => &solver.strat[p],
+        if small {
+            let holds = pack::Holds {
+                traces: has_traces(&magic),
+                sizes: header.regret_sizes.unwrap_or(false),
             };
-            if let Store::F32(b) = store {
-                // This solver is still private to the loader. Read directly
-                // into its arena; an incomplete read drops the whole solver.
-                // No extra full-size allocation or copy is needed for f32.
-                let bytes: &mut [u8] = unsafe {
-                    std::slice::from_raw_parts_mut(b.slice(0, len).as_mut_ptr() as *mut u8, len * 4)
-                };
-                for chunk in bytes.chunks_mut(4 * 1024 * 1024) {
-                    r.read_exact(chunk).map_err(|e| e.to_string())?;
-                    on_progress(LoadProgress {
-                        phase: "arenas",
-                        bytes_read: bytes_counter.load(Ordering::Relaxed),
-                        bytes_total,
-                        nodes_done: 0,
-                        nodes_total: 0,
-                    });
-                }
-                continue;
+            for play in Played::all(&solver) {
+                pack::read(&play, solver.algo, solver.iteration, holds, &mut r)?;
             }
-            let mut buf = vec![0f32; len];
-            {
-                let bytes: &mut [u8] =
-                    unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, len * 4) };
-                for chunk in bytes.chunks_mut(4 * 1024 * 1024) {
-                    r.read_exact(chunk).map_err(|e| e.to_string())?;
-                    on_progress(LoadProgress {
-                        phase: "arenas",
-                        bytes_read: bytes_counter.load(Ordering::Relaxed),
-                        bytes_total,
-                        nodes_done: 0,
-                        nodes_total: 0,
-                    });
-                }
-            }
-            let nh = solver.spot.hands[p].len();
-            for (idx, node) in solver.spot.tree.nodes.iter().enumerate() {
-                if node.kind == KIND_ACTION && node.player as usize == p {
-                    let n = node.num_children as usize * nh;
-                    let off = node.data_offset as usize;
-                    unsafe {
-                        store.write_f32(idx as u32, node.data_offset, n, &buf[off..off + n]);
-                    }
-                }
-            }
+            pack::at_end(&mut r)?;
+            // it holds the branches the solver walks and no others
+            solver.mark_sym_dirty();
+            return Ok(solver);
+        }
+        let mut arenas = vec![
+            (&solver.regrets[0], 0usize),
+            (&solver.regrets[1], 1),
+            (&solver.strat[0], 0),
+            (&solver.strat[1], 1),
+        ];
+        if let Some(f) = solver.free_arenas.as_deref() {
+            arenas.extend([(&f.regrets, f.villain), (&f.strat, f.villain)]);
+        }
+        for (store, p) in arenas {
+            solver.read_arena(&mut r, store, p)?;
         }
         on_progress(LoadProgress {
             phase: "finish",
@@ -1481,23 +1777,15 @@ impl Solver {
 
     fn load_v4<R: Read, F: FnMut(LoadProgress)>(
         r: &mut R,
+        header_line: &[u8],
         storage: Storage,
         bytes_total: u64,
         bytes_counter: &Arc<AtomicU64>,
         expected_mode: Option<SaveMode>,
         on_progress: &mut F,
     ) -> Result<Solver, String> {
-        let mut header_line = Vec::new();
-        loop {
-            let mut b = [0u8; 1];
-            r.read_exact(&mut b).map_err(|e| e.to_string())?;
-            if b[0] == b'\n' {
-                break;
-            }
-            header_line.push(b[0]);
-        }
         let header: HeaderV4 =
-            serde_json::from_slice(&header_line).map_err(|e| format!("bad v4 header: {e}"))?;
+            serde_json::from_slice(header_line).map_err(|e| format!("bad v4 header: {e}"))?;
         if expected_mode.is_some_and(|mode| header.mode != mode) {
             return Err("input must be a full Compact GTO archive".into());
         }
@@ -1587,10 +1875,14 @@ impl Solver {
                     .get(node_idx as usize)
                     .ok_or_else(|| format!("v4 compact node_idx {node_idx} out of range"))?;
                 if node.kind != KIND_ACTION {
-                    return Err(format!("v4 compact node_idx {node_idx} is not an action node"));
+                    return Err(format!(
+                        "v4 compact node_idx {node_idx} is not an action node"
+                    ));
                 }
                 if solver.is_small_save && node.street >= 2 {
-                    return Err(format!("Small Compact payload contains River node {node_idx}"));
+                    return Err(format!(
+                        "Small Compact payload contains River node {node_idx}"
+                    ));
                 }
                 let p = node.player as usize;
                 let na = node.num_children as usize;
@@ -1850,5 +2142,172 @@ impl Solver {
         });
 
         Ok(solver)
+    }
+
+    /// Read one arena section into `store`, an arena of player `p`.
+    fn read_arena(&self, r: &mut impl Read, store: &Store, p: usize) -> Result<(), String> {
+        let mut len_bytes = [0u8; 8];
+        r.read_exact(&mut len_bytes).map_err(|e| e.to_string())?;
+        let len = u64::from_le_bytes(len_bytes) as usize;
+        let expected = self.spot.tree.data_size[p] as usize;
+        if len != expected {
+            return Err(format!(
+                "arena size mismatch: file {len}, expected {expected} (tree config changed?)"
+            ));
+        }
+        if let Store::F32(b) = store {
+            // This solver is still private to the loader. Read directly
+            // into its arena; an incomplete read drops the whole solver.
+            // No extra full-size allocation or copy is needed for f32.
+            let bytes: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(b.slice(0, len).as_mut_ptr() as *mut u8, len * 4)
+            };
+            return r.read_exact(bytes).map_err(|e| e.to_string());
+        }
+        let mut buf = vec![0f32; len];
+        {
+            let bytes: &mut [u8] =
+                unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, len * 4) };
+            r.read_exact(bytes).map_err(|e| e.to_string())?;
+        }
+        let nh = self.spot.hands[p].len();
+        for (idx, node) in self.spot.tree.nodes.iter().enumerate() {
+            if node.kind == KIND_ACTION && node.player as usize == p {
+                let n = node.num_children as usize * nh;
+                let off = node.data_offset as usize;
+                unsafe {
+                    store.write_f32(idx as u32, node.data_offset, n, &buf[off..off + n]);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn write_header(w: &mut impl Write, header: &Header) -> Result<(), String> {
+    let line = serde_json::to_string(header).map_err(|e| e.to_string())?;
+    writeln!(w, "{line}").map_err(|e| e.to_string())
+}
+
+/// Write a file under a name that may be taken: into `{path}.tmp`, then
+/// renamed over the destination (the idiom the server's report writer uses).
+/// Creating the destination directly truncates the previous valid save BEFORE
+/// the new bytes exist, so disk-full or a kill mid-write destroyed the only
+/// copy.
+fn replace_file(
+    path: &str,
+    write: impl FnOnce(&mut BufWriter<std::fs::File>) -> Result<(), String>,
+) -> Result<(), String> {
+    let tmp = format!("{path}.tmp");
+    let all = || {
+        let file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut w = BufWriter::new(file);
+        write(&mut w)?;
+        w.flush().map_err(|e| e.to_string())?;
+        // the data must be durable before the rename unlinks the old save
+        w.get_ref().sync_all().map_err(|e| e.to_string())?;
+        drop(w);
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    };
+    let res = all();
+    if res.is_err() {
+        std::fs::remove_file(&tmp).ok();
+    }
+    res
+}
+
+/// What a small save packs of a solve: the play of the two players, or that of
+/// the free villain.
+struct Played<'a> {
+    solver: &'a Solver,
+    /// The free villain. The other player's play is packed with the first.
+    free: Option<usize>,
+}
+
+impl Played<'_> {
+    /// All a small save holds of `solver`, in the order it is written.
+    fn all(solver: &Solver) -> impl Iterator<Item = Played<'_>> {
+        let free = solver.free_in_force().map(|f| Some(f.villain));
+        [None]
+            .into_iter()
+            .chain(free)
+            .map(move |free| Played { solver, free })
+    }
+}
+
+impl PackedSolve for Played<'_> {
+    fn hands(&self) -> &[Vec<HandInfo>] {
+        &self.solver.spot.hands
+    }
+
+    fn weights(&self) -> &[Vec<f32>] {
+        &self.solver.spot.weights
+    }
+
+    fn packs(&self, player: usize) -> bool {
+        self.free.is_none_or(|villain| villain == player)
+    }
+
+    fn step(&self, node: u32) -> Step {
+        let node = &self.solver.spot.tree.nodes[node as usize];
+        match node.kind {
+            KIND_ACTION => Step::Decision {
+                player: node.player as usize,
+                actions: node.num_children as usize,
+            },
+            KIND_CHANCE => Step::Deal,
+            _ => Step::End,
+        }
+    }
+
+    fn after(&self, node: u32, a: usize) -> u32 {
+        let tree = &self.solver.spot.tree;
+        tree.children[tree.nodes[node as usize].children_start as usize + a]
+    }
+
+    fn deals(&self, node: u32, dealt: &[u8]) -> Vec<(u8, u32)> {
+        let spot = &*self.solver.spot;
+        let at = (dealt.iter()).fold(Dealt::default(), |d, &c| d.push(c));
+        // the solver walks one card of each group that is alike by suit
+        let swaps = match self.solver.use_isomorphism {
+            true => spot.perms_fixing(&at),
+            false => Vec::new(),
+        };
+        (0..52u8)
+            .map(|c| (c, self.after(node, c as usize)))
+            .filter(|&(c, child)| {
+                child != SENTINEL
+                    && !dealt.contains(&c)
+                    && (swaps.iter()).all(|&k| permute_card(c, &spot.suit_perms[k]) >= c)
+            })
+            .collect()
+    }
+
+    fn to_come(&self) -> usize {
+        5 - self.solver.spot.board.len()
+    }
+
+    fn read(&self, node: u32, shares: &mut [f32], regrets: &mut [f32]) {
+        let n = &self.solver.spot.tree.nodes[node as usize];
+        let (store, sums, _) = (self.solver).arenas(n.player as usize, self.free.is_some());
+        let offset = self.solver.data_off(node, n);
+        self.solver.strategy_from_at(sums, offset, n, shares);
+        // SAFETY: nothing writes the arenas while a save is made of them
+        unsafe { store.read_f32(node, offset, regrets.len(), regrets) };
+    }
+
+    fn write(&self, node: u32, sums: &[f32], regrets: &[f32]) {
+        let n = &self.solver.spot.tree.nodes[node as usize];
+        let (store, strat, _) = (self.solver).arenas(n.player as usize, self.free.is_some());
+        // SAFETY: every node is written once, and nodes share no entry
+        unsafe {
+            strat.write_f32(node, n.data_offset, sums.len(), sums);
+            store.write_f32(node, n.data_offset, regrets.len(), regrets);
+        }
+    }
+
+    fn lock(&self, node: u32) -> Option<&[f32]> {
+        let lock = self.solver.lock_view(node, self.free.is_some());
+        lock.map(Vec::as_slice)
     }
 }

@@ -4,7 +4,7 @@
 import { cellInfo, cellCombos, comboIndex, cardToString, cardFromString,
          rank, suit, RANKS, SUIT_GLYPH, SUITS } from './cards.js';
 import { api, toast } from './api.js';
-import { cleanPositions, positionLabel, samePositions } from './positions.js';
+import { cleanName, cleanPositions, positionLabel, samePositions } from './positions.js';
 import { placeGridTip } from './tip_place.js';
 import { paintGridText, remeasureGridText, textOn, BLACK } from './cell_text.js';
 import { GAINS, WHY_COLORS, WHY_REST, WHY_PENDING, WHY_COST, gainsKey,
@@ -13,6 +13,8 @@ import { GAINS, WHY_COLORS, WHY_REST, WHY_PENDING, WHY_COST, gainsKey,
          partLabel, betType, typeLabel, sortOfGroups, rangeBet, rangeBetText, MIXES } from './why.js';
 import { hasContextualBetting, rootBettingEvidence } from './postflop_context.js';
 import { rangeStats, compareRows } from './range_compare.js';
+import { evMode, evTip, NO_EQR } from './postflop_ev.js';
+import { liveNote, rereadDue, shownPct } from './live_solve.js';
 import { classify, suitTags, MADE_LABELS, MADE_ORDER, DRAW_LABELS, DRAW_ORDER,
          EQS_LABELS, EQA_LABELS } from './classify.js';
 
@@ -36,7 +38,8 @@ const BET_SHADES = {
 // act is cyan, the second amber, the last green.
 const EQ_COLORS = ['#8edced', '#46b556'];
 const EQ_COLORS_3 = ['#8edced', '#f2a23a', '#46b556'];
-const playerColor = (p, np) => (np === 3 ? EQ_COLORS_3 : EQ_COLORS)[p];
+const EQ_COLORS_4 = ['#8edced', '#f2a23a', '#c2a4ff', '#46b556'];
+const playerColor = (p, np) => (np === 4 ? EQ_COLORS_4 : np === 3 ? EQ_COLORS_3 : EQ_COLORS)[p];
 /** "BB", "BB and CO": names in a sentence. */
 const joinNames = names => names.length <= 1 ? (names[0] || '')
   : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
@@ -119,7 +122,9 @@ export function freezeableAncestors(path, pathLabels, board, isLocked, isOwn = (
   return n;
 }
 
-/** Tooltips of the modes that name the opposition: [two players, three]. */
+const valueTip = browser => evTip(evMode(browser.currentSpot?.()), browser.np);
+
+/** Tooltips of the modes that name the opposition: [two players, more]. */
 const MODE_TIPS = {
   eq: [
     "Equity at showdown vs the opponent's current range if all betting stopped. Compare with EV to see which hands over/under-realize their equity.",
@@ -127,7 +132,7 @@ const MODE_TIPS = {
   ],
   exploit: [
     'The best play for the player whose hands are showing, against the other player as that player plays now, locks included. It needs no solve. Lock how someone plays, then read here what beats it. The number is what each hand gains.',
-    'The best play for the player whose hands are showing, against the other two players as they play now. It needs no solve. The number is what each hand gains.',
+    'The best play for the player whose hands are showing, against the other players as they play now, locks included. It needs no solve. The number is what each hand gains.',
   ],
 };
 
@@ -137,13 +142,19 @@ export class Browser {
     /** The app's persistent failure surface (app.js reportError); falls back to
      *  a toast when the browser is constructed on its own. */
     this.onError = hooks.onError || null;
+    this.currentSpot = hooks.currentSpot; // the open solve, even if SETUP has changed
     this.path = [];        // the node currently VIEWED (a prefix of `line`)
     this.line = [];        // the full navigated line (cursor can sit anywhere on it)
     this.lineHistory = null; // cached node history for the whole line (ribbon source)
     this.preflop = null;   // {oop, ip, potBb, effStackBb, segments} from preflop study setup, else null
-    this.seats = null;     // seat names of a three-player spot, in the order they act
+    this.seats = null;     // seat names of a multiway spot, in the order they act
     this.positions = null; // [first, last] position names of a two-player spot, else null
     this.view = null;
+    // a solve that is running (followSolve): its last status and its aim; how
+    // accurate it was when what is on screen was read (`shown`), how many
+    // solves had ended by then, when that was and how long it took; the last
+    // read, how many are not answered yet and a wait for the next
+    this.live = { st: null, target: null, shown: null, ended: null, last: 0, took: 0, read: null, reading: 0, timer: null };
     this._refreshGen = 0;  // serializes overlapping /api/node refreshes (stale-response guard)
     this.lockHistory = null; // server's lock undo/redo stacks (labels), see setLockHistory
     this.lockStepBusy = false;
@@ -166,8 +177,13 @@ export class Browser {
     this.lockScope = 'range';   // with filters on and nothing picked: 'range' | 'filtered'
     this.locksView = null;      // GET /api/locks/list; null against an older server
     this.serverLevel = null;    // what the running server can do (see version.js)
-    api.version().then(v => { this.serverLevel = v?.server_level ?? 0; })
-      .catch(() => { this.serverLevel = 0; });
+    api.version().then(v => {
+      this.serverLevel = v?.server_level ?? 0;
+      if (this.view && this.multiway) this.renderActions();
+    }).catch(() => {
+      this.serverLevel = 0;
+      if (this.view && this.multiway) this.renderActions();
+    });
     this.lockLabels = [];       // GET /api/locks labels (one per locked node)
     this.lockCells = new Map(); // node label -> cells its per-hand lock covers
     try {
@@ -239,7 +255,10 @@ export class Browser {
           e.preventDefault();
         }
       }, { passive: false });
-      window.addEventListener('resize', () => this.updateHistNav());
+      window.addEventListener('resize', () => {
+        if (this.np === 4) revealHistoryStep(this.els.history);
+        this.updateHistNav();
+      });
     }
     window.addEventListener('resize', () => this.drawEquityChart());
     // keyboard: Backspace = step back one node, Escape = unpin
@@ -364,6 +383,11 @@ export class Browser {
   /** Browse-owned chrome: pending-lock bar, no-spot panel and the filtered-share
    *  line. Built here so every element the view reads has one owner. */
   buildBrowseChrome() {
+    // a button held down (a click, a drag over the grid): no repaint under it
+    window.addEventListener('pointerdown', () => { this._pressed = true; }, true);
+    for (const ev of ['pointerup', 'pointercancel', 'blur']) {
+      window.addEventListener(ev, () => { this._pressed = false; }, true);
+    }
     if (this.els.matrix?.after) {
       this.emptyEl = document.createElement('div');
       this.emptyEl.style.cssText =
@@ -392,6 +416,11 @@ export class Browser {
       this.staleNote.setAttribute('role', 'status');
       this.staleNote.style.display = 'none';
       this.els.matrix.before(this.staleNote);
+      // the same line while a solve is running (see followSolve)
+      this.liveNoteEl = document.createElement('div');
+      this.liveNoteEl.className = 'stale-note live';
+      this.liveNoteEl.style.display = 'none';
+      this.els.matrix.before(this.liveNoteEl);
     }
     const host = document.getElementById('view-browse');
     const top = host?.querySelector('.browse-top');
@@ -500,6 +529,9 @@ export class Browser {
    *  solve, and the list of locks says so until one has run. */
   noteLockEdit() {
     this.pendingLockEdits += 1;
+    // the last status is from before this lock and says nothing of what is read next
+    const st = this.live.st;
+    if (shownPct(st) != null) this.live.st = { ...st, shown_pct: null };
     if (this._pendingBase == null) {
       const gen = ++this._pendingGen;
       api.status().then(st => {
@@ -569,7 +601,11 @@ export class Browser {
       this._locksBarKey = null;
       return;
     }
-    const dial = modelChip !== null ? this.modelDial?.() || null : null;
+    // Trust the read hangs off the model's chip, also when this page does not
+    // know the model by name (a save opened in another browser).
+    const dialFor = shown && lv && this.villainLocked !== null && profile[this.villainLocked]
+      ? this.villainLocked : null;
+    const dial = dialFor !== null ? this.modelDial?.() || null : null;
     // repaint only on a real change: this runs on every status poll, and a
     // rebuilt bar would drop the tooltip or the focus the user has on it
     const key = JSON.stringify([lv, lv ? null : labels, pending, solve, this.path, this.player,
@@ -631,8 +667,12 @@ export class Browser {
             });
           return;
         }
-        chip(`${who} · every decision · plays like a player model`,
-          `${n} of ${who}'s decisions are locked to the model's bet, fold and raise rates.`, { remove, removeTip });
+        const own = dialFor === p ? dial : null;
+        chip(`${who} · every decision · plays like a player model${own ? ` \u00b7 ${own.label} \u25be` : ''}`,
+          `${n} of ${who}'s decisions are locked to the model's bet, fold and raise rates.` +
+          (own ? ' Click for trust the read and SWEEP.' : ''), {
+            model: !!own, go: own ? () => this.onModelChip?.() : null, remove, removeTip,
+          });
       });
       for (const l of lv.locks) {
         const who = this.posLabel(l.player);
@@ -684,7 +724,7 @@ export class Browser {
       again.textContent = solve.label;
       again.dataset.tip = solve.drift
         ? 'Setup no longer matches the tree you locked, so solving builds a new tree and drops these locks. To keep them, put Setup back the way it was.'
-        : 'The solve on screen is from before your last lock change. Solve again with the locks in place, so both players adjust around them.';
+        : `The solve on screen is from before your last lock change. Solve again with the locks in place, so ${this.multiway ? 'all players' : 'both players'} adjust around them.`;
       again.addEventListener('click', () => document.getElementById('btn-solve-top')?.click());
       next.appendChild(again);
     }
@@ -705,6 +745,7 @@ export class Browser {
    *  small note at the far end of the LOCKS row was easy to miss, and the old
    *  ranges read as the answer to the lock. */
   renderStaleNote() {
+    this.renderLiveNote();
     const note = this.staleNote;
     if (!note) return;
     const on = this.staleSolve();
@@ -746,11 +787,32 @@ export class Browser {
     } catch (e) { this.fail(e); }
   }
 
-  /** Clear the note once a solve has finished past the edits' baseline. */
+  /** Clear the note once a solve has finished past the edits' baseline.
+   *  In multiway sessions, the server's `locks_moved` flag is checked on
+   *  every refresh so loaded saves, multi-tab edits, stopped solves, and
+   *  completed re-solves always stay in sync. */
   clearPendingAfterSolve() {
-    if (!this.pendingLockEdits || this._pendingBase == null) return;
+    if (!this.multiway && (!this.pendingLockEdits || this._pendingBase == null)) return;
     const base = this._pendingBase;
+    const gen = this._refreshGen;
     api.status().then(st => {
+      if (gen !== this._refreshGen) return;
+      if (this.multiway && typeof st.locks_moved === 'boolean') {
+        if (st.locks_moved) {
+          if (!this.pendingLockEdits) {
+            this.pendingLockEdits = 1;
+            this._pendingBase = solvesEnded(st);
+            this.renderLocksBar();
+          }
+          return;
+        }
+        if (this.pendingLockEdits && st.state !== 'running') {
+          this.pendingLockEdits = 0;
+          this._pendingBase = null;
+          this.renderLocksBar();
+        }
+        return;
+      }
       if (st.state === 'running' || solvesEnded(st) <= base) return;
       this.pendingLockEdits = 0;
       this._pendingBase = null;
@@ -895,41 +957,152 @@ export class Browser {
     else toast(e.message, true);
   }
 
-  async refresh() {
+  // ----- a solve that is running -----
+
+  /** Told of every status read: the line over the grid says how accurate the
+   *  numbers on it are, and they are read again as the solve gets better. */
+  followSolve(st, target) {
+    const live = this.live, pct = shownPct(st);
+    const running = st.state === 'running';
+    Object.assign(live, { st, target });
+    // nothing measured, or far worse than what was read: a lock or the trust
+    // level moved, and what is on screen is from before that
+    if (running && (pct == null || pct > 1.5 * live.shown)) live.shown = null;
+    // (the read that ends a solve can wait, see handsFull)
+    if (!running) this.clearPendingAfterSolve();
+    this.renderLiveNote();
+    const due = { pct, shown: live.shown, now: Date.now(), last: live.last, took: live.took, reading: live.reading, gpu: st.gpu };
+    if (running && this.onScreen() && rereadDue(due)) this.reread();
+  }
+
+  renderLiveNote() {
+    const el = this.liveNoteEl;
+    if (!el) return;
+    const { st, target, shown, ended } = this.live;
+    // after a lock change the line about the locks stands there (renderStaleNote)
+    const text = st && this.view && !this.staleSolve()
+      ? liveNote(st, target, shown, ended != null && solvesEnded(st) > ended) : '';
+    if (el._text === text) return;
+    el._text = text;
+    el.style.display = text ? 'flex' : 'none';
+    const tag = { running: 'SOLVING', done: 'SOLVED' }[st?.state] || 'STOPPED';
+    el.innerHTML = text ? `<b class="sn-tag">${tag}</b><span>${esc(text)}</span>` : '';
+  }
+
+  onScreen() {
+    return !!document.getElementById('view-browse')?.classList.contains('active');
+  }
+
+  /** In the middle of something a repaint would break: a button held down, a
+   *  decision on its way, or a box being typed in or a control the keyboard is
+   *  on in one of the parts that are drawn anew. */
+  handsFull() {
+    if (this.loadingNode || this._pickerBusy || this.dragPick || this._pressed) return true;
+    const at = document.activeElement;
+    return [this.els.actionList, this.els.cardPicker, this.els.handsContent, this.els.history]
+      .some(el => el?.contains?.(at)) && at.matches(':focus-visible');
+  }
+
+  /** Read the decision on screen again without moving anything: the line, whose
+   *  hands, the picked hand, filters, the tab, sort and scroll all stay. While
+   *  the user is in the middle of something it waits. */
+  reread() {
+    clearTimeout(this.live.timer);
+    this.live.timer = null;
+    if (!this.onScreen()) return; // opening the tab reads the decision anyway
+    // four players, and an older server: no line would say that what is on
+    // screen is from before, and with four one read can take minutes
+    if (this.live.st && !('shown_pct' in this.live.st)) this.refresh();
+    else if (this.handsFull()) this.live.timer = setTimeout(() => this.reread(), 700);
+    else this.refresh({ still: true });
+  }
+
+  /** `still`: the same decision again (reread). Nothing the user set is touched,
+   *  and the page goes on working on what it shows until the new numbers are
+   *  there: only then does `_refreshGen` move, by which a lock that is being
+   *  set knows whether the box it was typed in is still the one on screen.
+   *  Reads are counted until they are answered, also those nobody waits for any
+   *  more: they keep the server busy all the same (see rereadDue). */
+  async refresh(how) {
+    this.live.reading++;
+    try { return await this.readNode(how); } finally { this.live.reading--; }
+  }
+
+  async readNode({ still = false } = {}) {
+    still = still && !!this.view;
+    const live = this.live, began = Date.now();
+    // what the last status says of the numbers that are read now
+    const known = { shown: shownPct(live.st), ended: live.st ? solvesEnded(live.st) : null };
+    clearTimeout(live.timer); // whatever is read now is the newest
+    live.timer = null;
     // loading feedback: node EV queries can take a couple of seconds on big trees
-    this.hideHandPop(); // stale combo popup would show the previous node
-    if (this.els.pot) this.els.pot.textContent = 'computing…';
-    if (this.els.matrix) this.els.matrix.style.opacity = '.55';
+    if (!still) {
+      this.hideHandPop(); // stale combo popup would show the previous node
+      if (this.els.pot) this.els.pot.textContent = 'computing…';
+      if (this.els.matrix) this.els.matrix.style.opacity = '.55';
+    }
     // Serialize overlapping navigations: the ribbon stays clickable during the
     // multi-second fetch, so only the LATEST refresh may apply its response
     // (same staleness idea as loadExploit, generation-counted).
-    const gen = ++this._refreshGen;
-    this.loadingNode = true;
+    let gen = still ? this._refreshGen : ++this._refreshGen;
+    const read = live.read = {};
+    const late = () => gen !== this._refreshGen || read !== live.read;
+    if (!still) {
+      this.loadingNode = true;
+      // Prevent stale lock controls from acting while navigation is in flight.
+      this.els.actionList?.querySelectorAll?.('.lock-panel button')?.forEach(b => { b.disabled = true; });
+    }
     this.renderEmptyState();
+    const fetchPath = this.path.slice();
     const locksP = api.locks().catch(() => this.lockLabels || []);
     const listP = api.locksList().catch(() => null); // an older server has no list
-    let view;
+    let view, reply = null;
     try {
-      view = await api.node(this.path);
+      view = await api.node(fetchPath);
+      // EXPLOIT: the best reply comes along, or the grid would go grey for it
+      if (still && !late() && this.mode === 'exploit' && !this.exploitUnavailable()) {
+        reply = await api.exploit(fetchPath, this.player);
+        reply._path = JSON.stringify(fetchPath);
+      }
     } catch (e) {
-      if (gen !== this._refreshGen) return; // superseded: a newer refresh owns the UI
+      if (late()) return; // superseded: a newer refresh owns the UI
+      if (still) {
+        // what is on screen stays; while the solve runs the next status asks again
+        live.last = Date.now();
+        if (live.st?.state !== 'running') this.fail(e, () => this.reread());
+        return;
+      }
       this.loadingNode = false;
       this.fail(e, () => this.refresh());
-      if (this.path.length) { this.path = []; this.line = []; this.lineHistory = null; return this.refresh(); }
+      if (this.path.length) { this.path = []; this.viewPath = []; this.line = []; this.lineHistory = null; return this.refresh(); }
       this.view = null;
+      this.viewPath = [];
       this.renderLocksBar();
       if (this.els.matrix) this.els.matrix.style.opacity = '';
       if (this.els.pot) this.els.pot.textContent = '—';
       this.renderEmptyState();
       return;
     }
-    if (gen !== this._refreshGen) return; // stale response: user navigated again mid-flight
+    if (late()) return; // stale response: user navigated again mid-flight
+    const [lockLabels, locksView] = await Promise.all([locksP, listP]);
+    if (late()) return; // superseded while waiting for lock metadata
+    if (still) {
+      // busy by now, or EXPLOIT wants another best reply than this one: again in a moment
+      const other = this.mode === 'exploit' && !this.exploitUnavailable() && reply?.exploiter !== this.player;
+      if (this.handsFull() || other) {
+        live.timer = setTimeout(() => this.reread(), 700);
+        return;
+      }
+      gen = ++this._refreshGen;
+    }
+    Object.assign(live, known, { last: Date.now(), took: Date.now() - began });
     this.loadingNode = false;
     this.view = view;
-    this.lockLabels = await locksP; // which nodes hold a lock
-    this.locksView = await listP;
+    this.viewPath = fetchPath;
+    this.lockLabels = lockLabels; // which nodes hold a lock
+    this.locksView = locksView;
     this.pruneLockCells();
-    if (gen !== this._refreshGen) return;
+    const kept = still ? this.keepPlace() : null;
     // lock undo/redo labels: cheap, and kept off the critical path
     api.lockHistory().then(h => {
       if (gen !== this._refreshGen) return;
@@ -940,7 +1113,7 @@ export class Browser {
       if (!this.villainLockTask && Array.isArray(h?.profile_players)) this.syncVillainLocked(h);
       if (was !== this.villainLocked) { this.renderLocksBar(); this.renderVillainLocks(); }
     }).catch(() => {});
-    this.exploit = null;        // stale for the new node/strategy state
+    this.exploit = reply;       // the old one is stale for the new node/strategy state
     this._exploitGen++;         // ...and so is any BR request still in flight
     this._exploitHands = null;
     this.dropWhy();
@@ -962,22 +1135,26 @@ export class Browser {
     }
     // classify every hand for the Filters tab (cheap, done per node)
     const boardCards = this.view.board.map(cardFromString);
-    this.boardSet = new Set(boardCards); // for board-aware combo-count normalization
+    // Dead cards remove possible combos just like board cards, but do not change hand ranks.
+    this.boardSet = new Set(boardCards);
+    if (this.np === 4) for (const card of this.view.dead || []) this.boardSet.add(cardFromString(card));
     this.cats = every.map(p =>
       this.view.players[p].hands.map(h => ({
         ...classify(boardCards, h.c1, h.c2, h.eq),
         suits: suitTags(h.c1, h.c2),
       })));
     // auto-follow actor: matrix shows the player to act when at action node
-    if (this.view.node_type === 'action') this.player = this.view.player;
+    if (this.view.node_type === 'action' && !still) this.player = this.view.player;
     // WHY is for two players
-    if (this.threeWay) {
+    if (this.multiway) {
       if (this.mode === 'why') this.mode = 'strategy';
       if (this.handsTab === 'why') this.handsTab = 'hands';
     }
-    this.blockerSort = null; // action list may differ per node
-    this.filterPreview = null;
-    this.actionFilter = null; // action set differs per node
+    if (!still) {
+      this.blockerSort = null; // action list may differ per node
+      this.filterPreview = null;
+      this.actionFilter = null; // action set differs per node
+    }
     // path labels (for lock descriptions) reconstructed from server history
     this.pathLabels = (this.view.history || [])
       .slice(0, this.path.length)
@@ -994,7 +1171,7 @@ export class Browser {
     this.renderHistory();
     this.renderVillainLocks();
     this.renderActions();
-    this.onNodeChange?.(this.view, this.path); // e.g. Browse "find best size"
+    if (!still) this.onNodeChange?.(this.view, this.path); // e.g. Browse "find best size"
     this.renderMatrix();
     this.renderLegend();
     this.renderHandsPanel();
@@ -1022,7 +1199,27 @@ export class Browser {
       this.els.pot.appendChild(dot);
     }
     this.renderEmptyState();
+    this.renderLiveNote();
+    kept?.();
     this.clearPendingAfterSolve();
+  }
+
+  /** Where everything that scrolls stands, as a function that puts it back. */
+  keepPlace() {
+    // (the list of BLOCKERS scrolls by itself, and is another one afterwards)
+    const parts = () => [document.scrollingElement, this.els.history, this.els.handsContent, this.els.actionList,
+      this.els.handsContent?.querySelector?.('.blocker-body')];
+    const at = parts().map(el => [el?.scrollTop, el?.scrollLeft]);
+    const pop = this.handPop && !this.handPop.classList.contains('hidden') ? this.hoverCell : null;
+    return () => {
+      parts().forEach((el, i) => {
+        const [top, left] = at[i];
+        if (!el || top == null) return;
+        if (el.scrollTop !== top) el.scrollTop = top;
+        if (el.scrollLeft !== left) el.scrollLeft = left;
+      });
+      if (pop && this.hoverCell) this.showHandPop(pop[0], pop[1], this.cells[pop[0] * 13 + pop[1]]);
+    };
   }
 
   actionColors() {
@@ -1034,8 +1231,13 @@ export class Browser {
 
   /** Reset the line + cursor (call when a new spot is built/loaded). */
   reset() {
+    this._refreshGen++; // a decision still being read is one of the solve before: its answer is not taken over
+    this.loadingNode = false;
+    this.view = null;
     this.path = [];
+    this.viewPath = [];
     this.line = [];
+    this.els.actionList?.querySelectorAll?.('.lock-panel button')?.forEach(b => { b.disabled = true; });
     this.lineHistory = null;
     // a session swap (BUILD/LOAD) keeps the root path, so an old session's
     // best response still in flight would pass the path check — retire it
@@ -1046,12 +1248,14 @@ export class Browser {
     this.preflop = null; // build handler re-sets this after reset when applicable
     this.villainLocked = null; // player index whose postflop profile is locked in
     this.villainLockEvidence = null;
+    Object.assign(this.live, { st: null, shown: null, ended: null });
     this.lockHistory = null;   // server's lock undo/redo stacks (labels)
     this.lockLabels = [];      // a new session starts with no locks
     this.lockCells.clear();
     this.saveLockCells();
     this.pendingLockEdits = 0; // pending edits described the old session
     this._pendingBase = null;
+    this._pendingGen = (this._pendingGen || 0) + 1;
     this.locksView = null;
     this.lockSel.clear();
     this.lockDraft = null;
@@ -1062,7 +1266,7 @@ export class Browser {
    *  (from the Preflop Lab or typed in SETUP), else the generic OOP/IP. Used
    *  everywhere the two players are named. */
   posLabel(p) {
-    if (this.np === 3) return this.seats?.[p] || `P${p + 1}`;
+    if (this.multiway) return cleanName(this.seats?.[p]) || `P${p + 1}`;
     return positionLabel(this.positions, p);
   }
 
@@ -1074,11 +1278,10 @@ export class Browser {
     return true;
   }
 
-  /** How many players the spot being browsed has (2 until a node is read). */
-  get np() { return this.view?.players?.length || (this.seats ? 3 : 2); }
+  /** The loaded seats give the player count before the first node is read. */
+  get np() { return this.view?.players?.length || this.seats?.length || 2; }
   everyPlayer() { return Array.from({ length: this.np }, (_, p) => p); }
-  /** A three-player spot: node locking, find best size and street reports are for
-   *  two players only for now. */
+  get multiway() { return this.np > 2; }
   get threeWay() { return this.np === 3; }
   /** False for a player who has folded on the way to this node. */
   isLive(p) { return !this.view?.live || !!this.view.live[p]; }
@@ -1116,7 +1319,7 @@ export class Browser {
         s.dataset.tip = 'Preflop action that produced this spot — not part of the solved postflop tree.';
         const h = document.createElement('div');
         h.className = 'hist-head';
-        h.innerHTML = `<span>${sg.pos}</span>`;
+        h.innerHTML = `<span>${esc(sg.pos)}</span>`;
         s.appendChild(h);
         const chip = document.createElement('div');
         chip.className = 'hist-chip taken';
@@ -1153,7 +1356,7 @@ export class Browser {
     const head = (parent, left, right, unit) => {
       const h = document.createElement('div');
       h.className = 'hist-head';
-      h.innerHTML = `<span>${left}</span>${right != null ? `<b>${unit ? unit + ' ' : ''}${right}</b>` : ''}`;
+      h.innerHTML = `<span>${esc(left)}</span>${right != null ? `<b>${unit ? esc(unit) + ' ' : ''}${esc(right)}</b>` : ''}`;
       parent.appendChild(h);
       return h;
     };
@@ -1220,7 +1423,7 @@ export class Browser {
         lbl.className = 'hist-chip taken';
         // fold vs showdown: HistoryStep doesn't carry it, so look at the
         // action that led here
-        // (with three players a fold ends the hand only when it leaves one)
+        // (with several players a fold ends the hand only when it leaves one)
         const prev = hist[i - 1];
         const folds = hist.slice(0, i).filter(x => x.kind === 'action'
           && x.actions[x.chosen]?.kind === 'fold').length;
@@ -1243,12 +1446,7 @@ export class Browser {
     }
 
     // keep the viewed node's segment in view, then refresh the scroll arrows
-    const cur = el.querySelector('.hist-seg.current');
-    if (cur) {
-      const cr = cur.getBoundingClientRect(), er = el.getBoundingClientRect();
-      if (cr.left < er.left) el.scrollLeft -= er.left - cr.left + 8;
-      else if (cr.right > er.right) el.scrollLeft += cr.right - er.right + 8;
-    }
+    revealHistoryStep(el);
     this.updateHistNav();
   }
 
@@ -1279,18 +1477,19 @@ export class Browser {
       const hands = this.handsFor(actor);
       this.els.actionsTitle.textContent =
         `${this.posLabel(actor)} to act — street ${['flop','turn','river'][this.view.street]}`;
-      // global frequencies: reach-weighted average strategy
+      // Combo counts stay in units of hands even when card removal affects play frequencies.
       let totalReach = 0;
       const freqs = this.view.actions.map(() => 0);
+      const combos = this.view.actions.map(() => 0);
       const evs = this.view.actions.map(() => ({ n: 0, d: 0 }));
       hands.forEach(h => {
         if (!h.strategy) return;
-        totalReach += h.reach;
-        // EVs weight by reach x valid (card-removal-adjusted opponent mass,
-        // when the server provides it); frequencies stay pure reach
+        const mass = playWeight(h, this.np);
+        totalReach += mass;
         const w = h.reach * (h.valid != null ? h.valid : 1);
         h.strategy.forEach((s, a) => {
-          freqs[a] += s * h.reach;
+          freqs[a] += s * mass;
+          combos[a] += s * h.reach;
           if (h.evs && h.evs[a] != null) { evs[a].n += h.evs[a] * w * s; evs[a].d += w * s; }
         });
       });
@@ -1298,6 +1497,7 @@ export class Browser {
       // clicking a tile filters the grid to that action's range instead.
       const tiles = document.createElement('div');
       tiles.className = 'act-tiles';
+      const evHint = valueTip(this);
       this.view.actions.forEach((a, k) => {
         const freq = totalReach > 0 ? freqs[k] / totalReach : 0;
         const ev = evs[k].d > 1e-9 ? evs[k].n / evs[k].d : null;
@@ -1314,13 +1514,14 @@ export class Browser {
         tile.style.font = 'inherit';
         tile.style.textAlign = 'left';
         tile.dataset.tip = `${a.label}: average EV ${ev != null ? fmt(ev) : '—'}. ` +
+          (evHint ? evHint + ' ' : '') +
           (whyOn ? (explains ? 'Click to have WHY explain this one. ' : '')
             : 'Click to show only the hands that take it. ') + 'The arrow goes to what happens after it.';
         tile.innerHTML = `
-          <div class="at-label">${a.label}</div>
+          <div class="at-label">${esc(a.label)}</div>
           <div class="at-foot">
             <span class="at-pct">${(freq * 100).toFixed(1)}%</span>
-            <span class="at-combos">${freqs[k].toFixed(1)}<small>combos</small></span>
+            <span class="at-combos">${combos[k].toFixed(1)}<small>combos</small></span>
           </div>` +
           (sel ? `<span class="at-badge" aria-hidden="true" style="position:absolute;top:4px;right:27px;` +
             `font:9px/1 var(--font-disp);letter-spacing:.08em;background:#fff;color:#111;` +
@@ -1360,8 +1561,13 @@ export class Browser {
         return `<i style="width:${(freq * 100).toFixed(2)}%;background:${colors[k]}"></i>`;
       }).join('');
       el.appendChild(sumbar);
-      if (this.threeWay) this.renderTwoOnly(el, ['Node locking', 'Find best size']);
-      else this.renderLockControls(el, colors);
+      this.renderDrill(el);
+      if (this.multiway && !this.threeWayLocksSupported()) {
+        this.renderTwoOnly(el, ['Node locking', 'Find best size']);
+      } else {
+        this.renderLockControls(el, colors);
+        if (this.multiway) this.renderTwoOnly(el, ['Find best size']);
+      }
     } else if (this.view.node_type === 'chance') {
       this.els.actionsTitle.textContent =
         `dealing ${this.view.street === 1 ? 'turn' : 'river'} — pick a card`;
@@ -1376,7 +1582,10 @@ export class Browser {
           b.className = 'pick';
           const glyph = SUIT_GLYPH[SUITS[s]];
           b.innerHTML = `${RANKS[r]}<span class="suit-${SUITS[s]}">${glyph}</span>`;
-          if (!avail.has(cs)) b.classList.add('used');
+          if (!avail.has(cs)) {
+            b.classList.add('used');
+            if (this.np === 4) b.disabled = true;
+          }
           b.addEventListener('click', () => {
             // one pick per fetch: a second card step on the same path is
             // rejected by the server, and refresh()'s recovery would drop the
@@ -1400,9 +1609,11 @@ export class Browser {
       rep.dataset.tip = `Opens POSTFLOP REPORTS with a report of every ${street} card: which hands bet which cards and with what size, hand grids per kind of card, who keeps barreling, and why. Read from this solve in a few seconds.`;
       const path = this.path.slice();
       rep.addEventListener('click', () => this.onStreetReport?.(path));
-      if (this.threeWay) {
+      if (this.multiway || this.solveInfo?.().running) {
         rep.disabled = true;
-        rep.dataset.tip = `The ${street} report is for two players only for now.`;
+        // (a report of a solve that goes on meanwhile is thrown away at its end)
+        rep.dataset.tip = this.multiway ? `The ${street} report is for two players only for now.`
+          : `A solve is running. The ${street} report is read from a finished one, so it waits until the solve stops or finishes.`;
       }
       el.appendChild(rep);
     } else {
@@ -1411,10 +1622,24 @@ export class Browser {
       banner.className = 'terminal-banner';
       const left = this.everyPlayer().filter(p => this.isLive(p)).map(p => this.posLabel(p));
       banner.textContent = this.view.node_type === 'terminal_fold'
-        ? (this.threeWay ? `everyone else folded — ${left[0] || 'one player'} takes the pot` : 'fold — hand over')
-        : (this.threeWay ? `showdown — ${joinNames(left)}` : 'showdown');
+        ? (this.multiway ? `everyone else folded — ${left[0] || 'one player'} takes the pot` : 'fold — hand over')
+        : (this.multiway ? `showdown — ${joinNames(left)}` : 'showdown');
       el.appendChild(banner);
     }
+  }
+
+  /** DRILL HERE: PRACTICE deals hands at this decision. Only where it can: the
+   *  server says so (`drill`: two players, solved with the locks as they are, and a line the solve takes). */
+  renderDrill(el) {
+    if (this.multiway || !this.view.drill || !this.onDrill || this.solveInfo?.().running) return;
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn sm drill-here';
+    b.textContent = 'DRILL HERE';
+    b.dataset.tip = `Opens PRACTICE at this decision: you play ${this.posLabel(this.view.player)}, get one hand after another here, and play each to its end against the solve.`;
+    const path = this.path.slice(), { history, solve } = this.view;
+    b.addEventListener('click', () => this.onDrill(path, history, solve));
+    el.appendChild(b);
   }
 
   /** Tools that work for two players only for now: kept in view, greyed,
@@ -1425,23 +1650,29 @@ export class Browser {
     row.innerHTML = names.map(n => `<span>${n}</span>`).join('') +
       '<button type="button" class="info-dot" data-tip-click aria-label="Why these are greyed">?</button>';
     row.querySelector('.info-dot').dataset.tip =
-      `${joinNames(names)} ${names.length > 1 ? 'are' : 'is'} for two players only for now. Everything else on this page works with three.`;
+      `${joinNames(names)} ${names.length > 1 ? 'are' : 'is'} for two players only for now. You can still inspect the ranges and best replies of all players.`;
     el.appendChild(row);
+  }
+
+  /** Three-way locks arrived at level 44, four-way locks at 48. */
+  threeWayLocksSupported() {
+    return !this.multiway || (this.serverLevel ?? 0) >= (this.np === 4 ? 48 : 44);
   }
 
   /** True when a click in the grid picks hands for the lock box: the grid
    *  shows the hands of the player whose decision this is. */
   canPickHands() {
-    // a three-player spot has no lock box to pick hands for
-    return !!this.view && !this.threeWay && this.view.node_type === 'action' && this.player === this.view.player;
+    return !!this.view && this.threeWayLocksSupported() && this.view.node_type === 'action' && this.player === this.view.player;
   }
 
-  /** The acting player's combos in a grid cell, as [{ name, hi }]. */
+  /** The acting player's combos in a grid cell, as [{ name, hi }], skipping
+   *  any combo blocked by cards already on the board. */
   actorCombos(i, j) {
     if (!this.view || this.view.node_type !== 'action') return [];
     const idx = this.handIdx[this.view.player];
     const out = [];
     for (const [a, b] of cellCombos(cellInfo(i, j))) {
+      if (this.boardSet?.has(a) || this.boardSet?.has(b)) continue;
       const hi = idx.get(comboIndex(a, b));
       if (hi !== undefined) out.push({ name: cardToString(a) + cardToString(b), hi });
     }
@@ -1504,10 +1735,11 @@ export class Browser {
         const h = hands[hi];
         if (!h?.strategy) continue;
         n++;
-        tot += h.reach;
-        h.strategy.forEach((x, k) => { agg[k] += x * h.reach; flat[k] += x; });
+        const mass = playWeight(h, this.np);
+        tot += mass;
+        h.strategy.forEach((x, k) => { agg[k] += x * mass; flat[k] += x; });
       }
-      if (tot > 1e-9) return { mix: agg.map(x => x / tot), reach: tot };
+      if (tot > 0) return { mix: agg.map(x => x / tot), reach: tot };
       return { mix: n ? flat.map(x => x / n) : null, reach: 0 };
     };
     const whole = mixOf(hands.map((_, i) => i));
@@ -1519,9 +1751,14 @@ export class Browser {
     const nPicked = target?.kind === 'picked' ? this.lockSel.size : 0;
     const pickedText = nPicked === 1 && target.names.length === 1 ? `${target.names[0]} picked`
       : `${nPicked} hand${nPicked === 1 ? '' : 's'} picked`;
+    const lockTip = this.np === 4
+      ? `A lock fixes how ${who} plays on this exact board and line. Other suits stay free. EXPLOIT shows each opponent's best reply, and RE-SOLVE lets all players adjust.`
+      : this.multiway
+        ? `A lock fixes how ${who} plays at this decision until you remove it. Then EXPLOIT shows each other player's best reply at once, and RE-SOLVE lets all players adjust. On a turn or river, a lock also covers the runouts that differ only by suit.`
+        : `A lock fixes how ${who} plays at this decision until you remove it. Then EXPLOIT shows the other player's best reply at once, and RE-SOLVE lets both players adjust. On a turn or river, a lock also covers the runouts that differ only by suit.`;
     wrap.className = 'lock-panel' + (this.lockOpen ? '' : ' collapsed');
     wrap.innerHTML = `
-      <div class="lock-head"><button type="button" class="lock-toggle" aria-expanded="${this.lockOpen}" data-tip="Show or hide the lock box."><span class="lock-caret" aria-hidden="true">▸</span>NODE LOCKING</button> <button type="button" class="info-dot" aria-label="How node locking works" data-tip="A lock fixes how ${who} plays at this decision until you remove it. Then EXPLOIT shows the other player's best reply at once, and RE-SOLVE lets both players adjust. On a turn or river, a lock also covers the runouts that differ only by suit.">?</button>${summary ? ` <span class="lock-badge" data-lock-summary data-tip="What is locked at this decision now.">${summary}</span>` : ''}${this.view.fit ? ' <span class="lock-badge">FITTING</span>' : ''}${nPicked ? ` <span class="lock-badge lock-picked" data-tip="Picked in the grid for the lock box. Click to open it.">${pickedText}</span>` : ''}<span class="lock-history"></span>${locked ? '<button type="button" class="btn ghost xs lock-unlock" data-tip="Remove the lock at this decision. Locks elsewhere stay.">unlock this decision</button>' : ''}</div>
+      <div class="lock-head"><button type="button" class="lock-toggle" aria-expanded="${this.lockOpen}" data-tip="Show or hide the lock box."><span class="lock-caret" aria-hidden="true">▸</span>NODE LOCKING</button> <button type="button" class="info-dot" aria-label="How node locking works" data-tip="${esc(lockTip)}">?</button>${summary ? ` <span class="lock-badge" data-lock-summary data-tip="What is locked at this decision now.">${esc(summary)}</span>` : ''}${this.view.fit ? ' <span class="lock-badge">FITTING</span>' : ''}${nPicked ? ` <span class="lock-badge lock-picked" data-tip="Picked in the grid for the lock box. Click to open it.">${esc(pickedText)}</span>` : ''}<span class="lock-history"></span>${locked ? '<button type="button" class="btn ghost xs lock-unlock" data-tip="Remove the lock at this decision. Locks elsewhere stay.">unlock this decision</button>' : ''}</div>
       <div class="lk-for"></div>
       <div class="lock-body"></div>`;
     const body = wrap.querySelector('.lock-body');
@@ -1536,9 +1773,13 @@ export class Browser {
       wrap.classList.toggle('collapsed', !this.lockOpen);
       toggle.setAttribute('aria-expanded', String(this.lockOpen));
     });
+    const nodePath = (this.viewPath || this.path || []).slice();
+    const renderGen = this._refreshGen;
+    const staleLockClick = () => this.loadingNode || !this.view || this._refreshGen !== renderGen;
     wrap.querySelector('.lock-unlock')?.addEventListener('click', async () => {
+      if (staleLockClick()) return;
       try {
-        const out = await api.unlock(this.path);
+        const out = await api.unlock(nodePath);
         this.setLockHistory(out.history);
         this.forgetLockCells(label);
         this.noteLockEdit();
@@ -1557,7 +1798,7 @@ export class Browser {
       return b;
     };
     if (target?.kind === 'picked') {
-      say(`How <b>${who}</b> plays <b>${handList(target.names) || 'the picked hands'}</b> here` +
+      say(`How <b>${esc(who)}</b> plays <b>${esc(handList(target.names) || 'the picked hands')}</b> here` +
         (target.filtered ? ' <span class="dim">(only the combos your filters show)</span>' : ''));
       link('whole range instead', 'Drop the picked hands. The numbers then apply to the whole range.', () => {
         this.lockSel.clear();
@@ -1566,7 +1807,7 @@ export class Browser {
         this.renderActions();
       });
     } else if (filtersOn) {
-      say(`How <b>${who}</b> plays here, for`);
+      say(`How <b>${esc(who)}</b> plays here, for`);
       const seg = document.createElement('div');
       seg.className = 'seg lk-method';
       for (const [key, name, tip] of [
@@ -1581,9 +1822,9 @@ export class Browser {
       }
       forEl.appendChild(seg);
     } else if (this.canPickHands()) {
-      say(`How <b>${who}</b> plays here, as a <b>whole range</b>. <span class="dim">Click hands in the grid to lock only those.</span>`);
+      say(`How <b>${esc(who)}</b> plays here, as a <b>whole range</b>. <span class="dim">Click hands in the grid to lock only those.</span>`);
     } else {
-      say(`How <b>${who}</b> plays here, as a <b>whole range</b>. <span class="dim">The grid is showing ${this.posLabel(this.player)}'s hands.</span>`);
+      say(`How <b>${esc(who)}</b> plays here, as a <b>whole range</b>. <span class="dim">The grid is showing ${esc(this.posLabel(this.player))}'s hands.</span>`);
       link(`show ${who}'s hands`, `Show ${who}'s hands in the grid, so you can pick the ones to lock.`, () => {
         this.player = p;
         this.syncSegs(); this.renderActions(); this.renderMatrix(); this.renderLegend();
@@ -1611,7 +1852,7 @@ export class Browser {
       acts.forEach((a, k) => {
         const row = document.createElement('label');
         row.className = 'lk-act';
-        row.innerHTML = `<i class="lk-sw" style="background:${colors[k]}"></i><span class="lk-lab">${a.label}</span>`;
+        row.innerHTML = `<i class="lk-sw" style="background:${colors[k]}"></i><span class="lk-lab">${esc(a.label)}</span>`;
         const always = document.createElement('button');
         always.type = 'button'; always.className = 'btn ghost xs lk-always'; always.textContent = 'always';
         always.dataset.tip = `Set ${shortAction(a.label)} to 100% and the rest to 0.`;
@@ -1679,11 +1920,12 @@ export class Browser {
         lock.textContent = `LOCK ${what}`;
         lock.dataset.tip = 'Make these hands play exactly these numbers at this decision.';
         lock.addEventListener('click', async () => {
+          if (staleLockClick()) return;
           const freqs = readFreqs(ed);
           if (!freqs) return;
           const edits = target.combos.map(c => ({ combo: c.name, freqs }));
           try {
-            const out = await this.lockHere({ kind: 'hands', edits }, label);
+            const out = await this.lockHere({ kind: 'hands', edits }, label, nodePath);
             for (const c of target.cells) this.rememberLockedCell(c, label);
             toast(`${target.kind === 'filtered' ? 'filtered hands' : handList(target.names, 4)} locked${frozenNote(out)}`);
             done();
@@ -1691,7 +1933,7 @@ export class Browser {
         });
         foot.appendChild(lock);
       }
-    } else if (whole.reach <= 1e-9) {
+    } else if (whole.reach <= 0) {
       // nothing arrives: there is no range to shift, only single hands to set
       const help = document.createElement('div'); help.className = 'lk-help';
       help.textContent = `None of ${who}'s hands gets here in the solve, so there is no range to shift. Pick hands in the grid to set them one by one.`;
@@ -1706,61 +1948,67 @@ export class Browser {
         st.className = 'lk-help lk-fit';
         const pct = v => Number.isFinite(v) ? `${(v * 100).toFixed(1)}%` : '—';
         st.innerHTML = '<b>Working towards your numbers.</b> ' + acts.map((a, k) =>
-          `${a.label} ${pct(fit.achieved[k])} → ${pct(fit.target[k])}`).join(' · ') +
+          `${esc(a.label)} ${pct(fit.achieved[k])} → ${pct(fit.target[k])}`).join(' · ') +
           '. Locked when the solve ends; one Undo removes it.';
         body.appendChild(st);
       }
-      // which hands move when the range is pushed onto the numbers
-      const methods = [
-        ['rake', 'Scale', 'Every hand shifts its mix by the same factor until the range hits your numbers. A hand that never takes an action still never takes it.'],
-        ['quick', 'Least EV loss', 'The hands that lose the least by switching do the switching. Instant, but a perfect counter can still punish it.'],
-        ['full', 'Least exploitable', 'Finds the way to hit your numbers that gives the other player the least. It starts a re-solve and locks the result when the solve ends.'],
-      ];
-      if (!methods.some(m => m[0] === this.fitMethod)) {
-        let saved = null;
-        try { saved = localStorage.getItem('gtopen.fitMethod'); } catch { /* storage off */ }
-        // "Least exploitable" starts a solve, so it is never the remembered default
-        this.fitMethod = saved === 'quick' ? 'quick' : 'rake';
+      if (this.np !== 4) {
+        // which hands move when the range is pushed onto the numbers
+        const methods = [
+          ['rake', 'Scale', 'Every hand shifts its mix by the same factor until the range hits your numbers. A hand that never takes an action still never takes it.'],
+          ['quick', 'Least EV loss', 'The hands that lose the least by switching do the switching. Instant, but a perfect counter can still punish it.'],
+        ];
+        if (!this.multiway) {
+          methods.push(['full', 'Least exploitable', 'Finds the way to hit your numbers that gives the other player the least. It starts a re-solve and locks the result when the solve ends.']);
+        }
+        if (!methods.some(m => m[0] === this.fitMethod)) {
+          let saved = null;
+          try { saved = localStorage.getItem('gtopen.fitMethod'); } catch { /* storage off */ }
+          // "Least exploitable" starts a solve, so it is never the remembered default
+          this.fitMethod = saved === 'quick' ? 'quick' : 'rake';
+        }
+        const how = document.createElement('div');
+        how.className = 'lk-how';
+        const cap = document.createElement('span');
+        cap.className = 'dim';
+        cap.textContent = 'Which hands change:';
+        const seg = document.createElement('div');
+        seg.className = 'seg lk-method';
+        for (const [key, name, tip] of methods) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = name;
+          b.dataset.tip = tip;
+          b.className = this.fitMethod === key ? 'active' : '';
+          b.addEventListener('click', () => {
+            this.fitMethod = key;
+            try { localStorage.setItem('gtopen.fitMethod', key); } catch { /* storage off */ }
+            this.renderActions(); // the typed numbers are kept (lockDraft)
+          });
+          seg.appendChild(b);
+        }
+        how.append(cap, seg);
+        body.appendChild(how);
       }
-      const how = document.createElement('div');
-      how.className = 'lk-how';
-      const cap = document.createElement('span');
-      cap.className = 'dim';
-      cap.textContent = 'Which hands change:';
-      const seg = document.createElement('div');
-      seg.className = 'seg lk-method';
-      for (const [key, name, tip] of methods) {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.textContent = name;
-        b.dataset.tip = tip;
-        b.className = this.fitMethod === key ? 'active' : '';
-        b.addEventListener('click', () => {
-          this.fitMethod = key;
-          try { localStorage.setItem('gtopen.fitMethod', key); } catch { /* storage off */ }
-          this.renderActions(); // the typed numbers are kept (lockDraft)
-        });
-        seg.appendChild(b);
-      }
-      how.append(cap, seg);
-      body.appendChild(how);
+      const method = this.np === 4 ? 'range' : this.fitMethod;
       const lock = document.createElement('button'); lock.type = 'button'; lock.className = 'btn lk-go';
-      lock.textContent = this.fitMethod === 'full' ? 'LOCK + RE-SOLVE' : 'LOCK WHOLE RANGE';
-      lock.dataset.tip = this.fitMethod === 'full'
+      lock.textContent = method === 'full' ? 'LOCK + RE-SOLVE' : 'LOCK WHOLE RANGE';
+      lock.dataset.tip = method === 'full'
         ? 'Start a re-solve that steers the range onto your numbers and locks the result when it ends.'
         : `Make ${who}'s range take each action this often at this decision.`;
       lock.addEventListener('click', async () => {
+        if (staleLockClick()) return;
         const freqs = readFreqs(ed);
         if (!freqs) return;
         try {
-          if (this.fitMethod === 'full') {
-            const out = await api.fit(this.path, freqs, label, this.keepArg());
+          if (method === 'full') {
+            const out = await api.fit(nodePath, freqs, label, this.keepArg(nodePath));
             this.forgetLockCells(label); // a tree fit replaces per-hand marks
             this.setLockHistory(out.history); this.noteLockEdit();
             toast(`solving towards your numbers${frozenNote(out)}; locked when the solve ends`);
             document.getElementById('btn-solve-top')?.click();
           } else {
-            const out = await this.lockHere({ kind: this.fitMethod === 'quick' ? 'fit' : 'range', freqs }, label);
+            const out = await this.lockHere({ kind: method === 'quick' ? 'fit' : 'range', freqs }, label, nodePath);
             toast(`whole range locked${frozenNote(out)}`);
           }
           done();
@@ -1771,13 +2019,14 @@ export class Browser {
         const cancel = document.createElement('button'); cancel.type = 'button'; cancel.className = 'btn ghost'; cancel.textContent = 'CANCEL';
         cancel.dataset.tip = 'Stop steering this decision. Nothing is locked.';
         cancel.addEventListener('click', async () => {
-          try { await api.fitCancel(this.path); toast('cancelled'); this.refresh(); }
+          if (staleLockClick()) return;
+          try { await api.fitCancel(nodePath); toast('cancelled'); this.refresh(); }
           catch (e) { this.fail(e); }
         });
         foot.appendChild(cancel);
       }
     }
-    this.appendLockFooter(foot, label);
+    this.appendLockFooter(foot, label, nodePath, renderGen);
     body.appendChild(foot);
     el.appendChild(wrap);
   }
@@ -1785,39 +2034,39 @@ export class Browser {
   /** What "also keep the earlier play on this line" sends: nothing when the
    *  box is off or has nothing to keep, else the locked player's own earlier
    *  decisions ('own'; every decision on the line against an older server). */
-  keepArg() {
-    if (!this.freezeLine || this.freezeCount() <= 0) return false;
+  keepArg(path = this.viewPath || this.path) {
+    if (!this.freezeLine || this.freezeCount(path) <= 0) return false;
     return this.keepsOwnOnly() ? 'own' : 'all';
   }
 
   /** The server can keep only the locked player's earlier decisions. */
   keepsOwnOnly() {
-    return (this.serverLevel ?? 0) >= 4;
+    return this.multiway || (this.serverLevel ?? 0) >= 4;
   }
 
   /** Lock the current node with `mode`, keeping the earlier decisions on
    *  the line too when that option is on. Returns the server's reply. */
-  async lockHere(mode, label) {
-    const out = await api.lock(this.path, mode, label, this.keepArg());
+  async lockHere(mode, label, path = this.viewPath || this.path) {
+    const out = await api.lock(path, mode, label, this.keepArg(path));
     // a whole-range/solved lock recomputes every hand: drop per-cell marks
     if (mode.kind !== 'hands') this.forgetLockCells(label);
     this.setLockHistory(out.history); this.noteLockEdit();
     return out;
   }
 
-  /** True when the current node has a decision before it on the line. */
-  hasEarlierDecision() {
-    return this.path.some(step => step.type === 'action');
+  /** True when `path` has a decision before it on the line. */
+  hasEarlierDecision(path = this.viewPath || this.path) {
+    return (path || []).some(step => step.type === 'action');
   }
 
   /** Earlier decisions the "keep earlier play" box would still hold: action
    *  steps on the line that carry no lock yet. Only the acting player's own
    *  ones when the server can tell them apart (see keepsOwnOnly). */
-  freezeCount() {
-    if (!this.view || !this.pathLabels || !this.hasEarlierDecision()) return 0;
+  freezeCount(path = this.viewPath || this.path) {
+    if (!this.view || !this.pathLabels || !this.hasEarlierDecision(path)) return 0;
     const own = this.keepsOwnOnly() && this.view.node_type === 'action';
     const hist = this.view.history || [];
-    return freezeableAncestors(this.path, this.pathLabels, this.rootBoard(), d => !!this.lockSummary(d),
+    return freezeableAncestors(path, this.pathLabels, this.rootBoard(), d => !!this.lockSummary(d),
       i => !own || hist[i]?.player === this.view.player);
   }
 
@@ -1888,15 +2137,15 @@ export class Browser {
   }
 
   /** Shared "lock as solved" + "keep earlier play" controls for the lock box. */
-  appendLockFooter(foot, label) {
-    const keepN = this.freezeCount();
+  appendLockFooter(foot, label, nodePath = this.viewPath || this.path, renderGen = this._refreshGen) {
+    const keepN = this.freezeCount(nodePath);
     if (keepN > 0) {
       const who = this.posLabel(this.view.player);
       const own = this.keepsOwnOnly();
       const line = document.createElement('label');
       line.className = 'chk lk-line';
       line.dataset.tip = own
-        ? `Ticked: how ${who} got here stays the way the solve has it, so a re-solve cannot change ${who}'s earlier play to suit this lock. ${this.posLabel(1 - this.view.player)}'s earlier play stays free. Unticked: both may change.`
+        ? `Ticked: how ${who} got here stays the way the solve has it, so a re-solve cannot change ${who}'s earlier play to suit this lock. ${this.oppLabel(this.view.player)}'s earlier play stays free. Unticked: ${this.multiway ? 'everyone' : 'both'} may change.`
         : 'Ticked: every earlier decision on this line stays the way the solve has it when you re-solve.';
       const box = document.createElement('input');
       box.type = 'checkbox';
@@ -1915,8 +2164,9 @@ export class Browser {
     freeze.className = 'btn ghost'; freeze.textContent = 'LOCK AS SOLVED';
     freeze.dataset.tip = 'Lock this decision the way the solve plays it now, so it stays put while you change things elsewhere and re-solve.';
     freeze.addEventListener('click', async () => {
+      if (this.loadingNode || !this.view || this._refreshGen !== renderGen) return;
       try {
-        const out = await this.lockHere({ kind: 'freeze' }, label);
+        const out = await this.lockHere({ kind: 'freeze' }, label, nodePath);
         toast(`locked as solved${frozenNote(out)}`);
         this.lockSel.clear(); this.lockDraft = null;
         this.refresh();
@@ -1983,6 +2233,12 @@ export class Browser {
       && this.exploit._path === JSON.stringify(this.path));
   }
 
+  /** True when EXPLOIT cannot be computed for the viewed player (a folded
+   *  player in a multiway spot has no continuation to best-respond on). */
+  exploitUnavailable() {
+    return this.multiway && !this.isLive(this.player);
+  }
+
   /** Effective render mode: in EXPLOIT, strategy-style cells when the
    *  exploiter acts here, else each hand's gain from the best reply (grey
    *  for none, green for some: never the red-to-green EV scale, where the
@@ -1992,6 +2248,29 @@ export class Browser {
     if (this.mode !== 'exploit') return this.mode;
     return this.exploitReady() && this.exploit.player === this.exploit.exploiter
       ? 'strategy' : 'gain';
+  }
+
+  /** What "copy range" offers (range_copy.js): the hands of the player on the
+   *  grid that get here and, where that player acts, those that take each
+   *  action and how often a hand does. Filters count. The play is the one on
+   *  the grid: the solve's, or in EXPLOIT the best reply. Nothing while the
+   *  first decision, or the best reply, is still on its way. */
+  copyRanges() {
+    const exploit = this.mode === 'exploit' && !this.exploitUnavailable();
+    if (!this.view || (exploit && !this.exploitReady())) return [];
+    const p = this.player, who = this.posLabel(p);
+    const hands = this.handsFor(p).filter((_, hi) => this.handMatches(p, hi));
+    const part = share => hands.map(h => [comboIndex(h.c1, h.c2), h.reach * share(h)]);
+    const here = hands.filter(h => h.reach >= 0.0005);
+    const acts = this.view.node_type === 'action' && this.view.player === p ? this.view.actions : [];
+    return [
+      { name: `all of ${who}'s ${this.filtersActive() ? 'filtered ' : ''}hands here`, entries: part(() => 1) },
+      ...acts.map((a, k) => ({
+        name: `${who}${exploit ? "'s best reply" : ''}: ${a.label}`,
+        entries: part(h => h.strategy?.[k] || 0),
+        strategy: here.map(h => [comboIndex(h.c1, h.c2), h.strategy?.[k] || 0]),
+      })),
+    ];
   }
 
   /** In EXPLOIT the grid shows every hand of the player's range, not only
@@ -2027,7 +2306,7 @@ export class Browser {
   }
 
   async loadExploit() {
-    if (this._exploitLoading) return;
+    if (this._exploitLoading || this.exploitUnavailable()) return;
     this._exploitLoading = true;
     const forPath = JSON.stringify(this.path), forPlayer = this.player;
     // Generation guard: path/player alone can't tell a stale response apart
@@ -2060,7 +2339,7 @@ export class Browser {
     // renderMatrix call early-returned on _exploitLoading), so re-issue for the
     // CURRENT path/player — otherwise the view wedges on the 'computing…'
     // banner with the previous node's dimmed grid until some other interaction.
-    if (stale && this.mode === 'exploit' && !this.exploitReady()) this.loadExploit();
+    if (stale && this.mode === 'exploit' && !this.exploitReady() && !this.exploitUnavailable()) this.loadExploit();
   }
 
   // ----- WHY: the reasons behind a bet -----
@@ -2068,7 +2347,7 @@ export class Browser {
   /** Why WHY has nothing to show at this point, in plain words; null when it has. */
   whyBlock() {
     if (!this.view) return 'No spot loaded.';
-    if (this.threeWay) return 'WHY is for two-player spots.';
+    if (this.threeWay || this.np === 4) return 'WHY is for two-player spots.';
     if (this.view.node_type !== 'action') return 'Nobody acts here. WHY explains a bet: pick a decision in the line above.';
     if (!this.view.actions.some(a => a.kind === 'bet' || a.kind === 'raise')) {
       return `${this.posLabel(this.view.player)} cannot bet or raise here, so there is no bet to explain.`;
@@ -2078,11 +2357,13 @@ export class Browser {
     if (quiet) return quiet;
     // a lock changed and no solve has finished since: the reasons would be
     // read off the old solve, with the locked play pasted on top
+    const solve = this.solveInfo?.() || { label: 'RE-SOLVE', running: false };
     if (this.pendingLockEdits > 0) {
-      const solve = this.solveInfo?.() || { label: 'RE-SOLVE', running: false };
       return solve.running ? 'Solving again with your locks in place. WHY shows the reasons when it finishes.'
         : `A lock changed after this was solved, so the reasons would be read off the old solve. Press ${solve.label} first.`;
     }
+    // the server gives no reasons off a solve that runs, and the numbers here move
+    if (solve.running) return 'A solve is running. WHY shows when it stops or finishes.';
     return null;
   }
 
@@ -2266,7 +2547,7 @@ export class Browser {
     const who = this.posLabel(this.view.player);
     const verbs = verbsOf(this.view.actions[this.whyTarget()], null);
     if (ask?.error) {
-      return `<span class="why-wait">${ask.error}${ask.final ? '' : ' <button type="button" class="btn sm why-retry">TRY AGAIN</button>'}</span>`;
+      return `<span class="why-wait">${esc(ask.error)}${ask.final ? '' : ' <button type="button" class="btn sm why-retry">TRY AGAIN</button>'}</span>`;
     }
     // first the play after a hardly made action, on the side (see sideNote);
     // known from the grid before the server says so
@@ -2275,12 +2556,12 @@ export class Browser {
       sideNote(this.whyRare(), base, who, verbsOf(acts[this.whyTarget()], acts[base]));
     if (side) {
       return `<span class="why-wait"><span class="why-prog busy"><i></i></span>` +
-        `<span>${side.text}… <b class="why-rounds">${ask.rounds ? `${ask.rounds} rounds` : ''}</b></span>` +
-        `<button type="button" class="info-dot" data-tip-click data-tip="${side.tip}">?</button></span>`;
+        `<span>${esc(side.text)}… <b class="why-rounds">${ask.rounds ? `${ask.rounds} rounds` : ''}</b></span>` +
+        `<button type="button" class="info-dot" data-tip-click data-tip="${esc(side.tip)}">?</button></span>`;
     }
     const f = ask?.total ? ask.done / ask.total : 0;
     return `<span class="why-wait"><span class="why-prog"><i style="width:${(f * 100).toFixed(1)}%"></i></span>` +
-      `<span>Working out why ${who} ${verbs.head}… <b class="why-pct">${ask?.total ? `${Math.round(f * 100)}%` : ''}</b></span>` +
+      `<span>Working out why ${esc(who)} ${esc(verbs.head)}… <b class="why-pct">${ask?.total ? `${Math.round(f * 100)}%` : ''}</b></span>` +
       `<button type="button" class="info-dot" data-tip-click data-tip="Each hand the other player can hold is priced on its own. ` +
       `A flop takes a few seconds; turns and rivers take less. Once it is done, coming back to this spot is instant.">?</button></span>`;
   }
@@ -2367,7 +2648,7 @@ export class Browser {
       }
     };
     const block = this.whyBlock();
-    if (block) { set(`<div class="why-wrap"><div class="dim why-msg">${block}</div></div>`); return; }
+    if (block) { set(`<div class="why-wrap"><div class="dim why-msg">${esc(block)}</div></div>`); return; }
     this.ensureWhy();
     if (!this.whyReady()) { set(`<div class="why-wrap"><div class="why-msg">${this.whyProgressHtml()}</div></div>`); return; }
     const why = this.why, v = why.verbs;
@@ -2408,19 +2689,20 @@ export class Browser {
     const allLabel = n => partLabel(n, { told: why.told, river: why.river });
     // the range hardly ever checks: said once on top, for the range as a whole
     const range = rangeBet(why.hands, why.baseShare, v, why.eps);
+    const whoEsc = esc(who);
     const all = a.any
       ? `<div class="why-all">${GAINS.filter(n => a.shares[n] > 0.005).map(n =>
           `<div style="width:${(a.shares[n] * 100).toFixed(1)}%;background:${WHY_COLORS[n]}">` +
           `${a.shares[n] > (allLabel(n).length > 8 ? 0.24 : 0.14) ? `${allLabel(n)} ` : ''}${a.shares[n] > 0.04 ? pct(a.shares[n]) : ''}</div>`).join('')}</div>` +
-        `<div class="why-sub">All of ${who}'s ${v.count.toLowerCase()} together: where the gain comes from.</div>` +
-        (range ? `<div class="why-sub why-range"><b>Range ${v.act}.</b> ${rangeBetText(range, who, v)}</div>` : '')
-      : `<div class="why-sub">${who} hardly ever ${v.does} this size here.</div>`;
-    set(`<div class="why-wrap"><div class="why-head"><b>WHY ${who} ${v.head} HERE</b>` +
+        `<div class="why-sub">All of ${whoEsc}'s ${v.count.toLowerCase()} together: where the gain comes from.</div>` +
+        (range ? `<div class="why-sub why-range"><b>Range ${v.act}.</b> ${esc(rangeBetText(range, who, v))}</div>` : '')
+      : `<div class="why-sub">${whoEsc} hardly ever ${v.does} this size here.</div>`;
+    set(`<div class="why-wrap"><div class="why-head"><b>WHY ${whoEsc} ${v.head} HERE</b>` +
       `<span>what each kind of hand gains by ${v.doing} instead of ${v.basing}</span>` +
       `<button type="button" class="info-dot" data-tip-click data-tip="The split is exact: for every hand the gains and costs add up to what ${v.doing} earns it more than ${v.basing}, ` +
       `with the hand playing its best after either. A hand that does both earns the same either way: balance sets how often it ${v.does}. ` +
       `A kind of hand with fewer than two combos here gets no line.` +
-      (why.aside ? ` ${who} hardly ever ${why.baseSolved && why.baseShare < 0.05 ? `${v.base}s` : `${v.does} this size`} here, so the solve never learned the play after it. ` +
+      (why.aside ? ` ${whoEsc} hardly ever ${why.baseSolved && why.baseShare < 0.05 ? `${v.base}s` : `${v.does} this size`} here, so the solve never learned the play after it. ` +
         `WHY worked that play out on the side to get these numbers. Your solve is as it was.` : '') +
       `">?</button></div>` +
       all + rows + `</div>`);
@@ -2508,7 +2790,7 @@ export class Browser {
       `<span><b>${v.does} ${Math.round(agg.bet * 100)}%</b> · ${v.doing} compared with ${v.basing}</span></div>` +
       (body || `<div class="pf">Nothing to gain or lose either way.</div>`) +
       (body ? `<div class="pr pr-net"><span class="l">${v.act} − ${v.base}</span><span class="v">${this.whyNum(net)}</span></div>` : '') +
-      (body ? `<div class="pf">${popFoot(agg, name, v)}</div>` : '') + list + `</div>`;
+      (body ? `<div class="pf">${esc(popFoot(agg, name, v))}</div>` : '') + list + `</div>`;
   }
 
   /** The HANDS tab in the WHY view: every combo of the hand with its own
@@ -2530,14 +2812,16 @@ export class Browser {
   renderExploitBanner(el) {
     const b = document.createElement('div');
     b.className = 'exploit-banner';
-    if (this.threeWay && !this.isLive(this.player)) {
-      b.innerHTML = `<b>EXPLOIT</b> ${this.posLabel(this.player)} has folded on this line, so there is no reply to work out.`;
+    if (this.exploitUnavailable()) {
+      b.innerHTML = `<b>EXPLOIT</b> ${esc(this.posLabel(this.player))} has folded on this line, so there is no reply to work out.`;
     } else if (!this.exploitReady()) {
-      b.innerHTML = `<b>EXPLOIT</b> working out ${this.posLabel(this.player)}'s best reply…`;
+      b.innerHTML = `<b>EXPLOIT</b> working out ${esc(this.posLabel(this.player))}'s best reply…`;
     } else {
       const e = this.exploit;
-      const nm = this.posLabel(e.exploiter);
-      const other = this.oppLabel(e.exploiter);
+      const tip = valueTip(this);
+      if (tip) b.dataset.tip = tip;
+      const nm = esc(this.posLabel(e.exploiter));
+      const other = esc(this.oppLabel(e.exploiter));
       const plays = this.oppCount(e.exploiter) > 1 ? 'they play' : `${other} plays`;
       const mine = e.locked && e.player === e.exploiter;
       b.innerHTML = e.avg_gain != null
@@ -2589,7 +2873,7 @@ export class Browser {
     const hands = this.handsFor(p);
     const idx = this.handIdx[p];
     let reach = 0, weight = 0, ev = 0, evW = 0, eq = 0, eqW = 0, arrives = 0;
-    let strat = null, na = 0;
+    let strat = null, na = 0, stratWeight = 0;
     if (this.view.node_type === 'action' && this.view.player === p) {
       na = this.view.actions.length;
       strat = new Array(na).fill(0);
@@ -2614,20 +2898,41 @@ export class Browser {
       const w = pr * (h.valid != null ? h.valid : 1);
       if (h.ev != null) { ev += h.ev * w; evW += w; }
       if (h.eq != null) { eq += h.eq * w; eqW += w; }
-      if (strat && h.strategy) h.strategy.forEach((s, k) => strat[k] += s * pr);
+      const mass = playWeight(h, this.np, pr);
+      stratWeight += mass;
+      if (strat && h.strategy) h.strategy.forEach((s, k) => strat[k] += s * mass);
     }
-    if (strat && reach > 1e-12) strat = strat.map(s => s / reach);
+    if (strat) {
+      if (stratWeight > 0) strat = strat.map(s => s / stratWeight);
+      else if (present > 0) {
+        let rW = 0, nS = 0;
+        const rStrat = new Array(na).fill(0), flat = new Array(na).fill(0);
+        for (const [a, b] of combos) {
+          if (this.boardSet && (this.boardSet.has(a) || this.boardSet.has(b))) continue;
+          const hi = idx.get(comboIndex(a, b));
+          if (hi === undefined || !this.gridShows(p, hi, preview)) continue;
+          const h = hands[hi];
+          if (!h.strategy) continue;
+          const pr = this.presence(h, p);
+          rW += pr; nS++;
+          h.strategy.forEach((s, k) => { rStrat[k] += s * pr; flat[k] += s; });
+        }
+        if (rW > 0) strat = rStrat.map(s => s / rW);
+        else if (nS > 0) strat = flat.map(s => s / nS);
+      }
+    }
     return { present, total: possible, reach, weight, arrives,
-             ev: evW > 1e-12 ? ev / evW : null,
-             eq: eqW > 1e-12 ? eq / eqW : null, strat };
+             ev: evW > 0 ? ev / evW : null,
+             eq: eqW > 0 ? eq / eqW : null, strat };
   }
 
   renderMatrix() {
+    this.onGrid?.(); // an open "copy range" menu follows the grid
     this.renderStaleNote(); // EXPLOIT hides it, a locked node words it differently
     if (!this.view) { this.renderEmptyState(); return; } // no spot yet: the tab says so
     const p = this.player;
     const colors = this.actionColors();
-    if (this.mode === 'exploit' && !this.exploitReady()) {
+    if (this.mode === 'exploit' && !this.exploitReady() && !this.exploitUnavailable()) {
       // Don't paint a misleading frame of non-exploit colors while the BR
       // data loads — keep the previous grid, dimmed; loadExploit re-renders.
       this.loadExploit();
@@ -2938,14 +3243,21 @@ export class Browser {
     if (this.mode === 'exploit') {
       const key = document.createElement('span');
       key.className = 'key';
-      const me = this.posLabel(this.player), them = this.oppLabel(this.player);
+      const me = this.posLabel(this.player);
+      if (this.exploitUnavailable()) {
+        key.textContent = `EXPLOIT: ${me} has folded on this line, so there is no reply to work out.`;
+        el.appendChild(key);
+        return;
+      }
+      const them = this.oppLabel(this.player);
       const plays = this.oppCount(this.player) > 1 ? 'they play' : `${them} plays`;
       if (this.effMode() === 'strategy') {
-        key.textContent = `EXPLOIT: ${me}'s best play with each hand against ${them} as ${plays} now${this.threeWay ? '' : ', locks included'}. ` +
+        key.textContent = `EXPLOIT: ${me}'s best play with each hand against ${them} as ${plays} now, locks included. ` +
           'The number is what it gains over the solve\'s play.';
       } else if (this.view.node_type === 'action') {
-        key.innerHTML = `EXPLOIT: <b style="color:var(--ink)">${this.posLabel(this.view.player)} acts here</b>, so there is no ${me} play to show. ` +
-          `Click one of ${me}'s boxes in the line above. The number is what ${me}'s best reply gains with that hand from here on ` +
+        const meEsc = esc(me);
+        key.innerHTML = `EXPLOIT: <b style="color:var(--ink)">${esc(this.posLabel(this.view.player))} acts here</b>, so there is no ${meEsc} play to show. ` +
+          `Click one of ${meEsc}'s boxes in the line above. The number is what ${meEsc}'s best reply gains with that hand from here on ` +
           '(grey = nothing).';
       } else {
         key.textContent = `EXPLOIT: what ${me}'s best reply gains with each hand from here on (grey = nothing).`;
@@ -2964,7 +3276,7 @@ export class Browser {
         const k = this.actionFilter;
         const key = document.createElement('span');
         key.className = 'key';
-        key.innerHTML = `<i style="background:${colors[k]}"></i>${this.view.actions[k].label} frequency (bar height = how often each hand takes it)`;
+        key.innerHTML = `<i style="background:${colors[k]}"></i>${esc(this.view.actions[k].label)} frequency (bar height = how often each hand takes it)`;
         el.appendChild(key);
       } else {
         // legend reads left-to-right like the cell bars: biggest action first
@@ -2972,7 +3284,7 @@ export class Browser {
           const a = this.view.actions[k];
           const key = document.createElement('span');
           key.className = 'key';
-          key.innerHTML = `<i style="background:${colors[k]}"></i>${a.label}`;
+          key.innerHTML = `<i style="background:${colors[k]}"></i>${esc(a.label)}`;
           el.appendChild(key);
         });
       }
@@ -3076,9 +3388,10 @@ export class Browser {
         : `${who} = ${v.name}`;
       b.disabled = !!task;
       if (task?.player === p) b.textContent = `${task.clearing ? 'UNLOCKING' : 'LOCKING'} ${who}…`;
+      const bigger = v.stats.fold_to_pot == null ? 'less to a small one and more to a big one' : `to a pot-size one ${v.stats.fold_to_pot}`;
       const what = hasContextualBetting(v.stats)
         ? `${v.name}'s betting estimates and other postflop tendencies. Where the evidence is thin, ${who} stays closer to the solved play.`
-        : `${v.name}'s postflop rates (c-bet ${v.stats.cbet.join('/')} \u00b7 fold to bet ${v.stats.fold_to_bet.join('/')} \u00b7 raise ${v.stats.raise_bet}%).`;
+        : `${v.name}'s postflop rates (c-bet ${v.stats.cbet.join('/')} \u00b7 fold to a usual bet ${v.stats.fold_to_bet.join('/')}, ${bigger} \u00b7 raise ${v.stats.raise_bet}%).`;
       b.dataset.tip = on
         ? `Every ${who} decision after the flop is locked to ${v.name}. Press to remove it. Your own locks stay.`
         : `Off. Press to lock every ${who} decision after the flop to ${what} Which hands bet is taken from the solve. ` +
@@ -3303,7 +3616,7 @@ export class Browser {
     if (!d.cand.length) return this.hideHandPop();
     // WHY with nothing to show yet: say so, over the hand's strategy
     const wait = this.mode === 'why' ? this.whyWaitNote() : '';
-    pop.innerHTML = (wait ? `<div class="pop-note">${wait}</div>` : '') + this.handTilesHtml(d, true);
+    pop.innerHTML = (wait ? `<div class="pop-note">${esc(wait)}</div>` : '') + this.handTilesHtml(d, true);
     pop.classList.remove('hidden');
     // beside the hovered cell, inside the grid's panel (never over the
     // right-hand side), where it covers the fewest hands of the range
@@ -3340,13 +3653,13 @@ export class Browser {
       const lines = [];
       if (!isEq && isActor && h.evs) {
         for (let k = acts.length - 1; k >= 0; k--) {
-          lines.push(`<div class="hand-line"><span class="hl-lab">${mini ? this.miniLabel(acts[k]) : acts[k].label}</span>` +
+          lines.push(`<div class="hand-line"><span class="hl-lab">${esc(mini ? this.miniLabel(acts[k]) : acts[k].label)}</span>` +
             `<span class="hl-ev">${h.evs[k] != null ? fmt(h.evs[k]) : '—'}</span></div>`);
         }
       }
       const tip = isEq
         ? 'This hand\'s equity here: the colour and the number the grid shows in EQ.'
-        : 'What this hand is worth here, in the same units as the pot: the colour and the number the grid shows in EV.' +
+        : valueTip(this) || 'What this hand is worth here, in the same units as the pot: the colour and the number the grid shows in EV.' +
           (lines.length ? ' Under it, what each action is worth to this hand.' : '');
       // the top line's small note gives the other number, not the same one twice
       if (isEq) meta = h.ev != null ? `EV ${fmt(h.ev)}` : '';
@@ -3363,7 +3676,7 @@ export class Browser {
       // heads sit right above the numbers (in the popup: in the tile's top
       // line, which is just as close there).
       heads = `<span class="hl-f" data-tip="How often this hand takes each action.">how often</span>` +
-        `<span class="hl-ev" data-tip="What each action is worth to this hand, in the same units as the pot.">EV</span>`;
+        `<span class="hl-ev" data-tip="${valueTip(this) || 'What each action is worth to this hand, in the same units as the pot.'}">EV</span>`;
       const segs = [];
       const lines = [];
       const ev = k => (h.evs && h.evs[k] != null ? fmt(h.evs[k]) : '—');
@@ -3379,7 +3692,7 @@ export class Browser {
         return `data-tip="${esc(text)}" data-tip-html="${esc(html)}"`;
       };
       const line = (k, f, off) =>
-        `<div class="hand-line${off ? ' off' : ''}"><span class="hl-lab">${mini ? this.miniLabel(acts[k]) : acts[k].label}</span>` +
+        `<div class="hand-line${off ? ' off' : ''}"><span class="hl-lab">${esc(mini ? this.miniLabel(acts[k]) : acts[k].label)}</span>` +
         `<span class="hl-f">${freqPct(f)}</span>` +
         `<span class="hl-ev">${ev(k)}</span></div>`;
       for (let k = acts.length - 1; k >= 0; k--) {
@@ -3430,25 +3743,27 @@ export class Browser {
     const agg = new Map();
     let totalReach = 0;
     hands.forEach((h, i) => {
-      totalReach += h.reach;
+      const mass = playWeight(h, this.np);
+      totalReach += h.reach; // FILTERS and COMPARE share the same bucket percentages
       for (const key of [cats[i].made, cats[i].draw, cats[i].eqs, cats[i].eqa, kindKey(cats[i])]) {
         if (!key) continue;
         let a = agg.get(key);
-        if (!a) { a = { reach: 0, strat: new Array(na).fill(0) }; agg.set(key, a); }
+        if (!a) { a = { reach: 0, mass: 0, strat: new Array(na).fill(0) }; agg.set(key, a); }
         a.reach += h.reach;
-        if (isActor && h.strategy) h.strategy.forEach((s, k) => a.strat[k] += s * h.reach);
+        a.mass += mass;
+        if (isActor && h.strategy) h.strategy.forEach((s, k) => a.strat[k] += s * mass);
       }
     });
 
     const row = (key, label) => {
       const a = agg.get(key);
       const sel = this.filterCats.has(key);
-      if ((!a || a.reach <= 1e-12) && !sel) return '';
-      const pct = a && totalReach > 1e-12 ? (a.reach / totalReach) * 100 : 0;
+      if ((!a || a.reach <= 0) && !sel) return '';
+      const pct = a && totalReach > 0 ? (a.reach / totalReach) * 100 : 0;
       let bar = '';
-      if (isActor && a && a.reach > 1e-12) {
+      if (isActor && a && a.mass > 0) {
         bar = a.strat.map((s, k) =>
-          `<div style="width:${((s / a.reach) * 100).toFixed(1)}%;background:${colors[k]}"></div>`).join('');
+          `<div style="width:${((s / a.mass) * 100).toFixed(1)}%;background:${colors[k]}"></div>`).join('');
       }
       return `<div class="filter-row${sel ? ' sel' : ''}" data-key="${key}"
         data-tip="The bar shows how these hands play here. Point at the row and the grid shows these hands only. Click to keep the filter on.">
@@ -3577,25 +3892,28 @@ export class Browser {
   renderEqStats() {
     const el = this.els.eqStats;
     if (!el) return;
-    const pot = this.view.pot;
+    const ev = valueTip(this);
+    const pot = ev ? null : this.view.pot;
+    const tip = ev ? `${ev} ${NO_EQR}`
+      : 'EQR = equity realization: EV as a fraction of (equity × pot). Under 100% this range under-realizes its equity.';
     const np = this.np;
-    el.classList.toggle('three', np === 3);
+    el.classList.toggle('multi', np > 2);
     el.innerHTML = this.everyPlayer().map(p => {
       // the COMPARE tab shows the same four numbers (range_compare.js)
       const { combos: r, ev: avgEv, eq: avgEq, eqr } = rangeStats(this.view.players[p].hands, pot);
-      // three players: one row of numbers each, so the three cards fit
-      if (np === 3) {
+      // Multiway: one row of numbers per player.
+      if (np > 2) {
         const out = !this.isLive(p);
-        return `<div class="eqstat" data-tip="${out ? 'This player has folded.' : 'EQR = equity realization: EV as a fraction of (equity × pot). Under 100% this range under-realizes its equity.'}">
-        <div class="eqstat-head"><i style="background:${playerColor(p, np)}"></i>${this.posLabel(p)}<small>${out ? 'folded' : r.toFixed(1) + ' combos'}</small></div>
+        return `<div class="eqstat" data-tip="${out ? 'This player has folded.' : tip}">
+        <div class="eqstat-head"><i style="background:${playerColor(p, np)}"></i>${esc(this.posLabel(p))}<small>${out ? 'folded' : r.toFixed(1) + ' combos'}</small></div>
         <div class="eqstat-grid">
           <span><label>EV</label><div>${avgEv != null ? fmt(avgEv) : '—'}</div></span>
           <span><label>Equity</label><div>${avgEq != null ? (avgEq * 100).toFixed(1) + '%' : '—'}</div></span>
           <span><label>EQR</label><div>${eqr != null ? `${Math.round(eqr * 100)}%` : '—'}</div></span>
         </div></div>`;
       }
-      return `<div class="eqstat" data-tip="EQR = equity realization: EV as a fraction of (equity × pot). Under 100% this range under-realizes its equity.">
-        <div class="eqstat-head"><i style="background:${EQ_COLORS[p]}"></i>${this.posLabel(p)}</div>
+      return `<div class="eqstat" data-tip="${tip}">
+        <div class="eqstat-head"><i style="background:${EQ_COLORS[p]}"></i>${esc(this.posLabel(p))}</div>
         <div class="eqstat-grid">
           <span><label>EV</label><div>${avgEv != null ? fmt(avgEv) : '—'}</div></span>
           <span><label>Equity</label><div>${avgEq != null ? (avgEq * 100).toFixed(1) + '%' : '—'}</div></span>
@@ -3734,13 +4052,14 @@ export class Browser {
 
   /** The ranges side by side: combos, EV, equity and EQR, then how much of
    *  each range sits in each equity bucket. Two players face each other
-   *  across the row's name, bars growing out from the middle; three get a
+   *  across the row's name, bars growing out from the middle; more players get a
    *  column each. The numbers are the whole ranges, whatever filters are on. */
   renderComparePanel(content) {
     const np = this.np;
     const every = this.everyPlayer();
+    const ev = valueTip(this);
     const { top, buckets } = compareRows(
-      every.map(p => (this.isLive(p) ? this.view.players[p].hands : null)), this.view.pot);
+      every.map(p => (this.isLive(p) ? this.view.players[p].hands : null)), ev ? null : this.view.pot);
     const pct = (v, d = 1) => `${(v * 100).toFixed(d)}%`;
     const text = {
       combos: v => v.toFixed(1), ev: v => fmt(v), eq: v => pct(v), eqr: v => `${Math.round(v * 100)}%`,
@@ -3748,29 +4067,29 @@ export class Browser {
     const names = { combos: 'Combos', ev: 'EV', eq: 'Equity', eqr: 'EQR' };
     const tips = {
       combos: 'How many combos each range holds here.',
-      ev: 'What each range is worth here on average, in the same units as the pot. The bar is its share of the pot.',
+      ev: ev || 'What each range is worth here on average, in the same units as the pot. The bar is its share of the pot.',
       eq: 'How often each range wins at showdown if all betting stopped here.',
-      eqr: 'EQR = equity realization: EV as a fraction of (equity × pot). Under 100% a range under-realizes its equity.',
+      eqr: ev ? NO_EQR : 'EQR = equity realization: EV as a fraction of (equity × pot). Under 100% a range under-realizes its equity.',
     };
-    const who = this.posLabel(this.player).replace(/["<>&]/g, ''); // it goes into an attribute
+    const who = esc(this.posLabel(this.player)); // it goes into an attribute
     const bucketTip = `How much of each range has this much equity. Point at the row and the grid shows ${who}'s hands in it. Click to keep the filter on.`;
     const val = (r, p, show) =>
       `<span class="cv${r.top === p ? ' hi' : ''}">${r.vals[p] != null ? show(r.vals[p]) : '—'}</span>`;
     const bar = (r, p) =>
       `<span class="cb"><i style="width:${(r.fill[p] * 100).toFixed(1)}%;background:${playerColor(p, np)}"></i></span>`;
     const line = (r, name, show, tip, key) => {
-      const cells = np === 3
+      const cells = np > 2
         ? every.map(p => `<span class="cc">${bar(r, p)}${val(r, p, show)}</span>`).join('')
         : `${val(r, 0, show)}${bar(r, 0)}<span class="cn">${name}</span>${bar(r, 1)}${val(r, 1, show)}`;
       const sel = key && this.filterCats.has(key) ? ' sel' : '';
       return `<div class="cmp-row${sel}"${key ? ` data-key="${key}"` : ''} data-tip="${tip}">` +
-        `${np === 3 ? `<span class="cn">${name}</span>` : ''}${cells}</div>`;
+        `${np > 2 ? `<span class="cn">${name}</span>` : ''}${cells}</div>`;
     };
     const head = p =>
-      `<span class="cw"><i style="background:${playerColor(p, np)}"></i>${this.posLabel(p)}` +
+      `<span class="cw"><i style="background:${playerColor(p, np)}"></i>${esc(this.posLabel(p))}` +
       `${this.isLive(p) ? '' : '<small>folded</small>'}</span>`;
-    content.innerHTML = `<div class="cmp${np === 3 ? ' three' : ''}">
-      <div class="cmp-head">${np === 3 ? '<span></span>' : ''}${every.map(head).join('')}</div>
+    content.innerHTML = `<div class="cmp${np === 4 ? ' multi four' : np === 3 ? ' multi' : ''}">
+      <div class="cmp-head">${np > 2 ? '<span></span>' : ''}${every.map(head).join('')}</div>
       ${top.map(r => line(r, names[r.key], text[r.key], tips[r.key])).join('')}
       ${buckets.length ? `<div class="fsec-title">Equity buckets</div>
       ${buckets.map(r => line(r, r.label, pct, bucketTip, r.key)).join('')}` : ''}
@@ -3807,16 +4126,17 @@ export class Browser {
     const perCard = new Map(); // card -> {reach, strat[]}
     hands.forEach(h => {
       if (!h.strategy || h.reach <= 0) return;
-      totalReach += h.reach;
-      h.strategy.forEach((s, k) => overall[k] += s * h.reach);
+      const mass = playWeight(h, this.np);
+      totalReach += mass;
+      h.strategy.forEach((s, k) => overall[k] += s * mass);
       for (const c of [h.c1, h.c2]) {
         let e = perCard.get(c);
         if (!e) { e = { reach: 0, strat: new Array(na).fill(0) }; perCard.set(c, e); }
-        e.reach += h.reach;
-        if (h.strategy) h.strategy.forEach((s, k) => e.strat[k] += s * h.reach);
+        e.reach += mass;
+        h.strategy.forEach((s, k) => e.strat[k] += s * mass);
       }
     });
-    if (totalReach <= 1e-12) {
+    if (totalReach <= 0) {
       content.innerHTML = '<div class="dim" style="padding:10px 4px;font-size:11px">no hands reach this node</div>';
       return;
     }
@@ -3824,7 +4144,7 @@ export class Browser {
 
     const rows = [];
     for (const [c, e] of perCard) {
-      if (boardSet.has(c) || e.reach <= 1e-9) continue;
+      if (boardSet.has(c) || e.reach <= 0) continue;
       const deltas = e.strat.map((x, k) => x / e.reach - overallFreq[k]);
       rows.push({ c, deltas });
     }
@@ -3861,7 +4181,7 @@ export class Browser {
         `<button type="button" role="columnheader" aria-sort="${ariaSort(k)}" ` +
         `class="bk-head${k === sortCol ? ' sorted' : ''}" data-sort="${k}" ` +
         `style="background:none;border:0;font:inherit;color:inherit">` +
-        `<i style="background:${colors[k]}"></i>${a.label}${arrow(k)}</button>`
+        `<i style="background:${colors[k]}"></i>${esc(a.label)}${arrow(k)}</button>`
       ).join('') + `</div>`;
 
     const body = rows.map(r => {
@@ -3886,7 +4206,7 @@ export class Browser {
 
     content.innerHTML =
       `<div class="dim" style="font-size:11px;margin-bottom:8px">How holding each card shifts ` +
-      `${this.posLabel(p)}'s strategy vs the range average.</div>` + key +
+      `${esc(this.posLabel(p))}'s strategy vs the range average.</div>` + key +
       header + `<div class="blocker-body">${body}</div>`;
 
     content.querySelectorAll('.bk-head').forEach(h =>
@@ -3907,15 +4227,14 @@ export class Browser {
     const freqs = acts.map(() => 0);
     const aev = acts.map(() => ({ n: 0, d: 0 }));
     for (const [h] of present) {
-      reach += h.reach; weight += h.weight;
-      // EV/EQ averages weight by reach x valid (card-removal-adjusted opponent
-      // mass, when the server provides it); frequencies stay pure reach
+      const mass = playWeight(h, this.np);
+      reach += mass; weight += h.weight;
       const w = h.reach * (h.valid != null ? h.valid : 1);
       if (h.ev != null) { ev += h.ev * w; evW += w; }
       if (h.eq != null) { eq += h.eq * w; eqW += w; }
       if (isActor && h.strategy) {
         h.strategy.forEach((s, k) => {
-          freqs[k] += s * h.reach;
+          freqs[k] += s * mass;
           if (h.evs && h.evs[k] != null) { aev[k].n += h.evs[k] * w * s; aev[k].d += w * s; }
         });
       }
@@ -3923,25 +4242,26 @@ export class Browser {
     const stats = `<div class="summary-stats">
       <div class="stat"><label>combos</label><div>${present.length}</div></div>
       <div class="stat"><label>weight</label><div>${weight.toFixed(1)}</div></div>
-      <div class="stat"><label>avg EQ</label><div>${eqW > 1e-9 ? (eq / eqW * 100).toFixed(1) + '%' : '—'}</div></div>
-      <div class="stat"><label>avg EV</label><div>${evW > 1e-9 ? fmt(ev / evW) : '—'}</div></div>
+      <div class="stat"><label>avg EQ</label><div>${eqW > 0 ? (eq / eqW * 100).toFixed(1) + '%' : '—'}</div></div>
+      <div class="stat"><label>avg EV</label><div>${evW > 0 ? fmt(ev / evW) : '—'}</div></div>
     </div>`;
-    if (!isActor || reach <= 1e-9) return stats;
+    if (!isActor || reach <= 0) return stats;
     const bar = `<div class="summary-bar">` + freqs.map((f, k) =>
       `<div style="width:${(f / reach * 100).toFixed(1)}%;background:${colors[k]}"></div>`).join('') + `</div>`;
     const rows = acts.map((a, k) => {
-      const f = reach > 1e-9 ? freqs[k] / reach : 0;
-      const e = aev[k].d > 1e-9 ? fmt(aev[k].n / aev[k].d) : '—';
+      const f = reach > 0 ? freqs[k] / reach : 0;
+      const e = aev[k].d > 0 ? fmt(aev[k].n / aev[k].d) : '—';
       return `<div class="summary-row"><span class="swatch" style="background:${colors[k]}"></span>` +
-        `<span class="lab">${a.label}</span><span class="num"><b>${(f * 100).toFixed(1)}%</b> · EV ${e}</span></div>`;
+        `<span class="lab">${esc(a.label)}</span><span class="num"><b>${(f * 100).toFixed(1)}%</b> · EV ${e}</span></div>`;
     }).join('');
     return stats + bar + rows;
   }
 
   syncSegs() {
-    // one HANDS OF button per player: two, or three for a three-player spot
+    // One HANDS OF button per player.
     const seg = this.els.segPlayer;
     const np = this.np;
+    seg.closest?.('#view-browse')?.classList.toggle('players-4', np === 4);
     if (seg.querySelectorAll('button').length !== np) {
       const tip = seg.querySelector('button')?.dataset.tip || '';
       seg.replaceChildren(...this.everyPlayer().map(p => {
@@ -3958,20 +4278,27 @@ export class Browser {
       b.textContent = this.posLabel(p); // BB/BTN… when the spot knows them, else OOP/IP
     });
     this.els.handsTabs?.querySelectorAll('.htab[data-v="why"]').forEach(b => {
-      b.style.display = np === 3 ? 'none' : '';
+      b.style.display = np > 2 ? 'none' : '';
     });
+    const tip = valueTip(this);
     this.els.segMode.querySelectorAll('button').forEach(b => {
       b.classList.toggle('active', b.dataset.v === this.mode);
-      if (b.dataset.v === 'why') b.style.display = np === 3 ? 'none' : ''; // two players only
+      if (b.dataset.v === 'why') b.style.display = np > 2 ? 'none' : ''; // two players only
       // EQ and EXPLOIT say who the hands are up against
       const tips = MODE_TIPS[b.dataset.v];
-      if (tips) b.dataset.tip = tips[np === 3 ? 1 : 0];
+      if (tips) b.dataset.tip = tips[np > 2 ? 1 : 0];
+      if (b.dataset.v === 'ev') {
+        b.dataset.chipTip ??= b.dataset.tip;
+        b.dataset.tip = tip ? tip + ' Colors rank the hands shown from lowest to highest EV.' : b.dataset.chipTip;
+      } else if (b.dataset.v === 'eq' && tip) {
+        b.dataset.tip = 'Showdown equity against the other live ranges if betting stopped here. It measures the cards alone.';
+      }
     });
     // the equity chart's tooltip names the opposition too
     const chart = this.els.eqCanvas?.closest('[data-tip]');
     if (chart) {
       chart.dataset.tip = chart.dataset.tip.replace(/equity vs [^)]*\)/,
-        np === 3 ? 'equity vs the ranges of the players still in the hand)' : "equity vs the opponent's range)");
+        np > 2 ? 'equity vs the ranges of the players still in the hand)' : "equity vs the opponent's range)");
     }
   }
 }
@@ -4057,6 +4384,20 @@ function evHeat(ev, range) {
 /** The EQ view's colour: red at 0% equity, green at 100%. */
 function eqHeat(eq) {
   return `hsl(${(eq * 130).toFixed(0)} 75% 52%)`;
+}
+
+function revealHistoryStep(el) {
+  const cur = el.querySelector('.hist-seg.current');
+  if (!cur) return;
+  const cr = cur.getBoundingClientRect(), er = el.getBoundingClientRect();
+  if (cr.left < er.left) el.scrollLeft -= er.left - cr.left + 8;
+  else if (cr.right > er.right) el.scrollLeft += cr.right - er.right + 8;
+}
+
+// Match the four-seat solver's Range lock. A hand's frequency depends on how
+// often the three opponents can all hold compatible cards on this line.
+function playWeight(hand, players, reach = hand.reach) {
+  return players === 4 ? reach * (hand.valid ?? 1) : reach;
 }
 
 function fmt(x) {

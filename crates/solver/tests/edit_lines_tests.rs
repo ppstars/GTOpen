@@ -74,6 +74,8 @@ fn scenario_config() -> TreeConfig {
         donk: vec![],
     };
     TreeConfig {
+            seven_deuce: Default::default(),
+            side_gains: Default::default(),
         starting_pot: 100.0,
         effective_stack: 300.0,
         rake_pct: 0.0,

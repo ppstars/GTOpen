@@ -362,6 +362,7 @@ fn hu_push_fold_config(stack: f64) -> PreflopConfig {
     PreflopConfig {
         bb_ante: 0.0,
         splash: 0.0,
+        side_game: None,
         leaf_net: None,
         leaf_net_3p: None,
         leaf_net_icm: None,
@@ -557,6 +558,7 @@ fn six_max_limp_tree_sanity() {
     let cfg = PreflopConfig {
         bb_ante: 0.0,
         splash: 0.0,
+        side_game: None,
         leaf_net: None,
         leaf_net_3p: None,
         leaf_net_icm: None,
@@ -700,6 +702,7 @@ fn hu_limp_config() -> PreflopConfig {
     PreflopConfig {
         bb_ante: 0.0,
         splash: 0.0,
+        side_game: None,
         leaf_net: None,
         leaf_net_3p: None,
         leaf_net_icm: None,
@@ -1141,6 +1144,7 @@ fn unreached_bucket_falls_back_to_card_appeal() {
     let cfg = PreflopConfig {
         bb_ante: 0.0,
         splash: 0.0,
+        side_game: None,
         leaf_net: None,
         leaf_net_3p: None,
         leaf_net_icm: None,
@@ -1469,6 +1473,68 @@ fn hero_off_restores_explicit_frozen_seats() {
         vec![false, true],
         "hero off must restore the explicitly frozen seat"
     );
+}
+
+/// A profile that calls with everything, everywhere.
+fn station() -> SeatProfile {
+    let call = || Some(flat_policy(1.0, 0.0));
+    SeatProfile {
+        buckets: (0..NUM_BUCKETS).map(|_| call()).collect(),
+        ..profile_with(BUCKET_UNOPENED, flat_policy(1.0, 0.0), "station")
+    }
+}
+
+/// Freezing the hero's own seat holds it as the table has it, as it was solved
+/// or as its profile plays. It used to be held at its best reply, and refused
+/// as unsolved right after HERO was set.
+#[test]
+fn the_heros_seat_is_frozen_as_the_table_solved_it() {
+    for profile in [None, Some(station())] {
+        for rounds in [0, 100] {
+            let what = format!("profile {}, {rounds} rounds of HERO", profile.is_some());
+            let mut s = legacy_solver(hu_limp_config(), table()).unwrap();
+            s.set_table(vec![false, false], vec![profile.clone(), None])
+                .unwrap();
+            (0..200).for_each(|_| s.iterate());
+            let solved = s.average_strategy(0);
+            s.set_hero(Some(0)).unwrap();
+            (0..rounds).for_each(|_| s.iterate());
+            s.set_table(vec![true, false], vec![None, None])
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!((s.hero, s.iteration), (None, 0), "{what}");
+            assert_eq!(s.seat_frozen, [true, false], "{what}");
+            let off = max_abs_diff(&s.average_strategy(0), &solved);
+            assert!(off < 1e-5, "{what}: off by {off}");
+        }
+    }
+}
+
+/// Where every other seat follows a profile, HERO needs no solve of the table
+/// before it, and the table then has no play for the hero's seat. Its best
+/// reply is held, the one strategy there is. A hero that has not been solved
+/// either is refused, and a refused table changes nothing.
+#[test]
+fn a_hero_the_table_never_solved_is_frozen_at_its_best_reply() {
+    let mut s = legacy_solver(hu_limp_config(), table()).unwrap();
+    s.set_table(vec![false, false], vec![None, Some(station())])
+        .unwrap();
+    s.set_hero(Some(0)).unwrap();
+    let before = s.arena_snapshot();
+    let err = s
+        .set_table(vec![true, false], vec![None, None])
+        .unwrap_err();
+    assert!(err.contains("solve first"), "{err}");
+    assert_eq!(s.hero, Some(0));
+    assert_eq!(s.seat_frozen, [false, true]);
+    assert!(s.seat_profiles[1].is_some());
+    assert!(s.arena_snapshot() == before);
+
+    (0..100).for_each(|_| s.iterate());
+    let solved = s.average_strategy(0);
+    s.set_table(vec![true, false], vec![None, None]).unwrap();
+    assert_eq!((s.hero, s.iteration), (None, 0));
+    assert_eq!(s.seat_frozen, [true, false]);
+    assert!(max_abs_diff(&s.average_strategy(0), &solved) < 1e-5);
 }
 
 /// REGRESSION: an explicitly frozen seat must be REFUSED as hero. Hero entry
@@ -1990,6 +2056,7 @@ fn call_only_seat_never_raises() {
     let cfg = PreflopConfig {
         bb_ante: 0.0,
         splash: 0.0,
+        side_game: None,
         leaf_net: None,
         leaf_net_3p: None,
         leaf_net_icm: None,
@@ -2074,6 +2141,7 @@ fn per_seat_size_menus() {
     let mut cfg = PreflopConfig {
         bb_ante: 0.0,
         splash: 0.0,
+        side_game: None,
         leaf_net: None,
         leaf_net_3p: None,
         leaf_net_icm: None,
@@ -2156,6 +2224,7 @@ fn banded_vs_raise_tightens_vs_big_opens() {
     let cfg = PreflopConfig {
         bb_ante: 0.0,
         splash: 0.0,
+        side_game: None,
         leaf_net: None,
         leaf_net_3p: None,
         leaf_net_icm: None,
@@ -2825,6 +2894,7 @@ fn cold_vs_3bet_is_gated_by_the_3betting_hands() {
     let cfg = PreflopConfig {
         bb_ante: 0.0,
         splash: 0.0,
+        side_game: None,
         leaf_net: None,
         leaf_net_3p: None,
         leaf_net_icm: None,
@@ -2948,6 +3018,7 @@ fn six_max_cfg() -> PreflopConfig {
     PreflopConfig {
         bb_ante: 0.0,
         splash: 0.0,
+        side_game: None,
         leaf_net: None,
         leaf_net_3p: None,
         leaf_net_icm: None,
@@ -3702,4 +3773,956 @@ fn raise_tilts_tell_raisers_and_sizes_apart() {
     // ... but not to a what-if where every raise is a jam
     stats.raise_size = "jam".into();
     assert_eq!(made(&stats), 0);
+}
+
+/// After a point lock the old answer counts as a few rounds, so the seat that
+/// can still adapt gets to its new answer sooner than by outweighing it.
+#[test]
+fn a_changed_point_lock_restarts_the_averages() {
+    let mut s = legacy_solver(hu_limp_config(), table()).unwrap();
+    for _ in 0..600 {
+        s.iterate();
+    }
+    assert!(!s.locks_moved());
+    assert_eq!(s.restart_after_locks(), None, "no lock changed");
+    assert_eq!(s.iteration, 600);
+
+    let raise = s.nodes[0]
+        .actions
+        .iter()
+        .position(|a| a.kind == "raise")
+        .unwrap();
+    s.lock_point(&[raise], Some(flat_policy(0.05, 0.02)))
+        .unwrap();
+    assert!(s.locks_moved());
+
+    // a save remembers it, and gives the game to go on with as before
+    let path = std::env::temp_dir().join(format!("gto-pf-restart-{}.bin", std::process::id()));
+    let path = path.to_str().unwrap();
+    s.save_game(path).unwrap();
+    let loaded = PreflopSolver::load_game(path, table());
+    std::fs::remove_file(path).ok();
+    let mut kept_on = loaded.unwrap();
+    assert!(kept_on.locks_moved());
+
+    let before = s.average_strategy(0);
+    assert_eq!(s.restart_after_locks(), Some(20.0 / 600.0));
+    assert_eq!(s.iteration, solver::warm::WARM_CLOCK);
+    assert!(!s.locks_moved());
+    // the averages count for less and say the same
+    for (a, b) in before.iter().zip(s.average_strategy(0)) {
+        assert!((a - b).abs() < 1e-5);
+    }
+
+    // 80 rounds after the restart do more than 600 without it
+    for _ in 0..80 {
+        s.iterate();
+    }
+    for _ in 0..600 {
+        kept_on.iterate();
+    }
+    let (restarted, went_on) = (s.br_gaps()[0], kept_on.br_gaps()[0]);
+    println!("SB gap: restarted, 80 rounds {restarted:.4} bb; not, 600 rounds {went_on:.4} bb");
+    assert!(restarted < 0.25 * went_on);
+
+    // unlocking changes the game too, locking the same again does not
+    assert!(s.unlock_point(&[raise]).unwrap());
+    assert!(s.restart_after_locks().is_some());
+    assert!(!s.unlock_point(&[raise]).unwrap());
+    assert!(!s.locks_moved());
+
+    // in hero mode the hero answers a new lock now and the table later, also
+    // when the game is saved and loaded in between
+    s.set_hero(Some(0)).unwrap();
+    s.lock_point(&[raise], Some(flat_policy(0.05, 0.02)))
+        .unwrap();
+    for _ in 0..30 {
+        s.iterate();
+    }
+    assert!(!s.locks_moved(), "the hero's solve has seen it");
+    s.save_game(path).unwrap();
+    let loaded = PreflopSolver::load_game(path, table());
+    std::fs::remove_file(path).ok();
+    for mut game in [s, loaded.unwrap()] {
+        game.set_hero(None).unwrap();
+        assert!(game.locks_moved(), "the table's has not");
+    }
+}
+
+/// What a lock costs the seat it binds is not a gap the solve could close:
+/// counted as one, it kept every game with a lock from its target.
+#[test]
+fn a_locked_seat_is_measured_where_it_can_still_choose() {
+    let mut s = legacy_solver(hu_limp_config(), table()).unwrap();
+    for _ in 0..60 {
+        s.iterate();
+    }
+    let raise = s.nodes[0]
+        .actions
+        .iter()
+        .position(|a| a.kind == "raise")
+        .unwrap();
+    // the big blind folds most hands it should defend
+    s.lock_point(&[raise], Some(flat_policy(0.12, 0.03)))
+        .unwrap();
+    assert!(s.br_gaps()[0] > 0.1, "the small blind has not adapted yet");
+    s.restart_after_locks();
+    for _ in 0..160 {
+        s.iterate();
+    }
+    // the lock costs the big blind about 1.4 bb; counted, no solve would end
+    let gaps = s.br_gaps();
+    assert!(gaps.iter().sum::<f64>() < 0.005, "still open: {gaps:?}");
+}
+
+/// Per-hand raise-size shares via `lock_point_strategy`: different classes can
+/// take different raise sizes, works at iteration 0, survives save/load, and
+/// clears `locks_moved` once a round completes.
+#[test]
+fn lock_point_strategy_per_hand_raise_sizes_and_save_roundtrip() {
+    use solver::preflop::equity::class_index;
+    let eq = table();
+    let mut s = legacy_solver(hu_limp_config(), eq.clone()).unwrap();
+    let nd = &s.nodes[0];
+    let na = nd.actions.len();
+    let fold = nd.actions.iter().position(|a| a.kind == "fold").unwrap();
+    let mut raises: Vec<(f64, usize)> = nd
+        .actions
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.kind == "raise")
+        .map(|(i, a)| (a.to, i))
+        .collect();
+    raises.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(raises.len(), 2, "expected two open raise sizes");
+    let (small, big) = (raises[0].1, raises[1].1);
+
+    let aa = class_index(12, 12, false);
+    let kk = class_index(11, 11, false);
+    let qq = class_index(10, 10, false);
+    let trash = class_index(5, 0, false);
+
+    // Unnormalized weights at iteration 0: AA -> 100% big, KK -> 100% small,
+    // QQ -> 25% small / 75% big, all other hands -> 100% fold.
+    let mut raw = vec![0f32; na * NUM_CLASSES];
+    for h in 0..NUM_CLASSES {
+        raw[fold * NUM_CLASSES + h] = 1.0;
+    }
+    raw[fold * NUM_CLASSES + aa] = 0.0;
+    raw[big * NUM_CLASSES + aa] = 4.0;
+    raw[fold * NUM_CLASSES + kk] = 0.0;
+    raw[small * NUM_CLASSES + kk] = 2.0;
+    raw[fold * NUM_CLASSES + qq] = 0.0;
+    raw[small * NUM_CLASSES + qq] = 1.0;
+    raw[big * NUM_CLASSES + qq] = 3.0;
+
+    s.lock_point_strategy(&[], raw.clone()).unwrap();
+    assert!(s.locks_moved());
+    assert!(s.node_view(&[]).unwrap().point_locked);
+
+    let sigma = s.average_strategy(0);
+    assert!((sigma[big * NUM_CLASSES + aa] - 1.0).abs() < 1e-6);
+    assert!((sigma[small * NUM_CLASSES + aa]).abs() < 1e-6);
+    assert!((sigma[small * NUM_CLASSES + kk] - 1.0).abs() < 1e-6);
+    assert!((sigma[big * NUM_CLASSES + kk]).abs() < 1e-6);
+    assert!((sigma[small * NUM_CLASSES + qq] - 0.25).abs() < 1e-6);
+    assert!((sigma[big * NUM_CLASSES + qq] - 0.75).abs() < 1e-6);
+    assert!((sigma[fold * NUM_CLASSES + trash] - 1.0).abs() < 1e-6);
+
+    // Re-applying the exact same normalized strategy does not set locks_moved.
+    s.accept_locks();
+    s.lock_point_strategy(&[], raw).unwrap();
+    assert!(!s.locks_moved());
+
+    // Save/load preserves the exact per-hand raise-size lock.
+    let path = std::env::temp_dir().join(format!("gto-pf-strat-lock-{}.gtop", std::process::id()));
+    let path_str = path.to_str().unwrap();
+    s.save_game(path_str).unwrap();
+    let loaded = PreflopSolver::load_game(path_str, eq);
+    std::fs::remove_file(&path).ok();
+    let loaded = loaded.unwrap();
+    assert_eq!(loaded.average_strategy(0), sigma);
+    assert!(loaded.node_view(&[]).unwrap().point_locked);
+    assert_eq!(loaded.point_locks_view().len(), 1);
+
+    // Completing a round clears locks_moved.
+    s.lock_point(&[], Some(flat_policy(0.5, 0.0))).unwrap();
+    assert!(s.locks_moved());
+    s.iterate();
+    assert!(!s.locks_moved());
+}
+
+/// Invalid strategies, invalid lock policies (including INFINITY + raise_sizes
+/// and huge weights), and unnormalized saved point locks are all rejected;
+/// `policy_sigma` sums in f64 so large finite profile weights never overflow
+/// into 100% fold.
+#[test]
+fn lock_point_and_save_reject_invalid_inputs_and_overflow() {
+    use solver::preflop::equity::class_index;
+    let eq = table();
+    let mut s = legacy_solver(hu_limp_config(), eq.clone()).unwrap();
+    let na = s.nodes[0].actions.len();
+    let valid_strat = || {
+        let mut v = vec![0f32; na * NUM_CLASSES];
+        v[..NUM_CLASSES].fill(1.0);
+        v
+    };
+
+    // lock_point_strategy rejections
+    assert!(s.lock_point_strategy(&[999], valid_strat()).is_err());
+    let fold = s.nodes[0]
+        .actions
+        .iter()
+        .position(|a| a.kind == "fold")
+        .unwrap();
+    assert!(s.lock_point_strategy(&[fold], Vec::new()).is_err());
+    assert!(s.lock_point_strategy(&[], vec![1.0; 10]).is_err());
+
+    let mut bad = valid_strat();
+    bad[0] = f32::NAN;
+    assert!(s.lock_point_strategy(&[], bad).is_err());
+
+    let mut bad = valid_strat();
+    bad[0] = f32::INFINITY;
+    assert!(s.lock_point_strategy(&[], bad).is_err());
+
+    let mut bad = valid_strat();
+    bad[0] = -0.01;
+    assert!(s.lock_point_strategy(&[], bad).is_err());
+
+    let aa = class_index(12, 12, false);
+    let mut zero_aa = valid_strat();
+    zero_aa[aa] = 0.0;
+    let err = s.lock_point_strategy(&[], zero_aa).unwrap_err();
+    assert!(err.contains("AA"), "expected class name in error: {err}");
+
+    let mut huge_aa = valid_strat();
+    huge_aa[aa] = 2e9;
+    let err = s.lock_point_strategy(&[], huge_aa).unwrap_err();
+    assert!(err.contains("AA"), "expected class name in error: {err}");
+
+    // lock_point BucketPolicy rejections
+    let mut bad_size = flat_policy(0.5, 0.5);
+    bad_size.raise_size = "middle".into();
+    assert!(s.lock_point(&[], Some(bad_size)).is_err());
+
+    let mut short_vec = flat_policy(0.5, 0.0);
+    short_vec.call.pop();
+    assert!(s.lock_point(&[], Some(short_vec)).is_err());
+
+    let mut inf_with_sizes = flat_policy(0.0, 0.0);
+    inf_with_sizes.raise[0] = f32::INFINITY;
+    inf_with_sizes.raise_sizes = vec![(2.5, 1.0)];
+    assert!(s.lock_point(&[], Some(inf_with_sizes)).is_err());
+
+    let mut nan_pol = flat_policy(0.0, 0.0);
+    nan_pol.call[0] = f32::NAN;
+    assert!(s.lock_point(&[], Some(nan_pol)).is_err());
+
+    let mut neg_pol = flat_policy(0.0, 0.0);
+    neg_pol.jam[0] = -0.1;
+    assert!(s.lock_point(&[], Some(neg_pol)).is_err());
+
+    // 3e38 + 3e38 used to overflow f32 to inf and turn into 100% fold.
+    let overflow_pol = flat_policy(3e38, 3e38);
+    assert!(
+        s.lock_point(&[], Some(overflow_pol.clone())).is_err(),
+        "lock_point rejects > 1e9 weights"
+    );
+
+    // Even when passed through a SeatProfile (bypassing lock_point), f64
+    // accumulation in policy_sigma_with_sizes keeps 3e38 + 3e38 at 50/50
+    // rather than overflowing to 100% fold.
+    let prof = profile_with(BUCKET_UNOPENED, overflow_pol, "huge");
+    s.set_table(vec![false, false], vec![Some(prof), None])
+        .unwrap();
+    let sigma = s.average_strategy(0);
+    assert!(sigma.iter().all(|v| v.is_finite() && *v >= 0.0));
+    assert!(
+        sigma[fold * NUM_CLASSES] < 1e-6,
+        "must not overflow into 100% fold, got fold {}",
+        sigma[fold * NUM_CLASSES]
+    );
+    s.set_table(vec![false, false], vec![None, None]).unwrap();
+
+    // Save validation rejects unnormalized point_locks columns.
+    let path = std::env::temp_dir().join(format!("gto-pf-unnorm-{}.gtop", std::process::id()));
+    let path_str = path.to_str().unwrap();
+    for bad_sigma in [
+        vec![0.0f32; na * NUM_CLASSES],
+        vec![1.0f32; na * NUM_CLASSES],
+    ] {
+        s.save_game(path_str).unwrap();
+        doctor_pf_header(path_str, "point_locks", serde_json::json!([[0, bad_sigma]]));
+        let err = PreflopSolver::load_game(path_str, eq.clone())
+            .err()
+            .expect("unnormalized save must be rejected");
+        assert!(err.contains("sum"), "unexpected error: {err}");
+    }
+    std::fs::remove_file(&path).ok();
+}
+
+/// `path_to_node` recovers every node in O(depth); `point_locks_view` lists
+/// locks in tree order, uses reach-weighted frequencies when reachable, and
+/// falls back to starting-range `class_prob` when unreachable.
+#[test]
+fn path_to_node_and_point_locks_view_tree_order_and_unreachable() {
+    use solver::preflop::equity::class_index;
+    let mut cfg = hu_limp_config();
+    cfg.positions = vec!["BTN".into(), "SB".into(), "BB".into()];
+    cfg.posts = vec![0.0, 0.5, 1.0];
+    cfg.open_raises = vec![2.5];
+    cfg.max_raises = 2;
+    let mut s = legacy_solver(cfg, table()).unwrap();
+    s.iterate();
+
+    // Exhaustive O(depth) path_to_node check across the whole tree.
+    for idx in 0..s.nodes.len() {
+        let path = s
+            .path_to_node(idx)
+            .unwrap_or_else(|| panic!("missing path for node {idx}"));
+        let (walked, _) = s.walk(&path).unwrap();
+        assert_eq!(walked, idx, "path {path:?} landed on {walked}, not {idx}");
+    }
+    assert_eq!(s.path_to_node(s.nodes.len()), None);
+
+    let act_idx = |node: usize, kind: &str| {
+        s.nodes[node]
+            .actions
+            .iter()
+            .position(|a| a.kind == kind)
+            .unwrap()
+    };
+    let btn_fold = act_idx(0, "fold");
+    let btn_raise = act_idx(0, "raise");
+    let sb_node = s.child(0, btn_raise);
+    let sb_fold = act_idx(sb_node, "fold");
+    let sb_3bet = act_idx(sb_node, "raise");
+    let bb_node = s.child(sb_node, sb_fold);
+    let bb_vs_3bet = s.child(sb_node, sb_3bet);
+    let bb_vs_3bet_fold = act_idx(bb_vs_3bet, "fold");
+    let btn_vs_3bet_node = s.child(bb_vs_3bet, bb_vs_3bet_fold);
+    assert_eq!(s.nodes[btn_vs_3bet_node].actor, 0);
+
+    let p_bb = vec![btn_raise, sb_fold];
+    let p_btn_vs_3bet = vec![btn_raise, sb_3bet, bb_vs_3bet_fold];
+
+    // Insert locks out of tree order: deep node first, then BB, then root.
+    // Root forces BTN to fold 100%, making both deeper locks unreachable (and
+    // leaving BTN with zero arriving reach at `p_btn_vs_3bet`).
+    s.lock_point(&p_btn_vs_3bet, Some(flat_policy(0.5, 0.0)))
+        .unwrap();
+    s.lock_point(&p_bb, Some(flat_policy(0.4, 0.2))).unwrap();
+    s.lock_point(&[], Some(flat_policy(0.0, 0.0))).unwrap();
+
+    let locks = s.point_locks_view();
+    assert_eq!(locks.len(), 3);
+    // Strict tree order by node index.
+    let lock_nodes: Vec<usize> = locks.iter().map(|l| s.walk(&l.path).unwrap().0).collect();
+    assert!(lock_nodes[0] < lock_nodes[1] && lock_nodes[1] < lock_nodes[2]);
+    assert_eq!(locks[0].path, Vec::<usize>::new());
+    assert!(locks[0].line.is_empty());
+    assert!(locks[0].reachable);
+    assert!((locks[0].actions[btn_fold].freq - 1.0).abs() < 1e-6);
+
+    // Unreachable locks: reachable == false, line populated, freqs sum to 1 via fallback.
+    for lock in &locks[1..] {
+        assert!(
+            !lock.reachable,
+            "path {:?} should be unreachable",
+            lock.path
+        );
+        assert_eq!(lock.line.len(), lock.path.len());
+        let sum: f32 = lock.actions.iter().map(|a| a.freq).sum();
+        assert!(
+            (sum - 1.0).abs() < 1e-5,
+            "freqs must sum to 1: {:?}",
+            lock.actions
+        );
+    }
+    let btn_lock = locks.iter().find(|l| l.path == p_btn_vs_3bet).unwrap();
+    let call_freq = btn_lock
+        .actions
+        .iter()
+        .find(|a| a.kind == "call")
+        .unwrap()
+        .freq;
+    assert!(
+        (call_freq - 0.5).abs() < 1e-5,
+        "unreachable actor fallback should reflect 50% call, got {call_freq}"
+    );
+    // node_view still sets point_locked even when strategy_note is present.
+    let unreachable_view = s.node_view(&p_btn_vs_3bet).unwrap();
+    assert!(unreachable_view.strategy_note.is_some());
+    assert!(unreachable_view.point_locked);
+    assert_eq!(bb_node, s.walk(&p_bb).unwrap().0);
+
+    // Reach-weighted frequencies when reachable: BTN opens ONLY AA at root,
+    // and at `p_btn_vs_3bet` calls 100% with AA and folds all other hands.
+    let aa = class_index(12, 12, false);
+    let mut open_aa = flat_policy(0.0, 0.0);
+    open_aa.raise[aa] = 1.0;
+    s.lock_point(&[], Some(open_aa)).unwrap();
+    let mut call_aa = flat_policy(0.0, 0.0);
+    call_aa.call[aa] = 1.0;
+    s.lock_point(&p_btn_vs_3bet, Some(call_aa)).unwrap();
+    let locks = s.point_locks_view();
+    let btn_lock = locks.iter().find(|l| l.path == p_btn_vs_3bet).unwrap();
+    assert!(btn_lock.reachable);
+    let call_freq = btn_lock
+        .actions
+        .iter()
+        .find(|a| a.kind == "call")
+        .unwrap()
+        .freq;
+    assert!(
+        call_freq > 0.99,
+        "reach-weighted freq over BTN's AA-only range must be ~1.0, got {call_freq}"
+    );
+
+    // clear_point_locks removes all and flags locks_moved.
+    s.accept_locks();
+    assert_eq!(s.clear_point_locks(), 3);
+    assert!(s.point_locks_view().is_empty());
+    assert!(s.locks_moved());
+    assert_eq!(s.clear_point_locks(), 0);
+}
+
+/// Both 2-way (`leaf`) and 3-way (`leaf3`) corrections become stale when
+/// hero mode enters/exits (preventing `fresh_at` round collisions), when point
+/// locks change, or when `set_table_keep` changes the table; `set_table`
+/// resets them cleanly.
+#[test]
+fn leaf_and_leaf3_staleness_across_hero_locks_and_table_changes() {
+    let cfg: PreflopConfig = serde_json::from_value(serde_json::json!({
+        "positions": ["BTN", "SB", "BB"],
+        "stack": 20.0,
+        "posts": [0.0, 0.5, 1.0],
+        "limp": false,
+        "open_raises": [2.5],
+        "raise_mults": [],
+        "max_raises": 1,
+        "add_allin": false,
+        "rake_pct": 5.0,
+        "rake_cap": 2.0,
+        "realization": "leafnet",
+        "leaf_net": "v4",
+        "leaf_net_3p": "v1"
+    }))
+    .unwrap();
+    let mut s = PreflopSolver::new(cfg, table()).unwrap();
+    assert!(s.leaf_terminals().is_some_and(|(n, _, _)| !n.is_empty()));
+    assert!(s.leaf3_terminals().is_some_and(|n| n > 0));
+    s.set_leaf_schedule(10, Some(1.0));
+
+    for _ in 0..10 {
+        s.iterate();
+    }
+    s.leaf_settle(false);
+    assert!(s.leaf_refreshes() > 0);
+    assert!(!s.leaf_values_stale());
+    assert!(!s.leaf3_values_stale());
+
+    // Enter hero mode, solve to the SAME iteration count (10), settle, then
+    // exit back to the table's iteration 10: fresh_at must not collide.
+    s.set_hero(Some(0)).unwrap();
+    assert!(!s.locks_moved());
+    for _ in 0..10 {
+        s.iterate();
+    }
+    s.leaf_settle(false);
+    assert!(!s.leaf_values_stale());
+    assert!(!s.leaf3_values_stale());
+
+    s.set_hero(None).unwrap();
+    assert_eq!(s.iteration, 10);
+    assert!(
+        s.leaf_values_stale(),
+        "exiting hero mode must mark leaf stale"
+    );
+    assert!(
+        s.leaf3_values_stale(),
+        "exiting hero mode must mark leaf3 stale"
+    );
+
+    // Point lock / no-op re-lock / unlock / clear staleness.
+    s.leaf_settle(false);
+    assert!(!s.leaf_values_stale() && !s.leaf3_values_stale());
+    s.lock_point(&[], Some(flat_policy(0.0, 1.0))).unwrap();
+    assert!(s.leaf_values_stale() && s.leaf3_values_stale());
+    s.leaf_settle(false);
+    assert!(!s.leaf_values_stale() && !s.leaf3_values_stale());
+    // Re-applying identical lock does not dirty leaf values.
+    s.lock_point(&[], Some(flat_policy(0.0, 1.0))).unwrap();
+    assert!(!s.leaf_values_stale() && !s.leaf3_values_stale());
+    assert!(s.unlock_point(&[]).unwrap());
+    assert!(s.leaf_values_stale() && s.leaf3_values_stale());
+
+    s.lock_point(&[], Some(flat_policy(0.0, 1.0))).unwrap();
+    s.leaf_settle(false);
+    assert_eq!(s.clear_point_locks(), 1);
+    assert!(s.leaf_values_stale() && s.leaf3_values_stale());
+
+    // set_table_keep marks both stale when the table changes.
+    s.leaf_settle(false);
+    let prof = profile_with(BUCKET_UNOPENED, flat_policy(0.0, 0.5), "p");
+    s.set_table_keep(vec![false; 3], vec![Some(prof), None, None])
+        .unwrap();
+    assert!(s.leaf_values_stale() && s.leaf3_values_stale());
+
+    // set_table (with reset) resets leaf and leaf3 cleanly and bumps versions.
+    s.leaf_settle(false);
+    let v_leaf = s.leaf_version();
+    let v_leaf3 = s.leaf3_version();
+    s.set_table(vec![false; 3], vec![None, None, None]).unwrap();
+    assert_eq!(s.iteration, 0);
+    assert_eq!(s.leaf_refreshes(), 0);
+    assert!(s.leaf_terminals().unwrap().2.is_empty());
+    assert_eq!(s.leaf_version(), v_leaf.wrapping_add(1));
+    assert_eq!(s.leaf3_version(), v_leaf3.wrapping_add(1));
+}
+
+/// A rejected `set_table` call must not leave `strat_sum` mutated by an
+/// earlier seat's `pin_forced_nodes`.
+#[test]
+fn failed_set_table_leaves_strat_sum_untouched() {
+    let mut s = legacy_solver(hu_limp_config(), table()).unwrap();
+    let prof = profile_with(BUCKET_UNOPENED, flat_policy(0.2, 0.5), "sb");
+    s.set_table(vec![false, false], vec![Some(prof), None])
+        .unwrap();
+    let before = s.arena_snapshot();
+    assert!(
+        before.1.iter().all(|&v| v == 0.0),
+        "fresh solver starts with zero strategy sums"
+    );
+    // Freezing both seats fails on seat 1 (no solved average, no profile).
+    let err = s.set_table(vec![true, true], vec![None, None]).unwrap_err();
+    assert!(err.contains("BB"), "unexpected error: {err}");
+    assert_eq!(
+        s.arena_snapshot(),
+        before,
+        "rejected set_table must not pin seat 0 into strat_sum"
+    );
+    assert_eq!(s.seat_frozen, vec![false, false]);
+    assert!(s.seat_profiles[0].is_some());
+}
+
+#[test]
+fn zero_starting_pot_is_rejected_while_ante_or_splash_only_builds() {
+    let eq = table();
+    let mut zero = hu_limp_config();
+    zero.posts = vec![0.0, 0.0];
+    zero.ante = 0.0;
+    zero.bb_ante = 0.0;
+    zero.splash = 0.0;
+    let err = match PreflopSolver::new(zero.clone(), eq.clone()) {
+        Ok(_) => panic!("all-zero starting pot unexpectedly accepted"),
+        Err(e) => e,
+    };
+    assert!(err.contains("starting pot"), "unexpected error: {err}");
+
+    let mut ante_only = zero.clone();
+    ante_only.ante = 0.5;
+    let mut s = PreflopSolver::new(ante_only, eq.clone()).expect("ante-only pot must build");
+    for _ in 0..5 {
+        s.iterate();
+    }
+    let (gaps, evs) = s.gaps_and_evs();
+    assert!(gaps.iter().chain(&evs).all(|v| v.is_finite()));
+
+    let mut splash_only = zero;
+    splash_only.splash = 1.0;
+    let mut s = PreflopSolver::new(splash_only, eq).expect("splash-only pot must build");
+    for _ in 0..5 {
+        s.iterate();
+    }
+    let (gaps, evs) = s.gaps_and_evs();
+    assert!(gaps.iter().chain(&evs).all(|v| v.is_finite()));
+}
+
+#[test]
+fn open_raises_by_seat_validation_checks_effective_per_seat_opens() {
+    let eq = table();
+    let mut by_seat_only = hu_limp_config();
+    by_seat_only.limp = false;
+    by_seat_only.add_allin = false;
+    by_seat_only.open_raises = vec![];
+    by_seat_only.open_raises_by_seat = Some(vec![vec![2.5], vec![]]);
+    let s = PreflopSolver::new(by_seat_only, eq.clone())
+        .expect("empty open_raises with valid open_raises_by_seat must build");
+    assert!(s.nodes[0]
+        .actions
+        .iter()
+        .any(|a| a.kind == "raise" && (a.to - 2.5).abs() < 1e-9));
+
+    let mut all_invalid_override = hu_limp_config();
+    all_invalid_override.limp = false;
+    all_invalid_override.add_allin = false;
+    all_invalid_override.open_raises = vec![2.5];
+    all_invalid_override.open_raises_by_seat = Some(vec![vec![1.0], vec![1.0]]);
+    match PreflopSolver::new(all_invalid_override, eq.clone()) {
+        Ok(_) => panic!("all-dropped open_raises_by_seat unexpectedly accepted"),
+        Err(e) => assert!(e.contains("opening"), "unexpected error: {e}"),
+    }
+
+    let mut only_call_only_opens = hu_limp_config();
+    only_call_only_opens.limp = false;
+    only_call_only_opens.add_allin = false;
+    only_call_only_opens.open_raises = vec![2.5];
+    only_call_only_opens.open_raises_by_seat = Some(vec![vec![2.5], vec![1.0]]);
+    only_call_only_opens.call_only_seats = vec![0];
+    match PreflopSolver::new(only_call_only_opens, eq) {
+        Ok(_) => panic!("config where only call-only seat had a valid open unexpectedly accepted"),
+        Err(e) => assert!(e.contains("opening"), "unexpected error: {e}"),
+    }
+}
+
+#[test]
+fn export_spot_and_3way_reject_side_pots_and_zero_behind() {
+    let eq = table();
+    let cfg: PreflopConfig = serde_json::from_value(serde_json::json!({
+        "positions": ["BTN", "SB", "BB"],
+        "posts": [0.0, 0.5, 1.0],
+        "stack": 50.0,
+        "stacks": [50.0, 10.0, 50.0],
+        "limp": false,
+        "open_raises": [20.0],
+        "raise_mults": [3.0],
+        "max_raises": 3,
+        "add_allin": true,
+        "realization": "raw"
+    }))
+    .unwrap();
+    let mut s = PreflopSolver::new(cfg, eq.clone()).unwrap();
+    for _ in 0..3 {
+        s.iterate();
+    }
+    let path_by_labels = |s: &PreflopSolver, wanted: &[&str]| -> Vec<usize> {
+        let mut node = 0usize;
+        let mut path = Vec::new();
+        for &lbl in wanted {
+            let a = s.nodes[node]
+                .actions
+                .iter()
+                .position(|a| a.label.starts_with(lbl))
+                .unwrap_or_else(|| panic!("missing {lbl:?}"));
+            path.push(a);
+            node = s.child(node, a);
+        }
+        path
+    };
+
+    // 2 live players with a side pot from BTN's folded dead money above SB's 10 bb stack.
+    let hu_side = path_by_labels(&s, &["Raise 20", "Call all-in 10", "All-in 50", "Fold"]);
+    let view = s.node_view(&hu_side).unwrap();
+    assert!(view.strategy_note.is_none());
+    assert!(!view.exportable);
+    assert!(s.export_spot(&hu_side).unwrap_err().contains("side pots"));
+
+    // 3 live players with a side pot (main 30 for all three, side 80 for BTN/BB).
+    let mw_side = path_by_labels(&s, &["All-in 50", "Call all-in 10", "Call 50"]);
+    let view3 = s.node_view(&mw_side).unwrap();
+    assert!(view3.strategy_note.is_none());
+    assert!(!view3.exportable3);
+    assert!(s
+        .export_spot_3way(&mw_side)
+        .unwrap_err()
+        .contains("side pots"));
+
+    // 3 live players all-in with equal stacks: one pot, zero chips behind.
+    let equal_allin: PreflopConfig = serde_json::from_value(serde_json::json!({
+        "positions": ["BTN", "SB", "BB"],
+        "posts": [0.0, 0.5, 1.0],
+        "stack": 10.0,
+        "limp": false,
+        "open_raises": [],
+        "raise_mults": [],
+        "max_raises": 1,
+        "add_allin": true,
+        "realization": "raw"
+    }))
+    .unwrap();
+    let mut s_eq = PreflopSolver::new(equal_allin, eq).unwrap();
+    for _ in 0..3 {
+        s_eq.iterate();
+    }
+    let allin3 = path_by_labels(&s_eq, &["All-in 10", "Call 10", "Call 10"]);
+    let view_eq = s_eq.node_view(&allin3).unwrap();
+    assert!(view_eq.strategy_note.is_none());
+    assert!(!view_eq.exportable3);
+    assert!(s_eq
+        .export_spot_3way(&allin3)
+        .unwrap_err()
+        .contains("chips behind"));
+}
+
+#[test]
+fn continuation_and_diagnostic_evs_respect_card_removal() {
+    use solver::preflop::{equity::class_index, BucketPolicy};
+    let eq = table();
+    let cfg: PreflopConfig = serde_json::from_value(serde_json::json!({
+        "positions": ["SB", "BB"],
+        "posts": [0.5, 1.0],
+        "stack": 10.0,
+        "limp": false,
+        "open_raises": [2.0],
+        "raise_mults": [],
+        "max_raises": 1,
+        "add_allin": false,
+        "realization": "raw",
+        "rake_pct": 0.0,
+        "card_removal": true
+    }))
+    .unwrap();
+    let mut s = PreflopSolver::new(cfg, eq).unwrap();
+    let aa = class_index(12, 12, false);
+    let kk = class_index(11, 11, false);
+    let mut sb_open = BucketPolicy {
+        call: vec![0.0; NUM_CLASSES],
+        raise: vec![0.0; NUM_CLASSES],
+        jam: vec![0.0; NUM_CLASSES],
+        raise_size: "min".into(),
+        raise_sizes: vec![],
+        raise_multiples: vec![],
+    };
+    sb_open.raise[aa] = 1.0;
+    sb_open.raise[kk] = 1.0;
+    let mut bb_call = BucketPolicy {
+        call: vec![0.0; NUM_CLASSES],
+        raise: vec![0.0; NUM_CLASSES],
+        jam: vec![0.0; NUM_CLASSES],
+        raise_size: "min".into(),
+        raise_sizes: vec![],
+        raise_multiples: vec![],
+    };
+    bb_call.call[aa] = 1.0;
+
+    let raise = s.nodes[0]
+        .actions
+        .iter()
+        .position(|a| a.kind == "raise")
+        .unwrap();
+    let call = s.nodes[s.child(0, raise)]
+        .actions
+        .iter()
+        .position(|a| a.kind == "call")
+        .unwrap();
+    s.lock_point(&[], Some(sb_open)).unwrap();
+    s.lock_point(&[raise], Some(bb_call)).unwrap();
+
+    // At the flop terminal: SB has {AA, KK} (6 + 6 combos) and BB has {AA} (6 combos).
+    // Card removal leaves 6 compatible (AA, AA) pairs and 36 compatible (KK, AA) pairs,
+    // so both players' modeled shares must conserve the 4 bb pot exactly.
+    let flop = s.node_view(&[raise, call]).unwrap();
+    let cont = flop.continuation.expect("HU flop continuation");
+    assert!((cont.pot_bb - 4.0).abs() < 1e-6);
+    assert!(
+        cont.unallocated_bb.abs() < 1e-3,
+        "card-removal continuation must conserve the pot: {cont:?}"
+    );
+    assert!(
+        cont.players[0].value_bb < 1.1 && cont.players[1].value_bb > 2.9,
+        "SB holds KK 6x as often as AA vs BB=AA: {cont:?}"
+    );
+
+    // diagnostic_action_evs must scale each class by its blocker-adjusted opponent mass:
+    // folding is always 0.0 relative to folding here, and BR action EVs match action_values.
+    let diag = s.diagnostic_action_evs(&[raise], true).unwrap();
+    let av = s.action_values(&[raise]).unwrap();
+    for h in 0..NUM_CLASSES {
+        assert!(
+            diag[0][h].abs() < 1e-5,
+            "fold EV for class {h} should be 0.0, got {}",
+            diag[0][h]
+        );
+        for (a, row) in diag.iter().enumerate() {
+            if let Some(v) = av[a * NUM_CLASSES + h] {
+                assert!(
+                    (row[h] - (v as f64 + 1.0)).abs() < 1e-4,
+                    "action {a} class {h}: diag {} vs action_values {}",
+                    row[h],
+                    v as f64 + 1.0
+                );
+            }
+        }
+    }
+}
+
+/// Equal-blinds 6-max (e.g. $2/$2): SB's unopened decision is a free check
+/// (no fold action). Excluding free-check nodes from `bucket_summaries` keeps
+/// SB/BB from counting 100% continue in `UNOPENED` and crushing `cont_vs_raise`.
+#[test]
+fn six_max_equal_blinds_profile_sanity() {
+    let mut cfg = six_max_cfg();
+    cfg.posts = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0];
+    cfg.limp = false;
+    cfg.realization = "static".into();
+    let mut s = legacy_solver(cfg, table()).unwrap();
+    for _ in 0..60 {
+        s.iterate();
+    }
+    let tag = solver::preflop::archetypes()
+        .into_iter()
+        .find(|(n, _)| *n == "TAG")
+        .unwrap()
+        .1;
+    let (_, utg) = s.generate_profile(0, &tag, "tag").unwrap();
+    let (sb_prof, sb) = s.generate_profile(4, &tag, "tag").unwrap();
+    let (_, bb) = s.generate_profile(5, &tag, "tag").unwrap();
+    for (label, imp) in [("UTG", &utg), ("SB", &sb), ("BB", &bb)] {
+        assert!(
+            imp.cont_vs_raise > 12.0 && imp.cont_vs_raise < 50.0,
+            "{label} TAG cont_vs_raise out of sane range: {:.1}%",
+            imp.cont_vs_raise
+        );
+    }
+    assert!(
+        (sb.cont_vs_raise - utg.cont_vs_raise).abs() < 1e-6,
+        "equal-blinds SB ({:.2}%) should match UTG ({:.2}%) without free-check inflation",
+        sb.cont_vs_raise,
+        utg.cont_vs_raise
+    );
+    assert!(
+        (bb.cont_vs_raise - utg.cont_vs_raise).abs() < 1e-6,
+        "equal-blinds BB ({:.2}%) should match UTG ({:.2}%)",
+        bb.cont_vs_raise,
+        utg.cont_vs_raise
+    );
+    // SB's free-check UNOPENED still allows raising, so VS_3BET must be filled
+    // over SB's opening range (~45% continue for fold_to_3bet=55) rather than
+    // falling back to VS_RAISE (whose narrow 7% 3-bet range folds ~89% of RFI).
+    let expected_c3 = 100.0 - tag.fold_to_3bet;
+    assert!(
+        (sb.cont_vs_3bet - expected_c3).abs() < 3.0,
+        "equal-blinds SB implied cont_vs_3bet should be ~{expected_c3:.1}%, got {:.1}%",
+        sb.cont_vs_3bet
+    );
+    let sb_un = sb_prof.buckets[BUCKET_UNOPENED as usize].as_ref().unwrap();
+    let sb_v3 = sb_prof.buckets[BUCKET_VS_3BET as usize].as_ref().unwrap();
+    let (mut sb_rfi, mut sb_c3) = (0f64, 0f64);
+    for h in 0..NUM_CLASSES {
+        let open = class_prob(h) as f64 * (sb_un.raise[h] + sb_un.jam[h]) as f64;
+        sb_rfi += open;
+        sb_c3 += open * (sb_v3.call[h] + sb_v3.raise[h] + sb_v3.jam[h]) as f64;
+    }
+    let sb_share = sb_c3 / sb_rfi * 100.0;
+    assert!(
+        (sb_share - expected_c3).abs() < 5.0,
+        "equal-blinds SB VS_3BET should continue ~{expected_c3:.1}% of its RFI, got {sb_share:.1}%"
+    );
+}
+
+/// Equal-blinds HU (`posts = [1.0, 1.0]`): after excluding free-check nodes,
+/// `m_table[BUCKET_UNOPENED] == 0.0`. `gated_cont` must gate on
+/// `bucket_conf[BUCKET_UNOPENED]` instead of dividing by `.max(0.01)` and
+/// saturating `cont_vs_raise` near 100%, while SB's `VS_3BET` still conditions
+/// on SB's `BUCKET_UNOPENED` raising range via `w_open`.
+#[test]
+fn hu_equal_blinds_no_unopened_blowup() {
+    let mut cfg = hu_limp_config();
+    cfg.posts = vec![1.0, 1.0];
+    let mut s = legacy_solver(cfg, table()).unwrap();
+    for _ in 0..60 {
+        s.iterate();
+    }
+    let tag = solver::preflop::archetypes()
+        .into_iter()
+        .find(|(n, _)| *n == "TAG")
+        .unwrap()
+        .1;
+    let expected = tag.vpip * 0.65;
+    let expected_c3 = 100.0 - tag.fold_to_3bet;
+    for seat in [0usize, 1] {
+        let (prof, imp) = s.generate_profile(seat, &tag, "tag").unwrap();
+        assert!(
+            (imp.cont_vs_raise - expected).abs() < 1.0,
+            "seat {seat}: HU equal-blinds should fall back to default {expected:.1}%, got {:.1}%",
+            imp.cont_vs_raise
+        );
+        assert!(
+            (imp.cont_vs_3bet - expected_c3).abs() < 3.0,
+            "seat {seat}: HU equal-blinds cont_vs_3bet should be ~{expected_c3:.1}%, got {:.1}%",
+            imp.cont_vs_3bet
+        );
+        if seat == 0 {
+            let un = prof.buckets[BUCKET_UNOPENED as usize].as_ref().unwrap();
+            let v3 = prof.buckets[BUCKET_VS_3BET as usize].as_ref().unwrap();
+            let (mut rfi, mut c3) = (0f64, 0f64);
+            for h in 0..NUM_CLASSES {
+                let open = class_prob(h) as f64 * (un.raise[h] + un.jam[h]) as f64;
+                rfi += open;
+                c3 += open * (v3.call[h] + v3.raise[h] + v3.jam[h]) as f64;
+            }
+            let share = c3 / rfi * 100.0;
+            assert!(
+                (share - expected_c3).abs() < 5.0,
+                "HU equal-blinds SB VS_3BET must continue ~{expected_c3:.1}% of its opens (not 100% deck fallback), got {share:.1}%"
+            );
+        }
+    }
+}
+
+/// In a 6-max limped tree where nobody limps, the 2^3 - 1 = 7 dead limped
+/// subtrees arriving at BTN have zero opponent reach and must not swamp BTN's
+/// `VS_3BET` `raise_range` with `BUCKET_VS_LIMPS`.
+#[test]
+fn six_max_dead_limps_do_not_swamp_btn_vs_3bet_range() {
+    let mut s = legacy_solver(six_max_cfg(), table()).unwrap();
+    let no_limp = profile_with(BUCKET_UNOPENED, flat_policy(0.0, 0.2), "no-limp");
+    s.set_table(
+        vec![false; 6],
+        vec![
+            Some(no_limp.clone()),
+            Some(no_limp.clone()),
+            Some(no_limp),
+            None,
+            None,
+            None,
+        ],
+    )
+    .unwrap();
+    s.iterate();
+
+    let mut st = tag_stats();
+    st.flatten = 1.0;
+    st.open_raise = Some(40.0);
+    st.open_limp = Some(0.0);
+    st.iso_raise = Some(5.0);
+    st.limp_behind = Some(0.0);
+    st.fold_to_3bet = 50.0;
+    let (prof, _) = s.generate_profile(3, &st, "btn").unwrap();
+    let un = prof.buckets[BUCKET_UNOPENED as usize].as_ref().unwrap();
+    let v3 = prof.buckets[BUCKET_VS_3BET as usize].as_ref().unwrap();
+    let (mut rfi_tot, mut rfi_cont) = (0f64, 0f64);
+    for h in 0..NUM_CLASSES {
+        let open = class_prob(h) as f64 * (un.raise[h] + un.jam[h]) as f64;
+        rfi_tot += open;
+        rfi_cont += open * (v3.call[h] + v3.raise[h] + v3.jam[h]) as f64;
+    }
+    let share = rfi_cont / rfi_tot;
+    assert!(
+        (share - 0.50).abs() < 0.03,
+        "BTN VS_3BET should continue ~50% of its 40% RFI (not swamped by dead limps), got {:.1}%",
+        share * 100.0
+    );
+}
+
+/// A player who has put nothing in goes on a little more often once a raise
+/// was called: up to 1.4 times as often in the measured types. The HandHQ
+/// types once held the number of players who had limped in: a nit went on with
+/// 59% of all hands.
+#[test]
+fn shipped_types_answer_a_called_raise_much_like_the_raise_alone() {
+    let mut seen = 0;
+    for a in solver::preflop::archetypes_all() {
+        if let (Some(raise), Some(called)) = (a.stats.cont_vs_raise, a.stats.cont_squeeze) {
+            assert!(
+                called <= 1.5 * raise,
+                "{}: {raise}% against a raise, {called}% once it was called",
+                a.name
+            );
+            seen += 1;
+        }
+    }
+    assert!(seen > 40, "only {seen} types");
 }

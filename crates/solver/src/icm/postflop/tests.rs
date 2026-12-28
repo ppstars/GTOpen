@@ -6,6 +6,7 @@ use super::*;
 use crate::{
     cfr::Solver,
     game::{Spot, SpotConfig},
+    query::PathStep,
     tree::{BetSize, StreetSizing, TreeConfig, KIND_TERM_FOLD, KIND_TERM_SHOWDOWN},
 };
 
@@ -16,6 +17,447 @@ fn sizing(bet: &[f64], raise: &[f64]) -> [StreetSizing; 3] {
         donk: vec![],
     };
     [s.clone(), s.clone(), s]
+}
+
+fn satellite(other: f64) -> PostflopIcm {
+    PostflopIcm {
+        payouts: vec![50.0, 50.0],
+        behind: None,
+        others: vec![other],
+        field_groups: vec![],
+        bounties: None,
+    }
+}
+
+/// Two equal tickets. IP gets one by finishing first or by finishing
+/// second behind either rival. Work in bb equivalents from the outset.
+fn ticket(ip: f64, oop: f64, other: f64) -> f64 {
+    0.5 * (ip + oop * ip / (ip + other) + other * ip / (ip + oop))
+}
+
+#[test]
+fn browse_icm_fold_is_zero_and_calls_gain_the_change_in_prizes() {
+    let act = |index| PathStep::Action { index };
+    for (stack, other, bet, path, put) in [
+        (20.0, 30.0, 15.0, vec![act(1)], 5.0),
+        (5.0, 40.0, 5.0, vec![act(1)], 5.0),
+        // Check, bet 10, jam to 20: IP has already put another 10 in.
+        (20.0, 30.0, 20.0, vec![act(0), act(1), act(2)], 15.0),
+    ] {
+        let tree = TreeConfig {
+            starting_pot: 10.0,
+            effective_stack: stack,
+            oop: sizing(&[150.0], &[]),
+            ip: sizing(&[100.0], &[]),
+            add_allin: true,
+            icm: Some(satellite(other)),
+            ..TreeConfig::default()
+        };
+        // A set wins, queens lose, aces chop. An impossible combo stays
+        // unpriced. Fractional reach exercises the CFV normalization.
+        let s = Solver::new(spot("2c3d7h8sKh", "AsAd:0.37", "KsKd,QhQc,AcAh,AsQs", tree));
+        let v = s.node_view(&path).unwrap();
+        let ex = s.exploit_view(&path, 1).unwrap();
+        assert_eq!(v.player, Some(1));
+        assert_eq!(v.put, [bet + 5.0, put]);
+        assert_eq!((&*v.actions[0].kind, &*v.actions[1].kind), ("fold", "call"));
+        let start = stack + 5.0;
+        let fold = ticket(start - put, start + put, other);
+        let mut priced = 0;
+        for (h, br) in v.players[1].hands.iter().zip(&ex.hands) {
+            let evs = h.evs.as_ref().unwrap();
+            if h.valid == 0.0 {
+                assert!(h.ev.is_none() && br.cur_ev.is_none() && br.br_ev.is_none());
+                assert!(evs
+                    .iter()
+                    .chain(br.evs.as_ref().unwrap())
+                    .all(Option::is_none));
+                continue;
+            }
+            priced += 1;
+            let net = match crate::cards::rank(h.c1) {
+                11 => bet + 5.0,
+                10 => -bet - 5.0,
+                12 => 0.0,
+                _ => panic!("unexpected hand {}", h.combo),
+            };
+            let call = ticket(start + net, start - net, other) - fold;
+            for prices in [evs, br.evs.as_ref().unwrap()] {
+                assert_eq!(prices[0].unwrap().to_bits(), 0, "fold {}", h.combo);
+                assert!(
+                    (prices[1].unwrap() as f64 - call).abs() < 5e-6,
+                    "{} {prices:?} vs {call}",
+                    h.combo
+                );
+            }
+            let mix: f32 = evs
+                .iter()
+                .zip(h.strategy.as_ref().unwrap())
+                .map(|(e, f)| e.unwrap() * f)
+                .sum();
+            assert!((h.ev.unwrap() - mix).abs() < 5e-6);
+            assert!((br.cur_ev.unwrap() - mix).abs() < 5e-6);
+            let best = br
+                .evs
+                .as_ref()
+                .unwrap()
+                .iter()
+                .flatten()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!(br.br_ev, Some(best));
+            assert!((br.gain.unwrap() - (best - mix)).abs() < 5e-6);
+        }
+        assert_eq!(priced, 3);
+        let mut folded = path;
+        folded.push(act(0));
+        let end = s.node_view(&folded).unwrap();
+        for h in &end.players[1].hands {
+            if h.valid > 0.0 {
+                assert_eq!(h.ev, Some(0.0));
+            }
+        }
+    }
+}
+
+#[test]
+fn browse_icm_marginal_losing_call_stays_negative() {
+    let tree = TreeConfig {
+        starting_pot: 10.0,
+        effective_stack: 20.0,
+        add_allin: true,
+        icm: Some(satellite(30.0)),
+        ..TreeConfig::default()
+    };
+    // Facing a jam at the uniform strategy, QQ wins 18 against JJ and loses
+    // 22 against AA. Adding the 5 chips made this -0.12 call look +1.20.
+    let s = Solver::new(spot("2c3d7h8sKh", "AsAd:0.453,JsJd:0.547", "QhQc", tree));
+    let path = [PathStep::Action { index: 1 }];
+    let v = s.node_view(&path).unwrap();
+    assert_eq!(v.put, [25.0, 5.0]);
+    let ex = s.exploit_view(&path, 1).unwrap();
+    for evs in [&v.players[1].hands[0].evs, &ex.hands[0].evs] {
+        let evs = evs.as_ref().unwrap();
+        assert_eq!(evs[0], Some(0.0));
+        assert!((evs[1].unwrap() + 0.12).abs() < 5e-6, "{evs:?}");
+    }
+    let why = s.bet_reasons(&path, Some(0), Some(1), &[0, 0]).unwrap();
+    assert!((why.hands[0].gain.unwrap() + 0.12).abs() < 5e-6);
+}
+
+#[test]
+fn browse_icm_final_table_first_bet_and_after_investing_sixteen_and_a_half() {
+    // Preflop Lab's eight-left preset, with 22.875 behind and six 25 bb stacks.
+    let icm = PostflopIcm {
+        payouts: vec![17.7919, 8.896, 5.9306, 4.448, 3.5584, 2.9653, 2.5417, 2.224],
+        others: vec![25.0; 6],
+        ..satellite(25.0)
+    };
+    let tree = TreeConfig {
+        starting_pot: 5.5,
+        effective_stack: 22.875,
+        oop: sizing(&[50.0], &[]),
+        ip: sizing(&[300.0], &[]),
+        add_allin: true,
+        icm: Some(icm),
+        ..TreeConfig::default()
+    };
+    let s = Solver::new(spot("2c3d7h8s", "AsAd", "QhQc", tree));
+    let act = |index| PathStep::Action { index };
+    for (path, old) in [(vec![act(1)], 1.36), (vec![act(0), act(1), act(2)], 8.07)] {
+        let v = s.node_view(&path).unwrap();
+        let ex = s.exploit_view(&path, 1).unwrap();
+        let idx = s.walk_path(&path).unwrap().node_idx;
+        // Verify the fixture exercises the old chip offset from issue 346.
+        assert!((s.given_up(idx, 1) + v.put[1] - old).abs() < 0.005);
+        assert_eq!(v.players[1].hands[0].evs.as_ref().unwrap()[0], Some(0.0));
+        assert_eq!(ex.hands[0].evs.as_ref().unwrap()[0], Some(0.0));
+    }
+}
+
+#[test]
+fn browse_icm_pko_uses_the_fold_without_a_knockout() {
+    let mut icm = satellite(30.0);
+    icm.behind = Some(vec![20.0, 27.0]);
+    icm.bounties = Some(Bounties {
+        seats: vec![30.0, 5.0],
+        elsewhere: 5.0,
+        paid: 0.5,
+        start: 0.0,
+    });
+    let tree = TreeConfig {
+        starting_pot: 10.0,
+        effective_stack: 20.0,
+        oop: sizing(&[], &[]),
+        ip: sizing(&[], &[]),
+        add_allin: true,
+        icm: Some(icm),
+        ..TreeConfig::default()
+    };
+    let s = Solver::new(spot("2c3d7h8sKh", "AsAd", "KsKd", tree));
+    let path = [PathStep::Action { index: 1 }];
+    let v = s.node_view(&path).unwrap();
+    let ex = s.exploit_view(&path, 1).unwrap();
+    // Folding leaves 27 of 87 chips and the whole 40 bounty pool in play.
+    // Winning earns 15 now and a 57/87 share of the remaining 25.
+    let prizes = (ticket(57.0, 0.0, 30.0) - ticket(27.0, 30.0, 30.0)) * 100.0;
+    let call = (prizes + 15.0 * 87.0 + 25.0 * 57.0 - 40.0 * 27.0) / 140.0;
+    for evs in [&v.players[1].hands[0].evs, &ex.hands[0].evs] {
+        let evs = evs.as_ref().unwrap();
+        assert_eq!(evs[0], Some(0.0));
+        assert!((evs[1].unwrap() as f64 - call).abs() < 5e-6);
+    }
+    let lines = s.report_lines();
+    assert!((lines["a1"].players[1].ev as f64 - 0.5 * call).abs() < 1e-4);
+    assert_eq!(lines[""].players[1].eq, Some(1.0));
+    assert!(lines[""].players[1].eqr.is_none());
+}
+
+#[test]
+fn browse_icm_check_only_runouts_reports_and_trust_use_the_same_loss() {
+    use crate::rnr::{RnrCfvs, Trust};
+    let tree = TreeConfig {
+        starting_pot: 10.0,
+        effective_stack: 20.0,
+        oop: sizing(&[], &[]),
+        ip: sizing(&[], &[]),
+        add_allin: false,
+        icm: Some(satellite(30.0)),
+        ..TreeConfig::default()
+    };
+    let s = Solver::new(spot("AhKhQhJh", "AsAd", "KsKd", tree));
+    let mut path = vec![PathStep::Action { index: 0 }; 2];
+    let chance = s.node_view(&path).unwrap();
+    let lines = s.report_lines();
+    let root = s.node_view(&[]).unwrap();
+    let runouts = s.runouts(&path).unwrap();
+    // Both players play the board. A check-through returns the root stacks.
+    let royal = runouts.rows.iter().find(|r| r.card == "Th").unwrap();
+    // The split is worth the difference between staying at 25 and
+    // giving up the pot to finish with 20, even without a single fold node.
+    let saved = (ticket(25.0, 25.0, 30.0) - ticket(20.0, 30.0, 30.0)) as f32;
+    assert_eq!(royal.ev, [Some(saved); 2]);
+    path.push(PathStep::Card {
+        card: royal.card.clone(),
+    });
+    let river = s.node_view(&path).unwrap();
+    for p in 0..2 {
+        assert_eq!(river.players[p].hands[0].ev, Some(saved));
+        assert_eq!(s.exploit_view(&path, p).unwrap().avg_cur_ev, Some(saved));
+        let ev = root.players[p].hands[0].ev.unwrap();
+        assert_eq!(chance.players[p].hands[0].ev, Some(ev));
+        for key in ["", "a0,a0"] {
+            assert!((lines[key].players[p].ev - ev).abs() < 1e-4);
+            assert!(lines[key].players[p].eqr.is_none());
+        }
+    }
+
+    assert!(s.realization_observations().is_err());
+
+    // The trust dial takes root CFVs from either the CPU or GPU.
+    let c = RnrCfvs {
+        br_villain: vec![1.0],
+        ev_hero: vec![-2.0],
+        ev_hero_vs_read: vec![3.0],
+        ..Default::default()
+    };
+    let r = s
+        .readout_from(
+            &Trust {
+                trust: 0.5,
+                villain: 0,
+            },
+            &c,
+            0.0,
+        )
+        .unwrap();
+    assert_eq!(r.hero_ev_vs_read, 3.0 + saved as f64);
+    assert_eq!(r.hero_ev_vs_mixture, -2.0 + saved as f64);
+    assert_eq!(r.villain_best_response_ev, 1.0 + saved as f64);
+    assert_eq!(r.hero_worst_case_ev, None);
+}
+
+#[test]
+fn browse_runouts_after_bet_call_use_the_new_put_for_each_seat() {
+    // Bet five and call. Both players have now put ten in, including
+    // their shares of the starting pot. The royal returns both to 25.
+    let saved = (ticket(25.0, 25.0, 30.0) - ticket(15.0, 35.0, 30.0)) as f32;
+    for (icm, side_gains, expected) in [
+        (Some(satellite(30.0)), None, [saved; 2]),
+        (
+            None,
+            Some(vec![vec![3.0, -3.0], vec![-7.0, 7.0]]),
+            [17.0, 13.0],
+        ),
+    ] {
+        let mut tree = TreeConfig {
+            starting_pot: 10.0,
+            effective_stack: 20.0,
+            oop: sizing(&[], &[]),
+            ip: sizing(&[], &[]),
+            add_allin: false,
+            icm,
+            side_gains,
+            ..TreeConfig::default()
+        };
+        tree.oop[1].bet = vec![BetSize::PotPct(50.0)];
+        let s = Solver::new(spot("AhKhQhJh", "AsAd", "KsKd", tree));
+        let path = [PathStep::Action { index: 1 }, PathStep::Action { index: 1 }];
+        let chance = s.node_view(&path).unwrap();
+        assert_eq!(chance.put, [10.0; 2]);
+        let runouts = s.runouts(&path).unwrap();
+        let royal = runouts.rows.iter().find(|r| r.card == "Th").unwrap();
+        assert_eq!(royal.ev, expected.map(Some));
+        let lines = s.report_lines();
+        for p in 0..2 {
+            let ev = chance.players[p].hands[0].ev.unwrap();
+            assert!((lines["a1,a1"].players[p].ev - ev).abs() < 1e-4);
+            assert!((s.exploit_view(&path, p).unwrap().avg_cur_ev.unwrap() - ev).abs() < 1e-5);
+        }
+    }
+}
+
+#[test]
+fn browse_side_game_fold_is_zero_and_only_the_chips_are_raked() {
+    for rake in [0.0, 0.05] {
+        for side in [false, true] {
+            let tree = TreeConfig {
+                starting_pot: 10.0,
+                effective_stack: 5.0,
+                oop: sizing(&[], &[]),
+                ip: sizing(&[], &[]),
+                add_allin: true,
+                rake_pct: rake,
+                rake_cap: 2.0,
+                side_gains: side.then(|| vec![vec![3.0, -3.0], vec![-3.0, 3.0]]),
+                ..TreeConfig::default()
+            };
+            let s = Solver::new(spot("2c3d7h8sKh", "AsAd", "KsKd", tree));
+            let path = [PathStep::Action { index: 1 }];
+            let v = s.node_view(&path).unwrap();
+            let ex = s.exploit_view(&path, 1).unwrap();
+            let prize = if side { 3.0 } else { 0.0 };
+            // Winning collects the side prize and avoids paying it.
+            let want = vec![Some(0.0), Some(15.0 - (20.0 * rake) as f32 + 2.0 * prize)];
+            assert_eq!(v.players[1].hands[0].evs.as_ref().unwrap(), &want);
+            assert_eq!(ex.hands[0].evs.as_ref().unwrap(), &want);
+            let lines = s.report_lines();
+            assert_eq!(lines[""].players[1].eq, Some(1.0));
+            assert_eq!(lines[""].players[1].eqr.is_none(), side);
+            assert_eq!(s.realization_observations().is_err(), side);
+            assert_eq!(lines["a1"].players[1].ev, want[1].unwrap() * 0.5);
+            let why = s.bet_reasons(&path, Some(0), Some(1), &[0]).unwrap();
+            assert_eq!(why.hands[0].gain, want[1]);
+        }
+    }
+}
+
+#[test]
+fn browse_winner_take_all_matches_chip_ev_and_eqr() {
+    let solve = |icm| {
+        let tree = TreeConfig {
+            starting_pot: 10.0,
+            effective_stack: 20.0,
+            add_allin: true,
+            icm,
+            ..TreeConfig::default()
+        };
+        let mut s = Solver::new(spot("2c3d7h8s", "AsAd,JsJd:0.61", "KsKd,QhQc", tree));
+        for _ in 0..8 {
+            s.iterate();
+        }
+        s
+    };
+    let chips = solve(None);
+    let wta = solve(Some(PostflopIcm {
+        payouts: vec![100.0, 0.0],
+        ..satellite(30.0)
+    }));
+    let close = |x: Option<f32>, y: Option<f32>| {
+        assert!(
+            x == y || x.zip(y).is_some_and(|(a, b)| (a - b).abs() < 1e-5),
+            "{x:?} vs {y:?}"
+        );
+    };
+    let act = |index| PathStep::Action { index };
+    for path in [vec![], vec![act(1)], vec![act(0), act(0)]] {
+        let [a, b] = [&chips, &wta].map(|s| s.node_view(&path).unwrap());
+        for p in 0..2 {
+            for (x, y) in a.players[p].hands.iter().zip(&b.players[p].hands) {
+                close(x.ev, y.ev);
+                assert_eq!(x.strategy, y.strategy);
+                for (&u, &v) in x.evs.iter().flatten().zip(y.evs.iter().flatten()) {
+                    close(u, v);
+                }
+            }
+            let [x, y] = [&chips, &wta].map(|s| s.exploit_view(&path, p).unwrap());
+            close(x.avg_br_ev, y.avg_br_ev);
+            close(x.avg_cur_ev, y.avg_cur_ev);
+        }
+    }
+    let [a, b] = [&chips, &wta].map(|s| s.realization_observations().unwrap());
+    assert!(!a.is_empty() && a.len() == b.len());
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!((x.player, x.class), (y.player, y.class));
+        assert!((x.r_obs - y.r_obs).abs() < 1e-5);
+    }
+    let [a, b] = [&chips, &wta].map(|s| s.report_lines());
+    assert!(a[""].players.iter().all(|p| p.eqr.is_some()));
+    for (k, line) in a {
+        for (x, y) in line.players.iter().zip(&b[&k].players) {
+            assert!((x.ev - y.ev).abs() < 2e-4);
+            assert_eq!(x.eqr, y.eqr);
+        }
+    }
+}
+
+#[test]
+fn browse_readouts_leave_regrets_strategy_exploitability_and_least_loss_fit_unchanged() {
+    use crate::{query::LockMode, store::Store};
+    let tree = TreeConfig {
+        starting_pot: 10.0,
+        effective_stack: 20.0,
+        add_allin: true,
+        icm: Some(satellite(30.0)),
+        ..TreeConfig::default()
+    };
+    let mut s = Solver::new(spot("2c3d7h8sKh", "AA,JJ,T9s", "KK,QQ,AcAh", tree));
+    for _ in 0..12 {
+        s.iterate();
+    }
+    let mut control = s.fork().unwrap();
+    let path = [PathStep::Action { index: 1 }];
+    s.node_view(&path).unwrap();
+    s.exploit_view(&path, 1).unwrap();
+    s.report_lines();
+    assert_eq!(
+        s.exploitability().to_bits(),
+        control.exploitability().to_bits()
+    );
+    for x in [&mut s, &mut control] {
+        x.lock_node(
+            &path,
+            LockMode::Fit {
+                freqs: vec![0.4, 0.6],
+            },
+            "fit".into(),
+        )
+        .unwrap();
+    }
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let idx = s.walk_path(&path).unwrap().node_idx;
+    assert_eq!(bits(&s.locks[&idx]), bits(&control.locks[&idx]));
+    let data = |s: &Solver| {
+        s.regrets
+            .iter()
+            .chain(&s.strat)
+            .map(|a| match a {
+                Store::F32(v) => bits(v.as_slice()),
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(data(&s), data(&control));
 }
 
 fn spot(board: &str, oop: &str, ip: &str, tree: TreeConfig) -> Arc<Spot> {
@@ -113,9 +555,75 @@ fn bad_icm_configs_are_rejected() {
     assert!(negative.validate(2, 20.0, 0.0).is_err());
     let empty = PostflopIcm {
         others: vec![0.0],
-        ..base
+        ..base.clone()
     };
     assert!(empty.validate(2, 20.0, 0.0).is_err());
+    // Shorter behind stack strictly above effective leaves chips behind on all-in.
+    let too_deep = PostflopIcm {
+        behind: Some(vec![25.0, 40.0]),
+        ..base.clone()
+    };
+    assert!(too_deep.validate(2, 20.0, 0.0).is_err());
+    // Six places are rounding, not chips left behind; more than that is not.
+    let rounded = PostflopIcm {
+        behind: Some(vec![20.0 + 5e-7, 40.0]),
+        ..base.clone()
+    };
+    assert!(rounded.validate(2, 20.0, 0.0).is_ok());
+    let crumbs = PostflopIcm {
+        behind: Some(vec![20.001, 40.0]),
+        ..base.clone()
+    };
+    assert!(crumbs.validate(2, 20.0, 0.0).is_err());
+    let matched = PostflopIcm {
+        behind: Some(vec![20.0, 40.0]),
+        ..base.clone()
+    };
+    assert!(matched.validate(2, 20.0, 0.0).is_ok());
+    // Overflowing sums and group counts must be rejected cleanly.
+    let huge_payouts = PostflopIcm {
+        payouts: vec![1e308, 1e308],
+        ..base.clone()
+    };
+    assert!(huge_payouts.validate(2, 20.0, 0.0).is_err());
+    let huge_chips = PostflopIcm {
+        others: vec![1e308, 1e308],
+        ..base.clone()
+    };
+    assert!(huge_chips.validate(2, 20.0, 0.0).is_err());
+    let huge_prize_plus_bounty = PostflopIcm {
+        payouts: vec![1e308],
+        bounties: Some(Bounties {
+            start: 0.0,
+            seats: vec![1e308, 0.0],
+            elsewhere: 0.0,
+            paid: 0.5,
+        }),
+        ..base.clone()
+    };
+    assert!(huge_prize_plus_bounty.validate(2, 20.0, 0.0).is_err());
+    let huge_count = PostflopIcm {
+        field_groups: vec![FieldGroup {
+            stack: 10.0,
+            count: usize::MAX,
+        }],
+        ..base.clone()
+    };
+    assert!(huge_count.validate(2, 20.0, 0.0).is_err());
+    let overflow_merge = PostflopIcm {
+        field_groups: vec![
+            FieldGroup {
+                stack: 10.0,
+                count: usize::MAX,
+            },
+            FieldGroup {
+                stack: 10.0,
+                count: 1,
+            },
+        ],
+        ..base
+    };
+    assert!(overflow_merge.validate(2, 20.0, 0.0).is_err());
 }
 
 /// IP's chance of calling OOP's river jam with its range, and the solve's
@@ -400,4 +908,262 @@ fn flop_prices_are_chips_for_one_prize_and_show_the_bounty() {
         "the bounty, less its share by chips: {}",
         jump(deep)
     );
+}
+
+#[test]
+fn hu_pko_fold_never_pays_bounty_for_micro_stack() {
+    let (pot, short, deep, field) = (10.0, 0.005, 10_000.0, 500.0);
+    let payouts = vec![50.0, 30.0, 20.0];
+    let bounties = Bounties {
+        start: 0.0,
+        seats: vec![30.0, 10.0],
+        elsewhere: 10.0,
+        paid: 1.0,
+    };
+    let s = spot(
+        "AsKd7c4h2s",
+        "AA,KK,QJs",
+        "AQ,KQ",
+        TreeConfig {
+            starting_pot: pot,
+            effective_stack: short,
+            oop: sizing(&[], &[]),
+            ip: sizing(&[], &[]),
+            add_allin: true,
+            icm: Some(PostflopIcm {
+                payouts: payouts.clone(),
+                behind: Some(vec![short, deep]),
+                others: vec![field],
+                field_groups: vec![],
+                bounties: Some(bounties),
+            }),
+            ..TreeConfig::default()
+        },
+    );
+    let root = [short + pot / 2.0, deep + pot / 2.0];
+    let chips = pot + short + deep + field;
+    let pool = 50.0;
+    let scale = chips / (100.0 + pool);
+    let group = [Group {
+        stack: field,
+        count: 1,
+    }];
+    let start = malmuth_harville_groups(&root, &group, &payouts).0;
+    let start_worth = |p: usize| start[p] + pool * root[p] / chips;
+    let (mut oop_folds, mut folds, mut allins) = (0, 0, 0);
+    for (ni, node) in s.tree.nodes.iter().enumerate() {
+        let put = node.put;
+        let won = |w: usize| {
+            let mut x = [root[0] - put[0], root[1] - put[1]];
+            x[w] += put[0] + put[1];
+            x
+        };
+        match node.kind {
+            KIND_TERM_FOLD => {
+                folds += 1;
+                if node.player == 0 {
+                    oop_folds += 1;
+                }
+                let w = 1 - node.player as usize;
+                let stacks = won(w);
+                let eq = icm_after_hand(&root, &stacks, &group, &payouts).0;
+                for p in 0..2 {
+                    // A fold never awards a bounty; the full pool is shared by chips.
+                    let want = (eq[p] + pool * stacks[p] / chips - start_worth(p)) * scale;
+                    let got = s.fold_payoff(ni as u32, node, p) as f64;
+                    assert!(
+                        (got - want).abs() < 1e-2,
+                        "fold node {ni} p{p}: got {got} want {want}"
+                    );
+                }
+            }
+            KIND_TERM_SHOWDOWN if put[0] > root[0] - 1e-9 => {
+                allins += 1;
+                let stacks = won(1);
+                let eq = icm_after_hand(&root, &stacks, &group, &payouts).0;
+                let left = pool - 30.0;
+                let want_ip = (eq[1] + 30.0 + left * stacks[1] / chips - start_worth(1)) * scale;
+                let (win_ip, _, _) = s.showdown_payoffs(ni as u32, node, 1);
+                assert!(
+                    (win_ip as f64 - want_ip).abs() < 1e-2,
+                    "all-in node {ni} IP win: got {win_ip} want {want_ip}"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        oop_folds > 0 && folds > 0 && allins > 0,
+        "{oop_folds} oop folds, {folds} folds, {allins} allins"
+    );
+}
+
+#[test]
+fn flop_prices_shallow_pko_behind_preserves_bounty_jump() {
+    let (pot, deep_behind, short_behind, field) = (20.0, 60.0, 0.05, 40.0);
+    let icm = PostflopIcm {
+        payouts: vec![50.0, 30.0, 20.0],
+        behind: Some(vec![deep_behind, short_behind]),
+        others: vec![field],
+        field_groups: vec![],
+        bounties: Some(Bounties {
+            start: 0.0,
+            seats: vec![10.0, 10.0],
+            elsewhere: 10.0,
+            paid: 0.5,
+        }),
+    };
+    let chips = pot + deep_behind + short_behind + field;
+    let scale = chips / (100.0 + 30.0);
+    let [deep, short] = icm.flop_prices(pot, short_behind);
+    assert!(
+        deep[2] > deep[4],
+        "expected positive bounty jump: win_all {} vs before {}",
+        deep[2],
+        deep[4]
+    );
+    let jump_deep = (deep[2] - deep[4]) / scale;
+    let expected_jump = 5.0 * (1.0 - (deep_behind + pot + short_behind) / chips);
+    assert!(
+        (jump_deep - expected_jump).abs() < 0.05,
+        "deep bounty jump {jump_deep} vs expected {expected_jump}"
+    );
+    let jump_short = (short[2] - short[4]) / scale;
+    assert!(
+        jump_short.abs() < 0.05,
+        "short player cannot bust deep stack: {jump_short}"
+    );
+}
+
+#[test]
+fn repeating_decimal_stack_busts_and_pays_bounty() {
+    // 5000 chips at 150/300 blinds after a 2 bb open: 14.666666666666668 bb.
+    let (pot, short, deep, field) = (6.5, 5000.0 / 300.0 - 2.0, 30.0, 20.0);
+    let payouts = vec![50.0, 30.0, 20.0];
+    let bounties = Bounties {
+        start: 0.0,
+        seats: vec![12.0, 6.0],
+        elsewhere: 4.0,
+        paid: 0.5,
+    };
+    let s = spot(
+        "AsKd7c4h2s",
+        "AA,KK,QJs",
+        "AQ,KQ",
+        TreeConfig {
+            starting_pot: pot,
+            effective_stack: short,
+            oop: sizing(&[], &[]),
+            ip: sizing(&[], &[]),
+            add_allin: true,
+            icm: Some(PostflopIcm {
+                payouts: payouts.clone(),
+                behind: Some(vec![short, deep]),
+                others: vec![field],
+                field_groups: vec![],
+                bounties: Some(bounties),
+            }),
+            ..TreeConfig::default()
+        },
+    );
+    let root = [short + pot / 2.0, deep + pot / 2.0];
+    let chips = pot + short + deep + field;
+    let pool = 22.0;
+    let scale = chips / (100.0 + pool);
+    let group = [Group {
+        stack: field,
+        count: 1,
+    }];
+    let start = malmuth_harville_groups(&root, &group, &payouts).0;
+    let start_worth_ip = start[1] + pool * root[1] / chips;
+    let (ni, node) = s
+        .tree
+        .nodes
+        .iter()
+        .enumerate()
+        .find(|(_, n)| n.kind == KIND_TERM_SHOWDOWN && n.put[0] > root[0] - 1e-9)
+        .expect("all-in showdown node");
+    let after = [0.0, deep + pot + short];
+    let eq = icm_after_hand(&root, &after, &group, &payouts).0;
+    let want_with = (eq[1] + 6.0 + (pool - 6.0) * after[1] / chips - start_worth_ip) * scale;
+    let want_without = (eq[1] + pool * after[1] / chips - start_worth_ip) * scale;
+    let (win_ip, _, _) = s.showdown_payoffs(ni as u32, node, 1);
+    assert!(
+        (win_ip as f64 - want_with).abs() < 1e-4,
+        "repeating-decimal all-in IP win: got {win_ip} want {want_with}"
+    );
+    assert!(
+        (win_ip as f64 - want_without).abs() > 0.5,
+        "bounty must not be dropped: {win_ip} vs no-bounty {want_without}"
+    );
+}
+
+#[test]
+fn lenient_load_accepts_pre_fix_mismatched_behind_while_strict_rejects() {
+    let cfg = SpotConfig {
+        board: "AsKd7c4h2s".into(),
+        range_oop: "AA,KK".into(),
+        range_ip: "AQ,KQ".into(),
+        tree: TreeConfig {
+            starting_pot: 10.0,
+            effective_stack: 20.0,
+            oop: sizing(&[], &[]),
+            ip: sizing(&[], &[]),
+            add_allin: true,
+            icm: Some(PostflopIcm {
+                payouts: vec![50.0, 30.0, 20.0],
+                behind: Some(vec![25.0, 40.0]),
+                others: vec![15.0],
+                field_groups: vec![],
+                bounties: None,
+            }),
+            ..TreeConfig::default()
+        },
+    };
+    assert!(Spot::new(cfg.clone()).is_err());
+    assert!(Spot::new_lenient_with_limit(cfg, None).is_ok());
+}
+
+/// The page used to round `behind` to six places. A save written then, and a
+/// spot it filled in, must price an all-in as the exact stacks do.
+#[test]
+fn a_stack_rounded_to_six_places_still_pays_the_bounty() {
+    for short in [14.0 + 2.0 / 3.0, 14.0 + 1.0 / 3.0] {
+        let spot_of = |behind: f64| SpotConfig {
+            board: "AsKd7c4h2s".into(),
+            range_oop: "AA,KK".into(),
+            range_ip: "AQ,KQ".into(),
+            tree: TreeConfig {
+                starting_pot: 6.5,
+                effective_stack: short,
+                oop: sizing(&[], &[]),
+                ip: sizing(&[], &[]),
+                add_allin: true,
+                icm: Some(PostflopIcm {
+                    payouts: vec![50.0, 30.0, 20.0],
+                    behind: Some(vec![behind, 30.0]),
+                    others: vec![20.0],
+                    field_groups: vec![],
+                    bounties: Some(Bounties {
+                        start: 0.0,
+                        seats: vec![12.0, 6.0],
+                        elsewhere: 4.0,
+                        paid: 0.5,
+                    }),
+                }),
+                ..TreeConfig::default()
+            },
+        };
+        let rounded = (short * 1e6).round() / 1e6;
+        assert_ne!(rounded, short);
+        let exact = Spot::new(spot_of(short)).unwrap();
+        for other in [
+            Spot::new_lenient_with_limit(spot_of(rounded), None).unwrap(),
+            Spot::new(spot_of(rounded)).unwrap(),
+        ] {
+            let (a, b) = (exact.icm.as_ref().unwrap(), other.icm.as_ref().unwrap());
+            assert_eq!(a.win, b.win);
+            assert_eq!(a.lose, b.lose);
+        }
+    }
 }

@@ -41,9 +41,10 @@ pub struct Plan {
 /// players (2 s and more with many bet sizes), and a solve of a smaller game
 /// to 0.3% is over in about one.
 const WORTH_TWO_PLAYERS: f64 = 140e6;
-/// With three players the pass is a larger part of the solve: 380 to 630 million
-/// broke even, 1,030 and 1,720 took 29 and 22% less time.
-const WORTH_THREE_PLAYERS: f64 = 800e6;
+/// With three players the pass is a larger part of the solve. On an RTX 5090
+/// 420 million (the smallest timed) took 7 and 8% less time, 630 million 15%,
+/// 1,030 and 1,720 million 29 and 22% (before the kernel of 1.72.1).
+const WORTH_THREE_PLAYERS: f64 = 400e6;
 
 impl Plan {
     /// The first pass a two-player solve to `target` (% of the pot) should
@@ -113,6 +114,7 @@ pub struct FirstPass {
 impl FirstPass {
     /// Set it up beside `solver`, which stays as it is until `hand_over`.
     pub fn new(solver: &Solver, plan: Plan, budget_bytes: u64) -> Result<FirstPass, String> {
+        crate::gpu::ensure_nvrtc()?;
         let (spot, iso) = (solver.spot.clone(), solver.use_isomorphism);
         let next = std::thread::spawn(move || GpuReady::of_spot(&spot, iso));
         Ok(FirstPass {
@@ -155,11 +157,17 @@ pub struct MwFirstPass {
 }
 
 impl MwFirstPass {
-    pub fn new(solver: &MwSolver, plan: Plan) -> Result<MwFirstPass, String> {
+    pub fn new(
+        solver: &MwSolver,
+        plan: Plan,
+        budget_bytes: Option<u64>,
+    ) -> Result<MwFirstPass, String> {
+        crate::gpu::ensure_nvrtc()?;
         let options = MwGpuOptions {
             // the real game goes on from a copy of this one, in the numbers
             // the user's solver keeps
             storage: Some(solver.storage),
+            budget_bytes,
             clusters: Some(plan.clusters),
             ..Default::default()
         };

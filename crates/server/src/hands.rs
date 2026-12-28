@@ -2,7 +2,8 @@
 //!
 //! The page reads a hand history, walks each hand down the Preflop Lab game
 //! (`/api/preflop/node`, `/api/preflop/action-evs`) and, for a hand that saw
-//! a flop with two players, sends the flop here as a job: the spot (the two
+//! a flop with two players (three: `hands_three.rs`), sends the flop here as a
+//! job: the spot (the two
 //! ranges that reach the flop, the real pot and stacks, the real bet sizes
 //! on the menus), the user's seat and cards, and what happened. A worker
 //! solves each job's flop like a report solves a board and walks the hand
@@ -45,6 +46,9 @@ use solver::reasons::PLAYED;
 
 use super::*;
 
+#[path = "hands_three.rs"]
+mod three;
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub(crate) struct HandsStatus {
     running: bool,
@@ -78,6 +82,16 @@ pub(crate) struct HandsState {
 impl HandsState {
     pub(crate) fn running(&self) -> bool {
         lock_unpoisoned(&self.status).running
+    }
+
+    pub(crate) fn with_running<R>(&self, f: impl FnOnce(bool) -> R) -> R {
+        let st = lock_unpoisoned(&self.status);
+        f(st.running)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_running_for_test(&self, running: bool) {
+        lock_unpoisoned(&self.status).running = running;
     }
 }
 
@@ -115,11 +129,61 @@ struct HandJob {
     lab: Option<share::LabRef>,
 }
 
+/// A hand to check: its flop has two players or three.
+#[derive(Clone)]
+enum Job {
+    Two(Box<HandJob>),
+    Three(Box<three::Job3>),
+}
+
+impl<'de> Deserialize<'de> for Job {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Job, D::Error> {
+        // (read by hand: an untagged enum does not say what is wrong in it)
+        let job = serde_json::Value::deserialize(d)?;
+        if job.get("three").is_some() {
+            serde_json::from_value(job).map(Job::Three)
+        } else {
+            serde_json::from_value(job).map(Job::Two)
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+impl Job {
+    fn id(&self) -> &String {
+        match self {
+            Job::Two(job) => &job.id,
+            Job::Three(job) => &job.id,
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match self {
+            Job::Two(job) => check_job(job),
+            Job::Three(job) => job.check().map_err(|e| format!("hand {}: {e}", job.id)),
+        }
+    }
+
+    /// How much the solve needs (`size_up`).
+    fn size(&self, cap_mb: f64, card_mb: Option<f64>) -> f64 {
+        let spot = match self {
+            Job::Two(job) => &job.spot,
+            Job::Three(job) => return job.cost(cap_mb, card_mb),
+        };
+        spot.to_spot_config()
+            .and_then(|cfg| {
+                let cap = node_budget(cap_mb, &cfg, Storage::Compressed);
+                Spot::new_with_limit(cfg, Some(cap))
+            })
+            .map_or(0.0, |spot| spot.vram_estimate_bytes() as f64 / 1e6)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunRequest {
     name: String,
-    jobs: Vec<HandJob>,
+    jobs: Vec<Job>,
     #[serde(default = "dflt_iters")]
     max_iterations: u32,
     /// Accuracy each flop is solved to, % of the pot.
@@ -173,18 +237,39 @@ fn doc_path(name: &str) -> Result<std::path::PathBuf, String> {
     if clean.chars().count() > 80 {
         return Err("the session name is too long (80 characters at most)".into());
     }
-    Ok(hands_dir().join(format!("{clean}.json")))
+    named_file(hands_dir(), clean, "json")
 }
 
 fn flops_path(doc: &std::path::Path) -> std::path::PathBuf {
     doc.with_extension("flops.json")
 }
 
+/// The user's own tags and notes on a session's hands. A file of its own: the
+/// page writes a session's document back whole, and a page that was open for
+/// long would take away what another window (a phone) had marked since.
+fn notes_path(doc: &std::path::Path) -> std::path::PathBuf {
+    doc.with_extension("notes.json")
+}
+
+/// Writes a file whole or not at all: into one beside it that then takes its
+/// place. Every write has one of its own. Two windows may save a session at the
+/// same moment, and in one file the end of the longer text stood behind the
+/// shorter one: nobody could read the session after that.
+pub(crate) fn write_whole(path: &std::path::Path, text: &str) -> Result<(), String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // (another GTOpen program may write in this folder too)
+    let nth = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{nth}", std::process::id()));
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
+}
+
 pub(crate) fn write_atomic(path: &std::path::Path, v: &serde_json::Value) -> Result<(), String> {
-    let text = serde_json::to_string(v).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    write_whole(path, &serde_json::to_string(v).map_err(|e| e.to_string())?)
 }
 
 pub(crate) fn read_json(path: &std::path::Path) -> Option<serde_json::Value> {
@@ -222,6 +307,66 @@ fn keep_result(
     }
     results.insert(id.to_string(), result);
     false
+}
+
+// ------------------------------------------------------- tags and notes --
+
+/// The longest note, in characters; the page's box takes no more (`NOTE_MAX`
+/// in web/js/hand_mark.js).
+const NOTE_MAX: usize = 2000;
+
+/// The user's own tag (a color's name; the page knows which there are) and
+/// note on a hand, each empty when there is none.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct HandNote {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    tag: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    note: String,
+}
+
+/// One change at a time: a change reads the file, changes one hand in it and
+/// writes it back, and two windows may do that at the same moment.
+static NOTES: Mutex<()> = Mutex::new(());
+
+/// A session's tags and notes by hand id. A file that is there and cannot be
+/// read is an error, so that a change never writes over it.
+fn read_notes(doc: &std::path::Path) -> Result<BTreeMap<String, HandNote>, String> {
+    match std::fs::read_to_string(notes_path(doc)) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("the notes of this session cannot be read: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("the notes of this session cannot be read: {e}")),
+    }
+}
+
+/// Changes one hand's tag, its note or both (`None` leaves a part as it is)
+/// and returns what the hand has now.
+fn change_note(
+    doc: &std::path::Path,
+    id: &str,
+    tag: Option<String>,
+    note: Option<String>,
+) -> Result<HandNote, String> {
+    let _one = lock_unpoisoned(&NOTES);
+    let mut all = read_notes(doc)?;
+    let mut now = all.remove(id).unwrap_or_default();
+    if let Some(tag) = tag {
+        now.tag = tag;
+    }
+    if let Some(note) = note {
+        now.note = if note.trim().is_empty() {
+            String::new()
+        } else {
+            note.chars().take(NOTE_MAX).collect()
+        };
+    }
+    if now != HandNote::default() {
+        all.insert(id.to_string(), now.clone());
+    }
+    let all = serde_json::to_value(&all).map_err(|e| e.to_string())?;
+    write_atomic(&notes_path(doc), &all)?;
+    Ok(now)
 }
 
 // ------------------------------------------------- two programs, one folder --
@@ -402,13 +547,23 @@ pub(crate) fn same_combo(h: (u8, u8), want: (u8, u8)) -> bool {
 
 /// What the played action gave up: the best solved action's value less its
 /// own. Another action the range hardly takes is not solved, so it cannot be
-/// "the best"; the played one always counts (it was solved on if need be).
-fn loss_of(evs: &[Option<f32>], freqs: &[f64], chosen: usize) -> Option<f64> {
+/// "the best"; a fold has no line after it so it is always solved, and the
+/// played one always counts (it was solved on if need be).
+fn loss_of(
+    evs: &[Option<f32>],
+    freqs: &[f64],
+    actions: &[solver::query::ActionView],
+    chosen: usize,
+) -> Option<f64> {
     let mine = evs.get(chosen).copied().flatten()? as f64;
     let best = evs
         .iter()
         .enumerate()
-        .filter(|(a, _)| *a == chosen || freqs[*a] >= PLAYED as f64)
+        .filter(|(a, _)| {
+            *a == chosen
+                || actions.get(*a).is_some_and(|act| act.kind == "fold")
+                || freqs.get(*a).is_some_and(|&f| f >= PLAYED as f64)
+        })
         .filter_map(|(_, v)| v.map(|v| v as f64))
         .fold(f64::NEG_INFINITY, f64::max);
     Some((best - mine).max(0.0))
@@ -423,6 +578,11 @@ struct Decision<'a> {
     view: &'a solver::query::NodeView,
     who: usize,
     want: (u8, u8),
+    /// Pre-`play_sometimes` range frequencies (so actions originally in
+    /// `[PLAYED, 2 * PLAYED)` stay solved after `play_sometimes` halves them).
+    freqs: &'a [f64],
+    /// Action solved on via `play_sometimes`, if any.
+    aside: Option<usize>,
 }
 
 /// One split as the results keep it, or why there is none (`split_of`).
@@ -440,7 +600,7 @@ struct Splits {
 /// A hand's place in a 13 x 13 chart, as one number: a pair `13 * r + r`, a
 /// suited hand `13 * high + low`, an offsuit hand `13 * low + high` (ranks
 /// from 0 for a two to 12 for an ace). `whoCell` in web/js/hand_who.js reads it.
-fn chart_cell(c1: u8, c2: u8) -> u16 {
+pub(crate) fn chart_cell(c1: u8, c2: u8) -> u16 {
     let (a, b) = (
         solver::cards::rank(c1) as u16,
         solver::cards::rank(c2) as u16,
@@ -458,7 +618,7 @@ fn chart_cell(c1: u8, c2: u8) -> u16 {
 /// A holding LEVEL with the user's cards (the same hand in other suits) is
 /// no better or weaker hand of its kind: it is `SAME_HAND`, as in WHY's
 /// words.
-fn kind_of(board: &[u8], c1: u8, c2: u8, level: bool) -> u16 {
+pub(crate) fn kind_of(board: &[u8], c1: u8, c2: u8, level: bool) -> u16 {
     if level {
         return solver::reasons::SAME_HAND;
     }
@@ -469,7 +629,7 @@ fn kind_of(board: &[u8], c1: u8, c2: u8, level: bool) -> u16 {
 /// A share of the other player's range in hundredths of a percent, and an
 /// amount in thousandths of a big blind: whole numbers, so the many small
 /// entries of `from` and `opp` stay short in the results file.
-fn share_bp(x: f64) -> i64 {
+pub(crate) fn share_bp(x: f64) -> i64 {
     (x * 1e4).round() as i64
 }
 fn milli_bb(x: f64) -> i64 {
@@ -606,10 +766,21 @@ fn split_of(
         view,
         who,
         want,
+        freqs,
+        aside,
     } = *at;
-    let plan = solver
+    let mut plan = solver
         .reasons_plan(path, base, target)
         .map_err(|_| "plain")?;
+    if let Some(played) = aside {
+        let solved = |a: usize, already: bool| {
+            already || a == played || freqs.get(a).is_some_and(|&f| f >= PLAYED as f64)
+        };
+        plan.mark_solved(
+            solved(plan.base, plan.base_solved),
+            solved(plan.target, plan.target_solved),
+        );
+    }
     let key = (plan.base, plan.target);
     if let Some((_, known)) = seen.known.iter().find(|(k, _)| *k == key) {
         return known.clone();
@@ -778,6 +949,8 @@ pub(crate) fn answer_whys(
         view,
         who,
         want,
+        freqs: &[],
+        aside: None,
     };
     let mut seen = Splits::default();
     let why = why_of(&at, chosen, &mut seen);
@@ -883,7 +1056,7 @@ fn walk_hand(
             }
         });
         let mut aside = false;
-        if freqs[chosen] < PLAYED as f64 {
+        if view.actions[chosen].kind != "fold" && freqs[chosen] < PLAYED as f64 {
             // nobody was trained behind this action: make the range take it
             // and solve on, so its value is read off solved play
             solver.play_sometimes(&path, &[chosen])?;
@@ -908,13 +1081,15 @@ fn walk_hand(
             .find(|h| same_combo((h.c1, h.c2), want))
             .and_then(|h| h.evs.clone())
             .unwrap_or_default();
-        let loss = loss_of(&evs, &freqs, chosen);
+        let loss = loss_of(&evs, &freqs, &view.actions, chosen);
         let at = Decision {
             solver,
             path: &path,
             view: &view,
             who,
             want,
+            freqs: &freqs,
+            aside: aside.then_some(chosen),
         };
         let mut seen = Splits::default();
         let why = why_of(&at, chosen, &mut seen);
@@ -922,6 +1097,14 @@ fn walk_hand(
         // what the other player holds here, for the hands behind a line of WHY
         let opp = seen.opp.take().unwrap_or(serde_json::Value::Null);
         let folds = folds_of(solver, &path, &view, &freqs, chosen, want);
+        // the river alone, once per bet size, from the ranges of this solve
+        let bet = (action == "bet").then_some(to);
+        let sizes = match river_sizes::compare(&job.spot, &view, who, want, bet, stop) {
+            Ok(Some(sizes)) => sizes,
+            Ok(None) => return Ok(None),
+            // the check does not hang on this
+            Err(why) => serde_json::json!({ "none": "failed", "why": why }),
+        };
         out.decisions.push(serde_json::json!({
             "street": view.street,
             "board": view.board,
@@ -944,6 +1127,8 @@ fn walk_hand(
             "eq": eq,
             // per action: how often the other player folds to that bet
             "folds": folds,
+            // on the river: what every size of bet would have earned
+            "sizes": sizes,
             // where Browse opens: the steps before this decision
             "path": path,
         }));
@@ -1002,11 +1187,12 @@ fn card_verdict(need_mb: f64, card: Option<(u64, u64)>, why: &str) -> JobErr {
     ))
 }
 
-/// How much each flop's solve needs (the graphics card estimate, MB), on a
-/// few threads; 0 for a flop that cannot be built, which then fails first.
+/// How much each flop's solve needs (the graphics card estimate, MB; a flop
+/// of three counts what two players of the same solving time would need), on
+/// a few threads; 0 for a flop that cannot be built, which then fails first.
 /// `seen` hears how many are done. `None` when stopped.
 fn size_up(
-    jobs: &[HandJob],
+    jobs: &[Job],
     stop: &AtomicBool,
     cap_mb: f64,
     seen: &(dyn Fn(usize) + Sync),
@@ -1017,6 +1203,7 @@ fn size_up(
     let threads = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
         .clamp(1, 8);
+    let card_mb = batch_card_mb();
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| loop {
@@ -1024,15 +1211,7 @@ fn size_up(
                 if i >= jobs.len() || stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let size = jobs[i]
-                    .spot
-                    .to_spot_config()
-                    .and_then(|cfg| {
-                        let cap = node_budget(cap_mb, &cfg, Storage::Compressed);
-                        Spot::new_with_limit(cfg, Some(cap))
-                    })
-                    .map_or(0.0, |spot| spot.vram_estimate_bytes() as f64 / 1e6);
-                *lock_unpoisoned(&sizes[i]) = size;
+                *lock_unpoisoned(&sizes[i]) = jobs[i].size(cap_mb, card_mb);
                 seen(done.fetch_add(1, Ordering::Relaxed) + 1);
             });
         }
@@ -1048,13 +1227,16 @@ fn size_up(
     )
 }
 
-/// The order to solve in: every job once, the smallest first when sized.
-fn solve_order(n: usize, sizes: Option<&[f64]>) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..n).collect();
+/// The order to solve in: every job once, the smallest first when sized. The
+/// flops of three players (`three`) come after all of two, which are the
+/// quicker ones and the surer.
+fn solve_order(three: &[bool], sizes: Option<&[f64]>) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..three.len()).collect();
     if let Some(sizes) = sizes {
         // a stable sort: flops of one size stay in the file's order
         order.sort_by(|&a, &b| sizes[a].total_cmp(&sizes[b]));
     }
+    order.sort_by_key(|&i| three[i]);
     order
 }
 
@@ -1189,6 +1371,34 @@ fn read_job(check: &Check, job: &HandJob, flop: Flop) -> Result<serde_json::Valu
     }))
 }
 
+/// A flop on its way through the three steps, with two players or three.
+enum AnyFlop<'a> {
+    Two(Box<Flop<'a>>),
+    Three(Box<three::Flop3<'a>>),
+}
+
+fn set_up_any<'a>(check: &Check<'a>, job: &Job) -> Result<AnyFlop<'a>, JobErr> {
+    Ok(match job {
+        Job::Two(job) => AnyFlop::Two(Box::new(set_up_job(check, job)?)),
+        Job::Three(job) => AnyFlop::Three(Box::new(three::set_up(check, job)?)),
+    })
+}
+
+fn solve_any<'a>(check: &Check<'a>, flop: AnyFlop<'a>) -> Result<AnyFlop<'a>, JobErr> {
+    Ok(match flop {
+        AnyFlop::Two(flop) => AnyFlop::Two(Box::new(solve_job(check, *flop)?)),
+        AnyFlop::Three(flop) => AnyFlop::Three(Box::new(three::solve(check, *flop)?)),
+    })
+}
+
+fn read_any(check: &Check, job: &Job, flop: AnyFlop) -> Result<serde_json::Value, JobErr> {
+    match (job, flop) {
+        (Job::Two(job), AnyFlop::Two(flop)) => read_job(check, job, *flop),
+        (Job::Three(job), AnyFlop::Three(flop)) => three::read(check, job, *flop),
+        _ => unreachable!("a flop is read with the job it was set up from"),
+    }
+}
+
 /// One hand on its own, step after step.
 #[cfg(test)]
 fn run_job(
@@ -1230,14 +1440,42 @@ fn check_job(job: &HandJob) -> Result<(), String> {
     if !(pot.is_finite() && pot > 0.0 && stack.is_finite() && stack > 0.0) {
         return Err(at("pot and stacks must be positive".into()));
     }
-    let board = solver::cards::parse_cards(&job.spot.board).map_err(at)?;
+    check_cards(&job.spot.board, &job.combo, &job.steps, 2).map_err(at)
+}
+
+/// The flop, the user's cards and the steps of a hand with `players` on it.
+fn check_cards(board: &str, combo: &str, steps: &[Step], players: usize) -> Result<(), String> {
+    let board = solver::cards::parse_cards(board)?;
     if board.len() != 3 {
-        return Err(at("the spot starts on the flop: three board cards".into()));
+        return Err("the spot starts on the flop: three board cards".into());
     }
-    for step in &job.steps {
-        if let Step::Action { who, .. } = step {
-            if *who > 1 {
-                return Err(at("a step's player must be 0 or 1".into()));
+    let combo = solver::cards::parse_cards(combo).map_err(|e| format!("your cards: {e}"))?;
+    if combo.len() != 2 {
+        return Err("your cards must be two cards".into());
+    }
+    let mut seen = 0u64;
+    for &c in &board {
+        seen |= solver::cards::card_mask(c);
+    }
+    for &c in &combo {
+        if seen & solver::cards::card_mask(c) != 0 {
+            return Err("your cards overlap the board".into());
+        }
+        seen |= solver::cards::card_mask(c);
+    }
+    for step in steps {
+        match step {
+            Step::Action { who, .. } => {
+                if *who >= players {
+                    return Err(format!("a step's player must be 0 to {}", players - 1));
+                }
+            }
+            Step::Card { card } => {
+                let c = solver::cards::card_from_str(card)?;
+                if seen & solver::cards::card_mask(c) != 0 {
+                    return Err("a dealt card overlaps the board or your cards".into());
+                }
+                seen |= solver::cards::card_mask(c);
             }
         }
     }
@@ -1256,7 +1494,7 @@ pub(crate) async fn run(
         return Err(bad_request("target and max_iterations must be positive"));
     }
     for job in &req.jobs {
-        check_job(job).map_err(bad_request)?;
+        job.check().map_err(bad_request)?;
     }
     if req.gpu_only && card_mb().is_none() {
         return Err((
@@ -1306,7 +1544,6 @@ pub(crate) async fn run(
         }
         lock = held;
         state.hands.stop.store(false, Ordering::Relaxed);
-        state.share.stand_down();
         *st = HandsStatus {
             running: true,
             name: req.name.clone(),
@@ -1326,6 +1563,7 @@ pub(crate) async fn run(
         let marking = Arc::new(AtomicBool::new(true));
         let mark = keep_mark(app.clone(), marking.clone());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            app.share.stand_down();
             let out = flops_path(&doc);
             let mut results = read_results(&doc);
             let cap_mb = mem_cap_mb();
@@ -1369,17 +1607,22 @@ pub(crate) async fn run(
                 share: &app.share,
                 batch: overlap.then_some((&room, &card)),
             };
-            let order = solve_order(req.jobs.len(), sizes.as_deref());
+            let three: Vec<bool> = req
+                .jobs
+                .iter()
+                .map(|job| matches!(job, Job::Three(_)))
+                .collect();
+            let order = solve_order(&three, sizes.as_deref());
             let job = |i: usize| &req.jobs[order[i]];
             pipeline::run(
                 order.len(),
                 overlap,
-                |i| set_up_job(&check, job(i)),
+                |i| set_up_any(&check, job(i)),
                 |i, flop| {
-                    lock_unpoisoned(&app.hands.status).hand = job(i).id.clone();
-                    card.alone(|| solve_job(&check, flop))
+                    lock_unpoisoned(&app.hands.status).hand = job(i).id().clone();
+                    card.alone(|| solve_any(&check, flop))
                 },
-                |i, flop| read_job(&check, job(i), flop),
+                |i, flop| read_any(&check, job(i), flop),
                 |i, checked| {
                     let result = match checked {
                         Ok(r) => r,
@@ -1393,7 +1636,7 @@ pub(crate) async fn run(
                         Err(JobErr::NoCard(e)) => {
                             // a hand solved again says so itself; one that was
                             // never solved stays unsolved, for CHECK THE REST
-                            let id = &job(i).id;
+                            let id = job(i).id();
                             let checked = results.get(id).is_some_and(|r| r["ok"] == true);
                             if checked {
                                 let failed = serde_json::json!({"ok": false, "error": e});
@@ -1408,11 +1651,13 @@ pub(crate) async fn run(
                     // a hand whose flop was solved: with the option to also solve
                     // on the pool's bet sizes, its Lab situation goes on the
                     // worker's list, on a new random flop
-                    if let (Some(lab), true) = (&job(i).lab, result["ok"] == true) {
-                        share::offer_hand(&app.share, lab);
+                    if let (Job::Two(two), true) = (job(i), result["ok"] == true) {
+                        if let Some(lab) = &two.lab {
+                            share::offer_hand(&app.share, lab);
+                        }
                     }
                     let too_big = result["left"] == "gpu";
-                    if !keep_result(&mut results, &job(i).id, result) && too_big {
+                    if !keep_result(&mut results, job(i).id(), result) && too_big {
                         left += 1;
                     }
                     done = i + 1;
@@ -1425,7 +1670,8 @@ pub(crate) async fn run(
                         st.seconds = t1.elapsed().as_secs_f64();
                         st.work = if all > 0.0 { worked / all } else { 0.0 };
                     }
-                    if done % 4 == 0 {
+                    // (a flop of three takes minutes: none is lost)
+                    if done % 4 == 0 || three[order[i]] {
                         let _ = save(&results);
                     }
                     true
@@ -1465,6 +1711,8 @@ pub(crate) async fn run(
         // a report that asked for the slot meanwhile starts now
         report_queue::start_next(&app);
     });
+    let app = state.clone();
+    let _ = tokio::task::spawn_blocking(move || app.share.stand_down()).await;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
@@ -1496,7 +1744,10 @@ pub(crate) async fn list() -> Json<serde_json::Value> {
             let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
                 continue;
             };
-            if !file.ends_with(".json") || file.ends_with(".flops.json") {
+            if !file.ends_with(".json")
+                || file.ends_with(".flops.json")
+                || file.ends_with(".notes.json")
+            {
                 continue;
             }
             let Some(doc) = read_json(&path) else {
@@ -1543,6 +1794,7 @@ pub(crate) async fn get(Json(req): Json<GetRequest>) -> Result<Json<serde_json::
         return Ok(Json(serde_json::json!({
             "name": req.name,
             "results": read_results(&path),
+            "notes": read_notes(&path).unwrap_or_default(),
         })));
     }
     let doc = read_json(&path).ok_or((
@@ -1553,6 +1805,7 @@ pub(crate) async fn get(Json(req): Json<GetRequest>) -> Result<Json<serde_json::
         "name": req.name,
         "doc": doc,
         "results": read_results(&path),
+        "notes": read_notes(&path).unwrap_or_default(),
     })))
 }
 
@@ -1575,17 +1828,49 @@ pub(crate) async fn save(
         return Err(bad_request("the session document must be an object"));
     }
     std::fs::create_dir_all(hands_dir()).map_err(|e| bad_request(e.to_string()))?;
-    if req.fresh {
-        if busy(&state).is_some_and(|st| doc_path(&st.name).ok().as_ref() == Some(&path)) {
-            return Err((
-                StatusCode::CONFLICT,
-                "These hands are being checked. Stop the check first.".into(),
-            ));
-        }
-        let _ = std::fs::remove_file(flops_path(&path));
+    if req.fresh && busy(&state).is_some_and(|st| doc_path(&st.name).ok().as_ref() == Some(&path)) {
+        return Err((
+            StatusCode::CONFLICT,
+            "These hands are being checked. Stop the check first.".into(),
+        ));
     }
     write_atomic(&path, &req.doc).map_err(bad_request)?;
+    // only now: on a full disk the session stays as it was, with its results
+    if req.fresh {
+        let _ = std::fs::remove_file(flops_path(&path));
+    }
     Ok(Json(serde_json::json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NoteRequest {
+    name: String,
+    id: String,
+    /// Left out: the tag stays as it is ("" takes it off). `note` likewise.
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// The user's own tag and note on one hand.
+pub(crate) async fn note(
+    Json(req): Json<NoteRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let path = doc_path(&req.name).map_err(bad_request)?;
+    // a session deleted in another window does not leave a file of notes
+    if !path.exists() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "no such session of hands".to_string(),
+        ));
+    }
+    if req.id.is_empty() || req.tag.as_ref().is_some_and(|t| t.chars().count() > 20) {
+        return Err(bad_request("not a hand, or not a tag"));
+    }
+    let now = change_note(&path, &req.id, req.tag, req.note).map_err(bad_request)?;
+    Ok(Json(serde_json::json!({"ok": true, "note": now})))
 }
 
 pub(crate) async fn delete(
@@ -1602,7 +1887,9 @@ pub(crate) async fn delete(
         }
     }
     let _ = std::fs::remove_file(flops_path(&path));
-    std::fs::remove_file(&path).map_err(|e| bad_request(e.to_string()))?;
+    let _one = lock_unpoisoned(&NOTES);
+    crate::delete_file(&path)?;
+    let _ = std::fs::remove_file(notes_path(&path));
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
@@ -1642,16 +1929,51 @@ mod tests {
         assert!(pick_action(&closed, "raise", 30.0).is_err());
     }
 
+    #[tokio::test]
+    async fn a_session_that_cannot_be_written_keeps_its_results() {
+        let path = doc_path("unit-no-room").unwrap();
+        let flops = flops_path(&path);
+        let fresh = || {
+            save(
+                State(Arc::new(AppState::default())),
+                Json(SaveRequest {
+                    name: "unit-no-room".into(),
+                    doc: serde_json::json!({"v": 1}),
+                    fresh: true,
+                }),
+            )
+        };
+        // a folder in the document's place: it cannot be written, as on a full disk
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(&flops, "{}").unwrap();
+        assert!(fresh().await.is_err());
+        assert!(flops.exists(), "the last check's results are still there");
+        std::fs::remove_dir(&path).unwrap();
+        assert!(fresh().await.is_ok());
+        assert!(!flops.exists(), "a new check does not keep the old results");
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn the_loss_is_measured_against_solved_actions_only() {
         let evs = [Some(1.0), Some(3.0), Some(9.0)];
         // the third action is hardly played: its value is not solved play
         let freqs = [0.5, 0.48, 0.02];
-        assert_eq!(loss_of(&evs, &freqs, 0), Some(2.0));
-        assert_eq!(loss_of(&evs, &freqs, 1), Some(0.0));
+        let actions = [act("check", 0.0), act("bet", 3.0), act("bet", 6.0)];
+        assert_eq!(loss_of(&evs, &freqs, &actions, 0), Some(2.0));
+        assert_eq!(loss_of(&evs, &freqs, &actions, 1), Some(0.0));
         // played, it counts for itself and gave nothing up
-        assert_eq!(loss_of(&evs, &freqs, 2), Some(0.0));
-        assert_eq!(loss_of(&[None, Some(1.0)], &[0.5, 0.5], 0), None);
+        assert_eq!(loss_of(&evs, &freqs, &actions, 2), Some(0.0));
+        assert_eq!(
+            loss_of(&[None, Some(1.0)], &[0.5, 0.5], &actions[..2], 0),
+            None
+        );
+        // a fold has no line after it: it always counts even when freqs[fold] < PLAYED
+        let facing = [act("fold", 0.0), act("call", 4.0), act("raise", 12.0)];
+        let f_evs = [Some(0.0), Some(-2.5), Some(-3.0)];
+        let f_freqs = [0.02, 0.80, 0.18];
+        assert_eq!(loss_of(&f_evs, &f_freqs, &facing, 1), Some(2.5));
+        assert_eq!(loss_of(&f_evs, &f_freqs, &facing, 0), Some(0.0));
     }
 
     #[test]
@@ -1709,6 +2031,66 @@ mod tests {
         assert!(elsewhere_in(&dir).is_none());
         std::fs::write(dir.join(MARK_FILE), "{ half a fi").unwrap();
         assert!(elsewhere_in(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_windows_that_save_a_session_at_once_leave_it_whole() {
+        let dir = std::env::temp_dir().join(format!("gtopen-hands-twice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("evening.json");
+        // one window has a hand more than the other
+        let docs = [300, 299].map(|n| serde_json::json!({ "hands": vec!["x".repeat(400); n] }));
+        for _ in 0..500 {
+            let saved = std::thread::scope(|s| {
+                let both = docs.each_ref().map(|d| s.spawn(|| write_atomic(&path, d)));
+                both.map(|save| save.join().unwrap())
+            });
+            assert_eq!(saved, [Ok(()), Ok(())]);
+            let kept = read_json(&path).expect("the session can be read");
+            assert!(docs.contains(&kept));
+        }
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(left, 1, "nothing is left beside the session");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tag_and_a_note_change_apart_and_stay_beside_the_session() {
+        let dir = std::env::temp_dir().join(format!("gtopen-hands-notes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("NL10 May.json");
+        let set = |id: &str, tag: Option<&str>, note: Option<&str>| {
+            change_note(&doc, id, tag.map(String::from), note.map(String::from)).unwrap()
+        };
+        assert!(read_notes(&doc).unwrap().is_empty());
+        assert_eq!(set("a", Some("blue"), None).tag, "blue");
+        let both = set("a", None, Some("he had it\nagain"));
+        assert_eq!(
+            (both.tag.as_str(), both.note.as_str()),
+            ("blue", "he had it\nagain")
+        );
+        set("b", None, Some(&"x".repeat(NOTE_MAX + 5)));
+        let all = read_notes(&doc).unwrap();
+        assert_eq!(all["a"], both);
+        assert_eq!(all["b"].note.len(), NOTE_MAX);
+        // nothing left of a hand: it is not in the file
+        set("b", None, Some("  \n"));
+        set("a", Some(""), None);
+        assert_eq!(set("a", None, Some("")), HandNote::default());
+        assert!(read_notes(&doc).unwrap().is_empty());
+        // changes made at the same moment all stay
+        std::thread::scope(|s| {
+            for i in 0..16 {
+                let set = &set;
+                s.spawn(move || set(&format!("h{i}"), Some("teal"), None));
+            }
+        });
+        assert_eq!(read_notes(&doc).unwrap().len(), 16);
+        // a file that cannot be read is left alone
+        std::fs::write(notes_path(&doc), "{ half").unwrap();
+        assert!(change_note(&doc, "a", Some("blue".into()), None).is_err());
+        assert_eq!(std::fs::read_to_string(notes_path(&doc)).unwrap(), "{ half");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1808,6 +2190,13 @@ mod tests {
             hands_dir().join("etcpasswd.json")
         );
         assert!(doc_path("  ..  ").is_err());
+        for bad in [
+            "CON", "con", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9",
+        ] {
+            assert!(doc_path(bad).is_err(), "{bad}");
+        }
+        assert!(doc_path(&"a".repeat(81)).is_err());
+        assert!(doc_path(&"a".repeat(80)).is_ok());
         assert_eq!(
             flops_path(&doc_path("a").unwrap()),
             hands_dir().join("a.flops.json")
@@ -2155,6 +2544,8 @@ mod tests {
         if d["aside"] == true {
             assert!(why["parts"].is_array(), "{d}");
         }
+        // SIZES is for the river alone
+        assert!(d["sizes"].is_null(), "{d}");
         match why["none"].as_str() {
             // the range hardly ever checks: no solved check to compare with
             Some(none) => assert_eq!(none, "range", "{d}"),
@@ -2163,6 +2554,50 @@ mod tests {
                 assert_eq!(why["river"], false);
             }
         }
+    }
+
+    /// A river with a bet to make keeps what every size would have earned,
+    /// worked out from the flop's solve: the check and the user's own size
+    /// are worth there what the flop's solve says they are.
+    #[test]
+    fn a_river_bet_is_compared_with_other_sizes() {
+        let stop = AtomicBool::new(false);
+        let steps = serde_json::json!([
+            {"kind": "action", "who": 0, "action": "check"},
+            {"kind": "action", "who": 1, "action": "check"},
+            {"kind": "card", "card": "5h"},
+            {"kind": "action", "who": 0, "action": "check"},
+            {"kind": "action", "who": 1, "action": "check"},
+            {"kind": "card", "card": "9s"},
+            {"kind": "action", "who": 0, "action": "check"},
+            {"kind": "action", "who": 1, "action": "bet", "to": 4.5},
+            {"kind": "action", "who": 0, "action": "fold"},
+        ]);
+        let job = job(steps, 1, "KhQh");
+        let Ok(out) = run_job(
+            &stop,
+            &job,
+            400,
+            0.1,
+            4000.0,
+            false,
+            &share::ShareState::default(),
+        ) else {
+            panic!("the hand was not solved");
+        };
+        let decisions = out["decisions"].as_array().unwrap();
+        assert!(decisions[..2].iter().all(|d| d["sizes"].is_null()), "{out}");
+        let river = &decisions[2];
+        let sizes = &river["sizes"];
+        let you = sizes["you"].as_u64().unwrap() as usize;
+        let mine = &sizes["rows"][you - 1];
+        assert_eq!(mine["to"], 4.5, "{sizes}");
+        let near = |a: &serde_json::Value, b: &serde_json::Value| {
+            let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+            assert!((a - b).abs() < 0.03 * 6.0, "{a} vs {b}: {river}");
+        };
+        near(&sizes["check"], &river["evs"][0]);
+        near(&mine["ev"], &river["evs"][1]);
     }
 
     /// Solving a checked hand's flop again, on a file as an older check left
@@ -2260,12 +2695,18 @@ mod tests {
 
     #[test]
     fn the_quickest_first_order_is_by_size_and_keeps_the_file_order_in_ties() {
-        assert_eq!(solve_order(4, None), [0, 1, 2, 3]);
-        assert_eq!(
-            solve_order(5, Some(&[9.0, 2.0, 9.0, 0.0, 2.0])),
-            [3, 1, 4, 0, 2]
-        );
-        assert!(solve_order(0, Some(&[])).is_empty());
+        assert_eq!(solve_order(&[false; 4], None), [0, 1, 2, 3]);
+        let sizes = [9.0, 2.0, 9.0, 0.0, 2.0];
+        assert_eq!(solve_order(&[false; 5], Some(&sizes)), [3, 1, 4, 0, 2]);
+        assert!(solve_order(&[], Some(&[])).is_empty());
+    }
+
+    #[test]
+    fn flops_of_three_come_after_all_of_two() {
+        let three = [true, false, true, false, false];
+        assert_eq!(solve_order(&three, None), [1, 3, 4, 0, 2]);
+        let sizes = [1.0, 9.0, 0.0, 2.0, 5.0];
+        assert_eq!(solve_order(&three, Some(&sizes)), [3, 4, 1, 2, 0]);
     }
 
     #[test]
@@ -2277,23 +2718,18 @@ mod tests {
         broken.spot.board = "KsKs2c".into();
         let seen = std::sync::atomic::AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
-        let sizes = size_up(&[deep, shallow, broken], &stop, 4_000.0, &|k| {
+        let jobs = [deep, shallow, broken].map(|job| Job::Two(Box::new(job)));
+        let sizes = size_up(&jobs, &stop, 4_000.0, &|k| {
             seen.fetch_max(k, Ordering::Relaxed);
         })
         .expect("not stopped");
         assert_eq!(seen.load(Ordering::Relaxed), 3);
         assert!(sizes[1] > 0.0 && sizes[0] > sizes[1], "{sizes:?}");
         assert_eq!(sizes[2], 0.0, "a flop that cannot be built is sized 0");
-        assert_eq!(solve_order(3, Some(&sizes)), [2, 1, 0]);
+        assert_eq!(solve_order(&[false; 3], Some(&sizes)), [2, 1, 0]);
         // stopped: no sizes
         stop.store(true, Ordering::Relaxed);
-        assert!(size_up(
-            &[job(serde_json::json!([]), 0, "AsKs")],
-            &stop,
-            4_000.0,
-            &|_| {}
-        )
-        .is_none());
+        assert!(size_up(&jobs[..1], &stop, 4_000.0, &|_| {}).is_none());
     }
 
     #[test]
@@ -2320,6 +2756,153 @@ mod tests {
         let mut turn = job(serde_json::json!([]), 0, "KhKd");
         turn.spot.board = "Ks7d2c5h".into();
         assert!(check_job(&turn).is_err());
+        // bad or overlapping combo / dealt cards
+        assert!(check_job(&job(serde_json::json!([]), 0, "")).is_err());
+        assert!(check_job(&job(serde_json::json!([]), 0, "Kh")).is_err());
+        assert!(check_job(&job(serde_json::json!([]), 0, "KhKh")).is_err());
+        assert!(check_job(&job(serde_json::json!([]), 0, "KsAh")).is_err());
+        let turn_overlap = serde_json::json!([{"kind": "card", "card": "5h"}]);
+        assert!(check_job(&job(turn_overlap, 0, "5hAh")).is_err());
+        let board_overlap = serde_json::json!([{"kind": "card", "card": "Ks"}]);
+        assert!(check_job(&job(board_overlap, 0, "KhKd")).is_err());
+        let dup_card = serde_json::json!([
+            {"kind": "card", "card": "5h"},
+            {"kind": "card", "card": "5h"},
+        ]);
+        assert!(check_job(&job(dup_card, 0, "KhKd")).is_err());
+    }
+
+    #[test]
+    fn fold_skips_aside_solve_and_play_sometimes_preserves_solved_check() {
+        use solver::query::{HandEdit, LockMode};
+        let spot_json = serde_json::json!({
+            "board": "Ks7d2c",
+            "range_oop": "AA,QQ",
+            "range_ip": "KK,JJ",
+            "starting_pot": 6.0,
+            "effective_stack": 12.0,
+            "oop": [
+                {"bet": "33 100", "raise": "", "donk": ""},
+                {"bet": "", "raise": "", "donk": ""},
+                {"bet": "", "raise": "", "donk": ""},
+            ],
+            "ip": [
+                {"bet": "", "raise": "", "donk": ""},
+                {"bet": "", "raise": "", "donk": ""},
+                {"bet": "", "raise": "", "donk": ""},
+            ],
+        });
+        let make_job = |steps: serde_json::Value, hero: usize, combo: &str| -> HandJob {
+            serde_json::from_value(serde_json::json!({
+                "id": "t",
+                "hero": hero,
+                "combo": combo,
+                "steps": steps,
+                "spot": &spot_json,
+            }))
+            .unwrap()
+        };
+        let cfg = make_job(serde_json::json!([]), 0, "AhAd")
+            .spot
+            .to_spot_config()
+            .unwrap();
+        let mut solver = Solver::new(Arc::new(Spot::new(cfg).unwrap()));
+        // Root: OOP has Check (8%, solved), Bet 33% (90%), Bet 100% (2%, unsolved)
+        assert_eq!(solver.node_view(&[]).unwrap().actions.len(), 3);
+        let root_edits = solver.spot.hands[0]
+            .iter()
+            .map(|h| HandEdit {
+                combo: solver::combo_to_string(h.c1, h.c2),
+                freqs: vec![0.08, 0.90, 0.02],
+            })
+            .collect();
+        solver
+            .lock_node(&[], LockMode::Hands { edits: root_edits }, "root".into())
+            .unwrap();
+        // Facing Bet 33%: IP has Fold (1% < PLAYED), Call (99%)
+        let facing = [PathStep::Action { index: 1 }];
+        assert_eq!(solver.node_view(&facing).unwrap().actions.len(), 2);
+        let ip_edits = solver.spot.hands[1]
+            .iter()
+            .map(|h| HandEdit {
+                combo: solver::combo_to_string(h.c1, h.c2),
+                freqs: vec![0.01, 0.99],
+            })
+            .collect();
+        solver
+            .lock_node(&facing, LockMode::Hands { edits: ip_edits }, "ip".into())
+            .unwrap();
+        for _ in 0..20 {
+            solver.iterate();
+        }
+        solver.ensure_symmetric();
+        let stop = AtomicBool::new(false);
+
+        // 1. Folding in a <5% range-fold spot skips play_sometimes completely
+        let fold_job = make_job(
+            serde_json::json!([
+                {"kind": "action", "who": 0, "action": "bet", "to": 2.0},
+                {"kind": "action", "who": 1, "action": "fold"},
+            ]),
+            1,
+            "JhJd",
+        );
+        let mut s_fold = solver.fork().unwrap();
+        let walked = walk_hand(&mut s_fold, &fold_job, 0.4, &stop, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(walked.aside_rounds, 0);
+        assert_eq!(walked.decisions.len(), 1);
+        assert_eq!(walked.decisions[0]["aside"], false);
+        assert!(walked.decisions[0]["freqs"][0].as_f64().unwrap() < PLAYED as f64);
+
+        // 2. Calling with JJ (behind AA/QQ) when fold is <5% still measures loss against fold
+        let call_job = make_job(
+            serde_json::json!([
+                {"kind": "action", "who": 0, "action": "bet", "to": 2.0},
+                {"kind": "action", "who": 1, "action": "call"},
+            ]),
+            1,
+            "JhJd",
+        );
+        let mut s_call = solver.fork().unwrap();
+        let walked = walk_hand(&mut s_call, &call_job, 0.4, &stop, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            walked.decisions[0]["loss"].as_f64().unwrap() > 0.5,
+            "{}",
+            walked.decisions[0]
+        );
+
+        // 3. play_sometimes on Bet 100% halves Check from 8% to 4% (< PLAYED),
+        //    yet Check stays solved for WHY and whys
+        let bet_job = make_job(
+            serde_json::json!([{"kind": "action", "who": 0, "action": "bet", "to": 6.0}]),
+            0,
+            "AhAd",
+        );
+        let mut s_bet = solver.fork().unwrap();
+        let walked = walk_hand(&mut s_bet, &bet_job, 0.4, &stop, None)
+            .unwrap()
+            .unwrap();
+        let d = &walked.decisions[0];
+        assert_eq!(d["aside"], true);
+        assert!(
+            d["why"]["parts"].is_array(),
+            "Check should stay solved: {d}"
+        );
+        assert_eq!(d["why"]["base"], 0);
+        assert_eq!(d["why"]["target"], 2);
+        let whys = d["whys"].as_array().unwrap();
+        assert!(
+            whys.iter().any(|w| w["base"] == 0 && w["target"] == 2),
+            "whys missing Check vs Bet 100%: {d}"
+        );
+        assert!(
+            whys.iter().any(|w| w["base"] == 1 && w["target"] == 2),
+            "whys missing Bet 33% vs Bet 100%: {d}"
+        );
     }
 
     /// Three hands one after the other and overlapped (pipeline.rs): the

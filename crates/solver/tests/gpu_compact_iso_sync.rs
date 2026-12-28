@@ -33,6 +33,8 @@ fn make_spot(board: &str, rake_pct: f64, rake_cap: f64, add_allin: bool) -> Arc<
         range_oop: "AA,KK,QQ,AKs,AQs,KQs".to_string(),
         range_ip: "AA,KK,QQ,JJ,AKs,AKo".to_string(),
         tree: TreeConfig {
+            seven_deuce: Default::default(),
+            side_gains: Default::default(),
             starting_pot: 55.0,
             effective_stack: 120.0,
             rake_pct,
@@ -538,6 +540,8 @@ fn p1_separate_tree_strategy_only_sync_matches_full_layout() {
                 range_oop: "AA,KK,QQ,AKs,AQs,KQs".to_string(),
                 range_ip: "AA,KK,QQ,JJ,AKs,AKo".to_string(),
                 tree: TreeConfig {
+            seven_deuce: Default::default(),
+            side_gains: Default::default(),
                     starting_pot: 55.0,
                     effective_stack: 120.0,
                     rake_pct: 0.05,
@@ -607,6 +611,8 @@ fn p1_real_simplify_rbr_prescreen_oop_and_ip() {
             range_oop: "AA,KK,QQ,AKs,AQs,KQs".to_string(),
             range_ip: "AA,KK,QQ,JJ,AKs,AKo".to_string(),
             tree: TreeConfig {
+            seven_deuce: Default::default(),
+            side_gains: Default::default(),
                 starting_pot: 55.0,
                 effective_stack: 120.0,
                 rake_pct: 0.0,
@@ -732,6 +738,8 @@ fn p1_production_enumerate_menus_keep1_rbr_oop_and_ip() {
         range_oop: "AA,KK,QQ,AKs,AQs,KQs".to_string(),
         range_ip: "AA,KK,QQ,JJ,AKs,AKo".to_string(),
         tree: TreeConfig {
+            seven_deuce: Default::default(),
+            side_gains: Default::default(),
             starting_pot: 55.0,
             effective_stack: 120.0,
             rake_pct: 0.0,

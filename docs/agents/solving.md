@@ -29,7 +29,9 @@ of the best-EV solve so far on the board (at most two, counted against the
 memory cap), and `Solver::warm_start` copies the nearest one's regrets into the
 new solver: trees walked together BY ACTION (fold/check/call alike, all-in with
 all-in, other bets in size order; where the trees part the new one is cold),
-average strategy empty, discount clock at `WARM_CLOCK` (20). The solver then
+average strategy empty, discount clock at `WARM_CLOCK` (20). The regrets fade
+as those of a solve 25 rounds older do (`WARM_AHEAD`, not on the river): at
+round 20 a two-player solve still forgets fast (`Discounts`). The solver then
 runs as always to the same target, on the CPU or the GPU, so the result is a
 solve of the new tree to the usual accuracy, in fewer rounds. Measured: clock
 0 / 10 / 20 / 40 gave 1710 / 1330 / 1260 / 1270 rounds against 2240 cold;
@@ -72,12 +74,18 @@ every warm start does, with an empty average and the clock at `WARM_CLOCK`.
   entries a round walks, suit twins left out (`walked_entries`): a smaller
   solve is over before the pass pays. 5090, to 0.3%, 2026-12-23: two players
   22 flops 65.6 to 58.3 s and four with rich sizes 60.5 to 57.6 s; three
-  players Ks9d4c 236 to 183 s, Td9d6h 129 to 92 s, 380 to 630 million entries
-  break even. A pass of 200 rounds or with 30:24 groups is no better.
+  players Ks9d4c 236 to 183 s, Td9d6h 129 to 92 s. Three players from 400
+  million entries since 1.72.4 (800 before; #322): 5090, 2026-12-26, mean of
+  two, Ks9s4c and Td9d6h with 20 bb in the pot and 90 behind (420 million) 24.3
+  to 22.5 and 24.2 to 22.2 s, Ks9d4c 30:85 (630 million) 40.4 to 34.5 s.
+  Smaller ones are not timed. A pass of 200 rounds or with 30:24 groups is no
+  better.
 - The small game's own accuracy means little (it called itself 0.3% where the
   real game stood at 2.2 and 2.9%): never show it. So the server shows no
   accuracy before the real game is measured, and STOP during the pass still
   plays and measures one round of the real game.
+- With three players that round is given up 10 seconds after STOP, and the spot
+  is back to unsolved (see STOP below).
 - `iteration` in the status runs from 0 to 20 during the pass and goes on from
   there; the time includes the pass. If anything about the pass fails, the
   solve starts from nothing.
@@ -85,6 +93,29 @@ every warm start does, with an empty average and the clock at `WARM_CLOCK`.
   small: a test switch, not a setting. Tests:
   `tests/first_pass.rs` (card), those in `clusters.rs`; manual bench
   `tests/first_pass_bench.rs`.
+
+## STOP on the card, and the solve after it
+
+- THREE PLAYERS ON A SMALL CARD. A big flop is solved a few turn cards at a
+  time there, and one round can take ten seconds and more. STOP used to wait
+  for the round, then for the last accuracy check (two rounds of work at least,
+  much longer where the turn cards take turns) and the copy (#326): 116 s on a
+  rented T4 with 7.4 GB free, where a round took 7 to 15 s. It takes 3 now, 15
+  during the first pass. Now a round of half a second or more waits for the
+  card between its parts and asks for STOP there
+  (`MwGpuSolver::iterate_until`); a shorter one is played to its end, because
+  the waiting would cost it time. The last check, and the one round a warm
+  start needs before it has anything to show, have to be over 10 seconds after
+  STOP (`LastWords`); a check that cannot be, going by the quickest round so
+  far, is not even begun. What part of a round had changed stays changed and
+  does not count as a round. Without a last check, `exploit_pct` is still the
+  one of the last check in `history`.
+- A SOLVE THAT STARTS WHILE ANOTHER IS STOPPING waits until that one has given
+  back its graphics memory (`crates/server/src/card.rs`; the Preflop Lab says
+  so, `phase: "waiting"`). Before, it could find the card full and stay on the
+  processor. It does not wait for a solve that simply runs: on a card with
+  room for both, they share it. Whatever takes graphics memory for a solve the
+  user starts takes a `CardUse` first, and drops it last.
 
 ## When a solve checks its accuracy
 
@@ -114,6 +145,51 @@ judge a change: `examples/check_trace.rs` records a solve's gap at every grid
 point and replays a plan on it; `tools/research/check_timing.py app` runs
 two builds of the server on ten spots and compares rounds, times and strategies.
 
+After the flop (`due_to_read`) the first copy waits until the solve is within
+10% of the pot or was checked three times. A later one comes after 8 instead of
+20 times the copy's length when the gap is a quarter of what the last copy had,
+or when Browse may open now. Before 1.85.0 the first came after a second,
+however far off the solve still was, and with a copy of six seconds the next
+one two minutes later.
+
+## Three players on the processor
+
+Nearly all of a three-player solve goes into folds and showdowns
+(`multiway/eval.rs`). A showdown is one walk over all hands in strength order;
+`multiway/pairs.rs` keeps the weight of the other two's pairs of hands while
+hands are added, so each hand of the player is read in constant time. Do not go
+back to sums over 52 cards per hand: that was ten times the work.
+
+With tournament prizes, or a side game, it also matters which of the two
+opponents is ahead. That takes one or two more walks (`side_in_order`,
+`all_in_order`), and a player who has folded walks the rest of the hand too, so
+a round with prizes takes 1.3 to 1.5 times as long as for chips. To check a
+change there, `icm_terminals_count_the_opponents_order` counts every three
+hands by hand.
+
+- A solve adds up in f32, as the card does. The numbers shown (`node_values`,
+  `compatible_mass`, `showdown_equity`) use f64. An f32 price is off by a
+  rounding error of the pot. Where two actions win as much, that decides which
+  one a hand plays, so a solve is not the same to the last digit when things are
+  added up in another order (`use_isomorphism` off).
+- Hands that turn into one another when suits swap get one price (`mirrors` in
+  `game.rs`), so they play the same to the last bit, and so do cards that mirror
+  each other. A lock has to mirror too, which `locks.rs` sees to.
+- A player who folded is priced at the fold (`folded_cfv`), without walking what
+  the others still do. Not with ICM, where it matters who wins the chips.
+- The accuracy check prices the best response and the average strategy in one
+  walk per player (`EvalMode::Both`).
+- Threads share out the cards of a chance node and nothing smaller, as with two
+  players, so a river spot runs on one.
+
+`multiway_bench` on an M1 Max with the spots in `bench/multiway/`, billions of
+cycles before and after: `river_srp.json`, 100 rounds, 84 and 0.9;
+`turn_srp.json`, 30 rounds, 771 and 56, and 5 rounds with prizes of 50, 30 and
+20, 379 and 195 (from when the order was still counted hand by hand);
+`flop_srp_lean.json` with stacks of 160 (904M entries), 1 round, 3,450 and 258.
+Each with the check at its end. `/usr/bin/time -l` counts cycles, which hold on
+a busy machine where seconds do not.
+
 ## Re-solves and edited spots
 
 Re-solves and edited spots go on from the last answer (same file, `warm.rs`):
@@ -130,6 +206,22 @@ Re-solves and edited spots go on from the last answer (same file, `warm.rs`):
   count RESTARTS with a re-solve: use `solves` in `/api/status`, not
   `iteration`, to tell whether a solve ran since (`solvesEnded` in
   `web/js/browse.js`).
+- AFTER A PREFLOP POINT LOCK the same happens in the Preflop Lab
+  (`PreflopSolver::restart_after_locks`): `/api/preflop/solve` checks the
+  accuracy before its first round (`pf_restart_for_locks`) and restarts only
+  when the old answer misses the target, on the card in place
+  (`PreflopGpu::scale_averages`). The iteration count restarts at 20 too, and
+  saves keep `locks_moved`. Three seats, Leafnet, target 0.005 bb: a big lock
+  580 rounds in place of 2,550; a spot locked as solved 50 rounds, and about
+  500 if it restarted too, hence the check. 50 rounds in place of 20 do about
+  as well, 100 and 200 worse. A lock binds the table and the hero alike: one
+  changed just before or during hero mode restarts the hero's solve, and the
+  table's own when hero mode is off again (`table_locks_moved`). Without that
+  the table took 3,800 rounds in place of 730 in the game above.
+- LEARNED FLOP VALUES belong to the play they were computed for. What changes
+  that play without a round (a lock, hero mode, the trust dial, `keep_learned`)
+  calls `leaf_mark_moved`, so the next accuracy check runs the nets again; a
+  changed table starts them from nothing (`leaf_reset`), like a new game.
 - AGAINST A PLAYER MODEL (`read_villain`) only the hero learns. His regrets
   start from nothing at clock 0 and the averages keep a thousandth, so a line
   nobody plays still shows how it was played. On flops that takes 15 to 20
@@ -151,5 +243,7 @@ Re-solves and edited spots go on from the last answer (same file, `warm.rs`):
   spot with fewer sizes gained nothing at 1.1M nodes, lost 15 to 30% on one of
   two flops at 3.4M and won 4 to 16% at 5.6M (RTX 5090).
 - Tests: `tests/restart.rs`, `tests/warm.rs`, `resolve_tests.rs` in the server,
-  `tests/gpu.rs::gpu_lock_change_restarts_the_averages_in_place`. Manual bench,
+  `tests/gpu.rs::gpu_lock_change_restarts_the_averages_in_place`; before the
+  flop `preflop_lock_tests.rs` in the server and the tests with `lock` in their
+  name in `tests/preflop.rs`, `preflop_gpu.rs`, `preflop_gpu_rnr.rs`. Manual bench,
   old against new with a long solve as the judge: `tests/resolve_bench.rs`.

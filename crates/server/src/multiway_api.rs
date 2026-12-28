@@ -7,10 +7,10 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, LazyLock, Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -28,24 +28,31 @@ use solver::{
         tree::MwTreeConfig,
         MwSolver, MwSpot, MwSpotConfig, NP,
     },
-    query::{ExploitView, PathStep},
+    query::{ExploitView, LockMode, PathStep},
     store::Storage,
     tree::{parse_sizes, StreetSizing},
+    LockHistoryView, LocksView,
 };
 
 use crate::{bad_request, lock_unpoisoned, panic_msg, ApiError, AppState};
 
 /// Largest tree the builder will attempt (nodes).
-const MAX_NODES: usize = 150_000_000;
+pub(crate) const MAX_NODES: usize = 150_000_000;
 const SAVE_DIR: &str = "saves/3way";
 
 #[derive(Default)]
 struct MwState {
+    /// Serializes worker teardown against session replacement (matching HU
+    /// `AppState::ending`) so concurrent STOP and build/load cannot orphan a
+    /// worker onto a newer session's status.
+    ending: Mutex<()>,
     session: Mutex<Option<MwSession>>,
     status: Arc<Mutex<MwStatus>>,
+    next_gen: AtomicU64,
 }
 
 struct MwSession {
+    gen: u64,
     solver: Arc<Mutex<MwSolver>>,
     stop: Arc<AtomicBool>,
     /// Set when the session is being replaced: a solve stopped for that
@@ -111,10 +118,38 @@ pub struct MwHistoryPoint {
 
 #[derive(Clone, Serialize, Default)]
 pub struct MwStatus {
+    /// Session generation this status belongs to (not serialized).
+    #[serde(skip)]
+    session_gen: u64,
+    /// Zero-lock GPU VRAM baselines (bytes) for O(num_locks) interactive
+    /// updates on lock edits without rebuilding GPU layouts under lock.
+    #[serde(skip)]
+    base_vram_bytes: u64,
+    #[serde(skip)]
+    base_gpu_min_bytes: u64,
+    #[cfg(feature = "gpu")]
+    #[serde(skip)]
+    base_storage: Option<Storage>,
+    #[cfg(feature = "gpu")]
+    #[serde(skip)]
+    base_algo: Option<Algorithm>,
+    #[cfg(feature = "gpu")]
+    #[serde(skip)]
+    base_iso: bool,
     /// idle | building | ready | running | done | stopped | error
     pub state: String,
     pub iteration: u32,
+    /// Monotonic counter of solves started on this spot (matching HU
+    /// `StatusInfo::solves`), so Browse clears its stale-solve banner even
+    /// after a lock restart or early exit.
+    pub solves: u32,
+    /// True when locks changed since the last completed solve step.
+    pub locks_moved: bool,
     pub exploit_pct: f64,
+    /// How accurate the strategies Browse reads are while a solve runs (as in
+    /// the two-player status): None until this solve has some to show, and
+    /// again once the locks change.
+    pub shown_pct: Option<f64>,
     pub gaps: [f64; NP],
     pub evs: [f64; NP],
     pub elapsed_secs: f64,
@@ -141,16 +176,24 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/mw/status", get(status))
         .route("/api/mw/node", post(node))
         .route("/api/mw/exploit", post(exploit))
+        .route("/api/mw/lock", post(lock_node))
+        .route("/api/mw/unlock", post(unlock_node))
+        .route("/api/mw/locks", get(list_locks))
+        .route("/api/mw/locks/list", get(list_locks_detail))
+        .route("/api/mw/locks/clear", post(clear_locks))
+        .route("/api/mw/locks/history", get(lock_history))
+        .route("/api/mw/locks/undo", post(lock_undo))
+        .route("/api/mw/locks/redo", post(lock_redo))
         .route("/api/mw/save", post(save))
         .route("/api/mw/load", post(load))
         .route("/api/mw/saves", get(list_saves))
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SizeRow {
-    bet: String,
-    raise: String,
+pub(crate) struct SizeRow {
+    pub(crate) bet: String,
+    pub(crate) raise: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -177,9 +220,33 @@ pub struct MwSpotRequest {
     /// Tournament payouts: terminals pay ICM prize-equity changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     icm: Option<solver::icm::postflop::PostflopIcm>,
+    /// A side game of the table: what each player gains when a given one wins
+    /// the pot, in bb (rows: the winner, first to act first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    side_gains: Option<solver::side_game::Gains>,
     /// The players' seat names in action order (labels only; kept in saves).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seats: Option<[String; NP]>,
+}
+
+/// One seat name as it is kept: no markup characters, trimmed, capped to 12
+/// characters (matches `cleanName` in `web/js/positions.js`).
+pub(crate) fn clean_seat_name(name: &str) -> String {
+    let stripped: String = name
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>' | '&' | '"' | '\'' | '`'))
+        .collect();
+    stripped
+        .trim()
+        .chars()
+        .take(12)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn clean_seats(seats: Option<[String; NP]>) -> Option<[String; NP]> {
+    seats.map(|s| s.map(|x| clean_seat_name(&x)))
 }
 
 /// The request that rebuilds `config` (a loaded save fills the form from it).
@@ -203,11 +270,24 @@ fn spot_request_from_config(config: &MwSpotConfig) -> MwSpotRequest {
         allin_threshold: Some(t.allin_threshold * 100.0),
         add_allin: t.add_allin,
         icm: t.icm.clone(),
-        seats: config.seats.clone(),
+        side_gains: t.side_gains.clone(),
+        seats: clean_seats(config.seats.clone()),
     }
 }
 
-fn spot_config(req: &MwSpotRequest) -> Result<MwSpotConfig, String> {
+pub(crate) fn shared_sizes(sizes: &[SizeRow]) -> Result<[StreetSizing; 3], String> {
+    let mut streets: [StreetSizing; 3] = Default::default();
+    for (i, row) in sizes.iter().take(3).enumerate() {
+        streets[i] = StreetSizing {
+            bet: parse_sizes(&row.bet)?,
+            raise: parse_sizes(&row.raise)?,
+            donk: Vec::new(),
+        };
+    }
+    Ok(streets)
+}
+
+pub(crate) fn spot_config(req: &MwSpotRequest) -> Result<MwSpotConfig, String> {
     if req.starting_pot.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
         || req
             .stacks
@@ -219,14 +299,7 @@ fn spot_config(req: &MwSpotRequest) -> Result<MwSpotConfig, String> {
     if !(0.0..=100.0).contains(&req.rake_pct) {
         return Err("rake % must be between 0 and 100".into());
     }
-    let mut streets: [StreetSizing; 3] = Default::default();
-    for (i, row) in req.sizes.iter().take(3).enumerate() {
-        streets[i] = StreetSizing {
-            bet: parse_sizes(&row.bet)?,
-            raise: parse_sizes(&row.raise)?,
-            donk: Vec::new(),
-        };
-    }
+    let streets = shared_sizes(&req.sizes)?;
     let mut t = MwTreeConfig::uniform(req.starting_pot, req.stacks[0], &[], &[]);
     t.stacks = req.stacks;
     t.rake_pct = req.rake_pct / 100.0;
@@ -245,16 +318,26 @@ fn spot_config(req: &MwSpotRequest) -> Result<MwSpotConfig, String> {
     t.allin_threshold = a / 100.0;
     t.add_allin = req.add_allin;
     t.icm = req.icm.clone();
-    let seats = req
-        .seats
-        .as_ref()
-        .map(|s| s.clone().map(|x| x.trim().chars().take(12).collect()));
+    t.side_gains = req.side_gains.clone();
+    let seats = clean_seats(req.seats.clone());
     Ok(MwSpotConfig {
         board: req.board.clone(),
         ranges: req.ranges.clone(),
         tree: t,
         seats,
     })
+}
+
+fn tree_info_for_solver(s: &MwSolver, build_secs: f64) -> MwTreeInfo {
+    #[allow(unused_mut)]
+    let mut info = tree_info(&s.spot, build_secs);
+    #[cfg(feature = "gpu")]
+    {
+        let (full, _, min) = solver::multiway::gpu::estimate_solver_with_small(s);
+        info.vram_mb = full as f64 / 1e6;
+        info.gpu_min_mb = min as f64 / 1e6;
+    }
+    info
 }
 
 fn tree_info(spot: &MwSpot, build_secs: f64) -> MwTreeInfo {
@@ -310,6 +393,7 @@ pub(crate) fn arena_credit_mb() -> f64 {
 
 /// Stops and joins the solve worker, if one is running. The session stays.
 fn stop_worker(discard: bool) {
+    let _ending = lock_unpoisoned(&MW.ending);
     let worker = {
         let mut g = lock_unpoisoned(&MW.session);
         g.as_mut().and_then(|s| {
@@ -329,17 +413,88 @@ fn stop_worker(discard: bool) {
 /// heads-up spot is built or loaded (one postflop spot at a time), and
 /// before a new 3-way spot is installed.
 pub(crate) fn drop_session() {
-    stop_worker(true);
-    *lock_unpoisoned(&MW.session) = None;
-    *lock_unpoisoned(&MW.status) = MwStatus::default();
+    let _ending = lock_unpoisoned(&MW.ending);
+    // Atomically detach the old session and advance `session_gen` BEFORE
+    // joining its worker so no concurrent `solve()` or lock edit can attach
+    // to or restart the departing session.
+    let worker = {
+        let mut g = lock_unpoisoned(&MW.session);
+        let old = g.take();
+        let gen = MW.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        *lock_unpoisoned(&MW.status) = MwStatus {
+            session_gen: gen,
+            ..Default::default()
+        };
+        old.and_then(|mut s| {
+            s.discard.store(true, Ordering::Relaxed);
+            s.stop.store(true, Ordering::Relaxed);
+            s.worker.take()
+        })
+    };
+    if let Some(w) = worker {
+        let _ = w.join();
+    }
+}
+
+/// HU builds in unrelated tests must not replace the multiway sessions
+/// held by a test that is exercising either set of routes.
+#[cfg(test)]
+pub(crate) static MW_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn lock_sigma_bytes(s: &MwSolver) -> u64 {
+    s.locks.values().map(|v| v.len() as u64 * 4).sum()
 }
 
 /// `request` is the spot as the page sent it (echoed back word for word, so
 /// the page can tell its form still describes the tree); a loaded save has
-/// none and gets one rebuilt from its config.
-fn install(solver: MwSolver, info: MwTreeInfo, state: &str, request: Option<MwSpotRequest>) {
+/// none and gets one rebuilt from its config. Serializes with `MW.ending` and
+/// atomically detaches/joins any previous worker before installing the replacement.
+fn install(
+    solver: MwSolver,
+    info: MwTreeInfo,
+    state: &str,
+    request: Option<MwSpotRequest>,
+    exploit_pct_pot: Option<f64>,
+) -> MwStatus {
+    let _ending = lock_unpoisoned(&MW.ending);
     let spot_request = request.unwrap_or_else(|| spot_request_from_config(&solver.spot.config));
-    *lock_unpoisoned(&MW.session) = Some(MwSession {
+    let iteration = solver.iteration;
+    let locks_moved = solver.locks_moved();
+    let exploit = if locks_moved { None } else { exploit_pct_pot };
+    let lock_bytes = lock_sigma_bytes(&solver);
+    let base_vram_bytes = ((info.vram_mb * 1e6).round() as u64).saturating_sub(lock_bytes);
+    let base_gpu_min_bytes = ((info.gpu_min_mb * 1e6).round() as u64).saturating_sub(lock_bytes);
+    #[cfg(feature = "gpu")]
+    let (base_storage, base_algo, base_iso) = (
+        Some(solver.storage),
+        Some(solver.algo),
+        solver.use_isomorphism,
+    );
+    // Atomically detach any old session and invalidate its `session_gen`
+    // BEFORE joining its worker outside `MW.session`, matching `drop_session()`.
+    let old_worker = {
+        let mut guard = lock_unpoisoned(&MW.session);
+        let old = guard.take();
+        if old.is_some() {
+            let dead_gen = MW.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            *lock_unpoisoned(&MW.status) = MwStatus {
+                session_gen: dead_gen,
+                ..Default::default()
+            };
+        }
+        old.and_then(|mut s| {
+            s.discard.store(true, Ordering::Relaxed);
+            s.stop.store(true, Ordering::Relaxed);
+            s.worker.take()
+        })
+    };
+    if let Some(handle) = old_worker {
+        let _ = handle.join();
+    }
+    let mut guard = lock_unpoisoned(&MW.session);
+    let gen = MW.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+    *guard = Some(MwSession {
+        gen,
         solver: Arc::new(Mutex::new(solver)),
         stop: Arc::new(AtomicBool::new(false)),
         discard: Arc::new(AtomicBool::new(false)),
@@ -347,29 +502,41 @@ fn install(solver: MwSolver, info: MwTreeInfo, state: &str, request: Option<MwSp
     });
     let mut st = lock_unpoisoned(&MW.status);
     *st = MwStatus {
+        session_gen: gen,
+        base_vram_bytes,
+        base_gpu_min_bytes,
+        #[cfg(feature = "gpu")]
+        base_storage,
+        #[cfg(feature = "gpu")]
+        base_algo,
+        #[cfg(feature = "gpu")]
+        base_iso,
         state: state.into(),
+        iteration,
+        solves: 0,
+        locks_moved,
+        exploit_pct: exploit.unwrap_or(0.0),
+        shown_pct: exploit,
         tree: Some(info),
         spot_request: Some(spot_request),
         ..Default::default()
     };
-}
-
-/// Unloads whatever postflop spot is loaded, heads-up or 3-way.
-async fn drop_all(app: &Arc<AppState>) -> Result<(), ApiError> {
-    let app = app.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::stop_current(&app, true);
-        drop_session();
-    })
-    .await
-    .map_err(|e| bad_request(e.to_string()))
+    if let Some(e) = exploit {
+        st.history.push(MwHistoryPoint {
+            iteration,
+            exploit_pct: e,
+            elapsed_secs: 0.0,
+        });
+    }
+    st.clone()
 }
 
 async fn build(
     State(app): State<Arc<AppState>>,
-    Json(req): Json<MwSpotRequest>,
+    Json(mut req): Json<MwSpotRequest>,
 ) -> Result<Json<MwTreeInfo>, ApiError> {
     let cfg = spot_config(&req).map_err(bad_request)?;
+    req.seats = cfg.seats.clone();
     // Validate, then swap: the new spot is built and sized before the loaded
     // one is touched, so a refused build leaves an unsaved solve intact.
     let (spot, secs) = tokio::task::spawn_blocking(move || -> Result<(MwSpot, f64), String> {
@@ -381,41 +548,45 @@ async fn build(
     .map_err(|e| bad_request(e.to_string()))?
     .map_err(bad_request)?;
     let info = tree_info(&spot, secs);
-    let cap = ram_cap_mb() + arena_credit_mb() + crate::old_arena_credit_mb(&app);
-    if info.arena_mb > cap {
+    let tree_mb = spot.tree.bytes() as f64 / 1e6;
+    let cap = ram_cap_mb()
+        + arena_credit_mb()
+        + crate::old_arena_credit_mb(&app)
+        + crate::multiway4_api::arena_credit_mb();
+    if info.arena_mb + tree_mb > cap {
         return Err(bad_request(format!(
-            "this tree needs {:.0} MB of solver memory, over the RAM cap of {cap:.0} MB; \
+            "this tree needs {:.0} MB of solver memory + {tree_mb:.0} MB of tree, over the RAM cap of {cap:.0} MB; \
              use fewer bet sizes or a later street",
             info.arena_mb
         )));
     }
-    drop_all(&app).await?;
-    let solver =
-        tokio::task::spawn_blocking(move || MwSolver::new(Arc::new(spot), Storage::Compressed))
-            .await
-            .map_err(|e| bad_request(e.to_string()))?;
-    install(solver, info.clone(), "ready", Some(req));
-    Ok(Json(info))
+    crate::replace_postflop(app, move |_, old| {
+        drop(old);
+        let solver = MwSolver::new(Arc::new(spot), Storage::Compressed);
+        install(solver, info.clone(), "ready", Some(req), None);
+        Ok(info)
+    })
+    .await
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SolveRequest {
+pub(crate) struct SolveRequest {
     #[serde(default = "default_iters")]
-    max_iterations: u32,
+    pub(crate) max_iterations: u32,
     #[serde(default)]
-    max_seconds: Option<f64>,
+    pub(crate) max_seconds: Option<f64>,
     #[serde(default = "default_target")]
-    target_exploit_pct: f64,
+    pub(crate) target_exploit_pct: f64,
     /// Measure the accuracy every so many rounds. Left out (the page does),
     /// the solve works out by itself when to look (`CheckPlan`).
     #[serde(default)]
-    check_every: Option<u32>,
+    pub(crate) check_every: Option<u32>,
     /// auto | gpu | cpu
     #[serde(default)]
-    engine: Option<String>,
+    pub(crate) engine: Option<String>,
     #[serde(default)]
-    algorithm: Option<String>,
+    pub(crate) algorithm: Option<String>,
 }
 fn default_iters() -> u32 {
     1000
@@ -429,106 +600,234 @@ pub(crate) fn running() -> bool {
     lock_unpoisoned(&MW.status).state == "running"
 }
 
-async fn solve(Json(req): Json<SolveRequest>) -> Result<Json<serde_json::Value>, ApiError> {
-    let mut g = lock_unpoisoned(&MW.session);
-    let sess = g
-        .as_mut()
-        .ok_or_else(|| bad_request("no 3-way spot built yet"))?;
-    if lock_unpoisoned(&MW.status).state == "running" {
-        return Err((StatusCode::CONFLICT, "already running".into()));
+/// Apply `f` to `status` only if it still belongs to `sess_gen`.
+fn with_status_gen(status: &Mutex<MwStatus>, sess_gen: u64, f: impl FnOnce(&mut MwStatus)) {
+    let mut st = lock_unpoisoned(status);
+    if st.session_gen == sess_gen {
+        f(&mut st);
     }
-    if let Some(w) = sess.worker.take() {
-        let _ = w.join();
-    }
-    if let Some(a) = &req.algorithm {
-        lock_unpoisoned(&sess.solver).algo = Algorithm::parse(a).map_err(bad_request)?;
-    }
+}
+
+async fn solve(
+    State(app): State<Arc<AppState>>,
+    Json(req): Json<SolveRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let engine = req.engine.clone().unwrap_or_else(|| "auto".into());
     if !matches!(engine.as_str(), "auto" | "gpu" | "cpu") {
         return Err(bad_request("engine must be auto, gpu or cpu"));
     }
-    sess.stop.store(false, Ordering::Relaxed);
-    {
-        let mut st = lock_unpoisoned(&MW.status);
-        st.state = "running".into();
-        st.error.clear();
-        st.gpu_note.clear();
-        st.gpu = false;
-        st.gpu_used_mb = 0.0;
-        st.history.clear();
+    let algo = req
+        .algorithm
+        .as_deref()
+        .map(Algorithm::parse)
+        .transpose()
+        .map_err(bad_request)?;
+    let (solver_for_wait, expected_gen) = session_solver_with_gen()?;
+    if !running() {
+        // SAVE has the solver until its file is written. That is waited for
+        // here and not with the session in hand, which every request needs.
+        let free = tokio::task::spawn_blocking(move || drop(handler_lock(&solver_for_wait)));
+        free.await.map_err(|e| bad_request(e.to_string()))?;
     }
-    let solver = sess.solver.clone();
-    let stop = sess.stop.clone();
-    let discard = sess.discard.clone();
-    let status = MW.status.clone();
-    sess.worker = Some(std::thread::spawn(move || {
-        let st2 = status.clone();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(solver, stop, discard, status, req, engine)
-        }));
-        let mut st = lock_unpoisoned(&st2);
-        match r {
-            Ok(Ok(final_state)) => st.state = final_state.into(),
-            Ok(Err(e)) => {
-                st.state = "error".into();
-                st.error = e;
+    let app_start = app.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let _ending = lock_unpoisoned(&MW.ending);
+        let prev_worker = {
+            let mut g = lock_unpoisoned(&MW.session);
+            let sess = g.as_mut().ok_or_else(|| {
+                (
+                    StatusCode::CONFLICT,
+                    "the 3-way spot was replaced before solve could start".into(),
+                )
+            })?;
+            if sess.gen != expected_gen {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "the 3-way spot was replaced before solve could start".into(),
+                ));
             }
-            Err(p) => {
-                st.state = "error".into();
-                st.error = format!("solver panicked: {}", panic_msg(&*p));
+            if lock_unpoisoned(&MW.status).state == "running" {
+                return Err((StatusCode::CONFLICT, "already running".into()));
             }
+            sess.worker.take()
+        };
+        if let Some(w) = prev_worker {
+            let _ = w.join();
         }
-    }));
+        let mut g = lock_unpoisoned(&MW.session);
+        let sess = g.as_mut().ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "the 3-way spot was replaced before solve could start".into(),
+            )
+        })?;
+        if sess.gen != expected_gen {
+            return Err((
+                StatusCode::CONFLICT,
+                "the 3-way spot was replaced before solve could start".into(),
+            ));
+        }
+        if lock_unpoisoned(&MW.status).state == "running" {
+            return Err((StatusCode::CONFLICT, "already running".into()));
+        }
+        if let Some(a) = algo {
+            lock_unpoisoned(&sess.solver).algo = a;
+        }
+        sess.stop.store(false, Ordering::Relaxed);
+        let sess_gen = sess.gen;
+        {
+            let mut st = lock_unpoisoned(&MW.status);
+            st.state = "running".into();
+            st.solves = st.solves.saturating_add(1);
+            st.error.clear();
+            st.gpu_note.clear();
+            st.gpu = false;
+            st.gpu_used_mb = 0.0;
+            // SOLVE once more goes on from the answer that is there, and Browse
+            // reads that until there is something newer
+            let goes_on = st.iteration > 0 && !st.locks_moved;
+            st.shown_pct = (goes_on && st.exploit_pct > 0.0).then_some(st.exploit_pct);
+            st.history.clear();
+        }
+        let solver = sess.solver.clone();
+        let stop = sess.stop.clone();
+        let discard = sess.discard.clone();
+        let status = MW.status.clone();
+        let app_worker = app_start;
+        sess.worker = Some(std::thread::spawn(move || {
+            let st2 = status.clone();
+            let solver_after = solver.clone();
+            let discard_after = discard.clone();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                app_worker.share.stand_down();
+                run(solver, stop, discard, status, sess_gen, req, engine)
+            }));
+            // If storage/algo/isomorphism changed during solve, refresh the
+            // cached zero-lock GPU VRAM baseline outside the status mutex.
+            #[cfg(feature = "gpu")]
+            if !discard_after.load(Ordering::Relaxed) {
+                let need_refresh = {
+                    let s = lock_unpoisoned(&solver_after);
+                    let st = lock_unpoisoned(&st2);
+                    st.session_gen == sess_gen
+                        && (st.base_storage != Some(s.storage)
+                            || st.base_algo != Some(s.algo)
+                            || st.base_iso != s.use_isomorphism)
+                };
+                if need_refresh {
+                    let s = lock_unpoisoned(&solver_after);
+                    let (full, _, min) = solver::multiway::gpu::estimate_solver_with_small(&s);
+                    let lb = lock_sigma_bytes(&s);
+                    let (storage, algo, iso) = (s.storage, s.algo, s.use_isomorphism);
+                    drop(s);
+                    with_status_gen(&st2, sess_gen, |st| {
+                        st.base_vram_bytes = full.saturating_sub(lb);
+                        st.base_gpu_min_bytes = min.saturating_sub(lb);
+                        st.base_storage = Some(storage);
+                        st.base_algo = Some(algo);
+                        st.base_iso = iso;
+                        if let Some(tree) = st.tree.as_mut() {
+                            tree.vram_mb = full as f64 / 1e6;
+                            tree.gpu_min_mb = min as f64 / 1e6;
+                        }
+                    });
+                }
+            }
+            #[cfg(not(feature = "gpu"))]
+            let _ = (&solver_after, &discard_after);
+            let mut st = lock_unpoisoned(&st2);
+            if st.session_gen != sess_gen {
+                return;
+            }
+            match r {
+                Ok(Ok(final_state)) => st.state = final_state.into(),
+                Ok(Err(e)) => {
+                    st.state = "error".into();
+                    st.error = e;
+                }
+                Err(p) => {
+                    st.state = "error".into();
+                    st.error = format!("solver panicked: {}", panic_msg(&*p));
+                }
+            }
+        }));
+        Ok(())
+    })
+    .await
+    .map_err(|e| bad_request(e.to_string()))??;
+    let _ = tokio::task::spawn_blocking(move || app.share.stand_down()).await;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
-fn record(status: &Mutex<MwStatus>, pr: &solver::multiway::MwProgress, base_iter: u32, gpu: bool) {
-    let mut st = lock_unpoisoned(status);
-    st.iteration = pr.iteration;
-    st.exploit_pct = pr.exploit_pct_pot;
-    st.gaps = pr.gaps;
-    st.evs = pr.evs;
-    st.elapsed_secs = pr.elapsed_secs;
-    st.iters_per_sec = if pr.elapsed_secs > 0.0 {
-        (pr.iteration - base_iter) as f64 / pr.elapsed_secs
-    } else {
-        0.0
-    };
-    st.gpu = gpu;
-    if st
-        .history
-        .last()
-        .is_some_and(|h| h.iteration == pr.iteration)
-    {
-        st.history.pop();
-    }
-    st.history.push(MwHistoryPoint {
-        iteration: pr.iteration,
-        exploit_pct: pr.exploit_pct_pot,
-        elapsed_secs: pr.elapsed_secs,
+fn record(
+    status: &Mutex<MwStatus>,
+    sess_gen: u64,
+    pr: &solver::multiway::MwProgress,
+    base_iter: u32,
+    gpu: bool,
+) {
+    with_status_gen(status, sess_gen, |st| {
+        st.iteration = pr.iteration;
+        st.exploit_pct = pr.exploit_pct_pot;
+        st.gaps = pr.gaps;
+        st.evs = pr.evs;
+        st.elapsed_secs = pr.elapsed_secs;
+        st.iters_per_sec = if pr.elapsed_secs > 0.0 {
+            pr.iteration.saturating_sub(base_iter) as f64 / pr.elapsed_secs
+        } else {
+            0.0
+        };
+        st.gpu = gpu;
+        if !gpu {
+            // the processor solves on the very copy Browse reads
+            st.shown_pct = Some(pr.exploit_pct_pot);
+        }
+        if st
+            .history
+            .last()
+            .is_some_and(|h| h.iteration == pr.iteration)
+        {
+            st.history.pop();
+        }
+        st.history.push(MwHistoryPoint {
+            iteration: pr.iteration,
+            exploit_pct: pr.exploit_pct_pot,
+            elapsed_secs: pr.elapsed_secs,
+        });
     });
 }
 
 /// Give a solve that starts from nothing its quick first pass
-/// (`solver::first_pass`) where that saves time. When it had one the solver
-/// holds a warm start, and what comes back is its start on the card. Whatever
-/// goes wrong here, the solve just starts from nothing, as it would have
-/// without.
+/// (`solver::first_pass`) where that saves time. Returns the warm-started
+/// solver and its card start without mutating `*solver` yet, so a GPU load
+/// failure or discard never leaves a bare `iteration = 20, strat = 0` state
+/// in the session. Whatever goes wrong here, the solve just starts from
+/// nothing, as it would have without.
 #[cfg(feature = "gpu")]
 fn first_pass(
     solver: &Mutex<MwSolver>,
     stop: &AtomicBool,
+    discard: &AtomicBool,
     status: &Mutex<MwStatus>,
+    sess_gen: u64,
     req: &SolveRequest,
+    budget_bytes: Option<u64>,
     started: Instant,
-) -> Option<solver::multiway::gpu::MwGpuReady> {
+) -> Option<(MwSolver, solver::multiway::gpu::MwGpuReady)> {
     use solver::first_pass::{MwFirstPass, Plan};
     let (plan, mut pass) = {
         let s = lock_unpoisoned(solver);
         let plan = Plan::of_three(&s, req.target_exploit_pct)?;
-        (plan, MwFirstPass::new(&s, plan).ok()?)
+        (plan, MwFirstPass::new(&s, plan, budget_bytes).ok()?)
     };
-    lock_unpoisoned(status).gpu = true;
+    with_status_gen(status, sess_gen, |st| st.gpu = true);
+    let reset_status = || {
+        let it = lock_unpoisoned(solver).iteration;
+        with_status_gen(status, sess_gen, |st| {
+            st.gpu = false;
+            st.iteration = it;
+        });
+    };
     let mut rounds = 0;
     // STOP: go on with what it knows by now (`run` then plays one round of
     // the real game and measures that)
@@ -536,15 +835,76 @@ fn first_pass(
         match pass.round() {
             Ok(true) => rounds += 1,
             Ok(false) => break,
-            Err(_) => return None,
+            Err(_) => {
+                reset_status();
+                return None;
+            }
         }
-        let mut st = lock_unpoisoned(status);
-        st.iteration = plan.counts_as(rounds);
-        st.elapsed_secs = started.elapsed().as_secs_f64();
+        with_status_gen(status, sess_gen, |st| {
+            st.iteration = plan.counts_as(rounds);
+            st.elapsed_secs = started.elapsed().as_secs_f64();
+        });
     }
-    let (warm, ready) = pass.hand_over().ok()?;
-    *lock_unpoisoned(solver) = warm;
-    Some(ready)
+    if rounds == 0 || discard.load(Ordering::Relaxed) {
+        reset_status();
+        return None;
+    }
+    match pass.hand_over() {
+        Ok(pair) => Some(pair),
+        Err(_) => {
+            reset_status();
+            None
+        }
+    }
+}
+
+/// How long a stopped solve on the card, or of four players, may go on: for
+/// its last accuracy check, or for the round without which it has nothing to
+/// show. Where either takes longer it ends without.
+const LAST_WORDS: Duration = Duration::from_secs(10);
+
+/// When a stopped solve has to come to its end.
+pub(crate) struct LastWords<'a> {
+    pub(crate) stop: &'a AtomicBool,
+    /// Nobody wants its last words: another spot takes its place.
+    pub(crate) discard: &'a AtomicBool,
+    /// When STOP was first seen.
+    pub(crate) stopped: Mutex<Option<Instant>>,
+}
+
+impl LastWords<'_> {
+    /// Whether to give up on work that began at `began` and takes `whole`:
+    /// after STOP, as soon as it cannot be done in time any more.
+    pub(crate) fn too_late(&self, began: Instant, whole: Duration) -> bool {
+        if self.discard.load(Ordering::Relaxed) {
+            return true;
+        }
+        if !self.stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = Instant::now();
+        let stopped = *lock_unpoisoned(&self.stopped).get_or_insert(now);
+        now.max(began + whole) >= stopped + LAST_WORDS
+    }
+}
+
+/// Show the round a solve is at between two accuracy checks.
+#[cfg(feature = "gpu")]
+fn count(status: &Mutex<MwStatus>, sess_gen: u64, iteration: u32, elapsed: f64, base: u32) {
+    with_status_gen(status, sess_gen, |st| {
+        st.iteration = iteration;
+        st.elapsed_secs = elapsed;
+        st.iters_per_sec = (iteration - base) as f64 / elapsed.max(1e-9);
+    });
+}
+
+/// Browse reads the strategies just copied off the card: they are as good as
+/// the last accuracy check found.
+#[cfg(feature = "gpu")]
+fn shown(status: &Mutex<MwStatus>, sess_gen: u64) {
+    with_status_gen(status, sess_gen, |st| {
+        st.shown_pct = st.history.last().map(|h| h.exploit_pct);
+    });
 }
 
 /// Solve worker: GPU when allowed and it fits, else CPU. Returns the final
@@ -554,79 +914,239 @@ fn run(
     stop: Arc<AtomicBool>,
     discard: Arc<AtomicBool>,
     status: Arc<Mutex<MwStatus>>,
+    sess_gen: u64,
     req: SolveRequest,
     engine: String,
 ) -> Result<&'static str, String> {
     #[cfg(feature = "gpu")]
-    if engine != "cpu" {
+    if engine == "gpu" && !crate::gpu_enabled() {
+        return Err(
+            "GPU solve unavailable: the graphics card is switched off (SOLVER_GPU=0)".into(),
+        );
+    }
+    #[cfg(feature = "gpu")]
+    if engine != "cpu" && crate::gpu_enabled() {
         use solver::multiway::gpu::{MwGpuOptions, MwGpuSolver, SmallNumbers};
+        let _card = crate::card::take(&stop, || {});
         let started = Instant::now();
-        let headstart = first_pass(&solver, &stop, &status, &req, started);
+        // only a cap set by hand: without one the solver reads the card
+        // itself, for the first pass and again for the solve after it
+        let budget_bytes = crate::gpu_manual_mb().map(|mb| mb.saturating_mul(1_000_000));
+        let nvrtc = solver::gpu::ensure_nvrtc();
+        let headstart = if nvrtc.is_ok() && req.max_iterations > 0 {
+            first_pass(
+                &solver,
+                &stop,
+                &discard,
+                &status,
+                sess_gen,
+                &req,
+                budget_bytes,
+                started,
+            )
+        } else {
+            None
+        };
         let started = headstart.as_ref().map(|_| started);
-        if discard.load(Ordering::Relaxed) {
+        let last_words = LastWords {
+            stop: &stop,
+            discard: &discard,
+            stopped: Default::default(),
+        };
+        // (after STOP in the first pass, its time runs from here on)
+        if last_words.too_late(Instant::now(), Duration::ZERO) {
             return Ok("stopped"); // another spot takes its place
         }
-        let gpu = {
-            let mut s = lock_unpoisoned(&solver);
-            // (the card reads none of the branches this fills)
-            if headstart.is_none() {
-                s.ensure_symmetric();
-            }
+        let (mut warm, ready) = match headstart {
+            Some((w, r)) => (Some(w), Some(r)),
+            None => (None, None),
+        };
+        let gpu = nvrtc.and_then(|()| {
             // what does not fit otherwise is solved in smaller numbers
             let options = MwGpuOptions {
+                budget_bytes,
                 small: SmallNumbers::ToFit,
                 ..Default::default()
             };
-            MwGpuSolver::from_solver_ready(&s, &options, headstart)
-        };
+            match &warm {
+                Some(w) => MwGpuSolver::from_solver_ready(w, &options, ready),
+                None => {
+                    let mut s = lock_unpoisoned(&solver);
+                    // (the card reads none of the branches this fills)
+                    s.ensure_symmetric();
+                    MwGpuSolver::from_solver_ready(&s, &options, None)
+                }
+            }
+        });
+        let locks_moved = lock_unpoisoned(&solver).locks_moved();
         match gpu {
             Ok(mut g) => {
-                {
-                    let mut st = lock_unpoisoned(&status);
+                if let Some(w) = warm.take() {
+                    let mut s = lock_unpoisoned(&solver);
+                    s.adopt_from_gpu(w)?;
+                    // Keep `locks_moved` intact until the first real-game round
+                    // finishes (prevents warm-start interruption from clearing it).
+                    if locks_moved {
+                        s.mark_locks_moved();
+                    }
+                }
+                println!("solving three players: {}", g.describe());
+                with_status_gen(&status, sess_gen, |st| {
                     st.gpu = true;
                     st.gpu_used_mb = g.device_bytes() as f64 / 1e6;
-                }
-                let base = g.iteration;
+                });
+                let mut base = g.iteration;
                 // the time shown is the user's wait, so a first pass counts
                 let start = started.unwrap_or_else(Instant::now);
+                let elapsed = || start.elapsed().as_secs_f64();
                 // Keeps the browsable copy fresh.
                 let mut copies = solver::check_plan::CopyPace::new();
                 let mut synced = true;
+                let mut measured = true;
                 let mut done = false;
+                let stopped = || {
+                    stop.load(Ordering::Relaxed)
+                        || req.max_seconds.is_some_and(|limit| {
+                            limit.is_finite()
+                                && limit > 0.0
+                                && start.elapsed().as_secs_f64() >= limit
+                        })
+                };
+                // What an accuracy check takes at least: as much as two rounds.
+                // Not known from the first one, which also loads the kernels.
+                let mut check = Duration::ZERO;
+                // After a lock edit on a solved spot, check whether the
+                // current strategies still meet the target; if not, scale
+                // the averages and rewind the DCFR clock to WARM_CLOCK.
+                // Skip when `started.is_some()` (fresh unlocked first_pass warm
+                // start needs its mandatory first real-game round).
+                if locks_moved && started.is_none() {
+                    if g.iteration > solver::warm::WARM_CLOCK {
+                        let began = Instant::now();
+                        let quit = || last_words.too_late(began, check);
+                        match g.progress_until(elapsed(), Some(&quit))? {
+                            Some(pr) if pr.exploit_pct_pot <= req.target_exploit_pct => {
+                                g.accept_locks();
+                                // Sync measured GPU state (e.g. if quantized
+                                // on upload) so Browse and Save match `pr`.
+                                let fresh = g.to_cpu()?;
+                                lock_unpoisoned(&solver).adopt_from_gpu(fresh)?;
+                                record(&status, sess_gen, &pr, base, true);
+                                shown(&status, sess_gen);
+                                with_status_gen(&status, sess_gen, |st| st.locks_moved = false);
+                                return Ok("done");
+                            }
+                            Some(pr) => {
+                                // Do not rewind the clock if STOP already arrived
+                                // or zero iterations were requested: sync the
+                                // measured GPU state to CPU so Browse/Save match
+                                // `pr`, while keeping `locks_moved = true`.
+                                if stopped() || req.max_iterations == 0 {
+                                    if !discard.load(Ordering::Relaxed) {
+                                        let fresh = g.to_cpu()?;
+                                        lock_unpoisoned(&solver).adopt_from_gpu(fresh)?;
+                                        record(&status, sess_gen, &pr, base, true);
+                                        shown(&status, sess_gen);
+                                    }
+                                    return Ok(if stopped() { "stopped" } else { "done" });
+                                }
+                                let old_it = g.iteration;
+                                if g.restart_after_locks(old_it)? {
+                                    base = g.iteration;
+                                    lock_unpoisoned(&solver).restart_after_locks(old_it);
+                                    // Keep `locks_moved = true` until the first
+                                    // adapted round completes in the loop below.
+                                    with_status_gen(&status, sess_gen, |st| {
+                                        st.iteration = g.iteration;
+                                        st.history.clear();
+                                        st.exploit_pct = 0.0;
+                                        st.shown_pct = None;
+                                        st.gaps = [0.0; NP];
+                                        st.evs = [0.0; NP];
+                                    });
+                                    measured = false;
+                                }
+                            }
+                            None => return Ok("stopped"),
+                        }
+                    } else if stopped() || req.max_iterations == 0 {
+                        // Do not clear `locks_moved` when no iteration will run.
+                        return Ok(if stopped() { "stopped" } else { "done" });
+                    }
+                }
                 let mut plan =
                     CheckPlan::postflop(base, req.target_exploit_pct).every(base, req.check_every);
-                while g.iteration < base + req.max_iterations {
+                while g.iteration < base.saturating_add(req.max_iterations) {
                     // a warm start has no strategy to show before its first round
                     let bare = started.is_some() && g.iteration == base;
-                    if stop.load(Ordering::Relaxed) && !bare {
+                    if stopped() && !bare {
                         break;
                     }
-                    g.iterate()?;
-                    g.synchronize()?;
-                    synced = false;
-                    let k = g.iteration - base;
-                    let timed_out = req.max_seconds.is_some_and(|lim| {
-                        lim.is_finite() && lim > 0.0 && start.elapsed().as_secs_f64() >= lim
-                    });
-                    if plan.due(g.iteration) || k >= req.max_iterations || timed_out {
-                        let pr = g.progress(start.elapsed().as_secs_f64())?;
-                        plan.measured(g.iteration, pr.exploit_pct_pot);
-                        record(&status, &pr, base, true);
-                        done = pr.exploit_pct_pot <= req.target_exploit_pct || timed_out;
+                    let began = Instant::now();
+                    let first = || last_words.too_late(began, Duration::ZERO);
+                    let quit: &dyn Fn() -> bool = if bare { &first } else { &stopped };
+                    let whole = g.iterate_until(quit)?;
+                    // (a part of a round changes the strategies too)
+                    (measured, synced) = (false, false);
+                    if !whole {
+                        if bare || g.iteration == 0 {
+                            // Not one whole round completed (either from a
+                            // warm start or from iteration 0): leave clean
+                            // zero arenas instead of partially written round-0
+                            // device data, and preserve `locks_moved` if set.
+                            let mut s = lock_unpoisoned(&solver);
+                            s.reset_arenas();
+                            if locks_moved {
+                                s.mark_locks_moved();
+                            }
+                            drop(s);
+                            count(&status, sess_gen, 0, elapsed(), 0);
+                            (measured, synced) = (true, true);
+                        }
+                        break;
                     }
-                    if done || k >= req.max_iterations || copies.due() {
-                        let s = copies.copied(|| g.to_cpu())?;
-                        *lock_unpoisoned(&solver) = s;
+                    count(&status, sess_gen, g.iteration, elapsed(), base);
+                    with_status_gen(&status, sess_gen, |st| st.locks_moved = false);
+                    let k = g.iteration - base;
+                    if k > 1 {
+                        let two = 2 * began.elapsed();
+                        check = if k == 2 { two } else { check.min(two) };
+                    }
+                    if plan.due(g.iteration) || k >= req.max_iterations {
+                        let began = Instant::now();
+                        let quit = || last_words.too_late(began, check);
+                        if let Some(pr) = g.progress_until(elapsed(), Some(&quit))? {
+                            measured = true;
+                            plan.measured(g.iteration, pr.exploit_pct_pot);
+                            copies.measured(pr.exploit_pct_pot);
+                            record(&status, sess_gen, &pr, base, true);
+                            done = pr.exploit_pct_pot <= req.target_exploit_pct;
+                        }
+                    }
+                    if done || k >= req.max_iterations || copies.due_to_read() {
+                        let fresh = copies.copied(|| g.to_cpu())?;
+                        lock_unpoisoned(&solver).adopt_from_gpu(fresh)?;
+                        shown(&status, sess_gen);
                         synced = true;
                     }
                     if done {
                         break;
                     }
                 }
-                if !synced && !discard.load(Ordering::Relaxed) {
-                    let pr = g.progress(start.elapsed().as_secs_f64())?;
-                    record(&status, &pr, base, true);
-                    *lock_unpoisoned(&solver) = g.to_cpu()?;
+                if !discard.load(Ordering::Relaxed) {
+                    // (also when the last round was just copied for Browse)
+                    if !measured {
+                        let began = Instant::now();
+                        let quit = || last_words.too_late(began, check);
+                        if let Some(pr) = g.progress_until(elapsed(), Some(&quit))? {
+                            record(&status, sess_gen, &pr, base, true);
+                        }
+                    }
+                    if !synced {
+                        let fresh = g.to_cpu()?;
+                        lock_unpoisoned(&solver).adopt_from_gpu(fresh)?;
+                    }
+                    shown(&status, sess_gen);
                 }
                 return Ok(if done {
                     "done"
@@ -636,10 +1156,26 @@ fn run(
                     "done"
                 });
             }
-            Err(e) if engine == "gpu" => return Err(format!("GPU solve unavailable: {e}")),
+            Err(e) if engine == "gpu" => {
+                let it = lock_unpoisoned(&solver).iteration;
+                with_status_gen(&status, sess_gen, |st| {
+                    st.gpu = false;
+                    st.iteration = it;
+                });
+                return Err(format!("GPU solve unavailable: {e}"));
+            }
             Err(e) => {
-                lock_unpoisoned(&status).gpu_note =
-                    format!("on the CPU, the GPU could not take it ({e})")
+                // the processor goes on from the first pass, as the card would
+                // have (stopped by now: there is no round of it to show)
+                if let Some(w) = warm.take().filter(|_| !stop.load(Ordering::Relaxed)) {
+                    lock_unpoisoned(&solver).adopt_from_gpu(w)?;
+                }
+                let it = lock_unpoisoned(&solver).iteration;
+                with_status_gen(&status, sess_gen, |st| {
+                    st.gpu = false;
+                    st.iteration = it;
+                    st.gpu_note = format!("on the CPU, the GPU could not take it ({e})");
+                });
             }
         }
     }
@@ -647,22 +1183,71 @@ fn run(
     if engine == "gpu" {
         return Err("this copy of GTOpen cannot use a GPU: set Solve on to Auto or CPU".into());
     }
-    let base = lock_unpoisoned(&solver).iteration;
     let start = Instant::now();
+    let (base, mut checked) = {
+        let mut s = lock_unpoisoned(&solver);
+        let cur = s.iteration;
+        if s.locks_moved() {
+            if cur > solver::warm::WARM_CLOCK {
+                let pr = s.progress(start.elapsed().as_secs_f64());
+                if pr.exploit_pct_pot <= req.target_exploit_pct {
+                    s.accept_locks();
+                    drop(s);
+                    record(&status, sess_gen, &pr, cur, false);
+                    with_status_gen(&status, sess_gen, |st| st.locks_moved = false);
+                    return Ok("done");
+                }
+                if stop.load(Ordering::Relaxed) || req.max_iterations == 0 {
+                    drop(s);
+                    record(&status, sess_gen, &pr, cur, false);
+                    return Ok(if stop.load(Ordering::Relaxed) {
+                        "stopped"
+                    } else {
+                        "done"
+                    });
+                }
+                let restarted = s.restart_after_locks(cur);
+                let new_it = s.iteration;
+                drop(s);
+                with_status_gen(&status, sess_gen, |st| {
+                    st.iteration = new_it;
+                    if restarted {
+                        st.history.clear();
+                        st.exploit_pct = 0.0;
+                        st.shown_pct = None;
+                        st.gaps = [0.0; NP];
+                        st.evs = [0.0; NP];
+                    }
+                });
+                (new_it, if restarted { 0 } else { new_it })
+            } else if stop.load(Ordering::Relaxed) || req.max_iterations == 0 {
+                // Keep `locks_moved = true` when zero iterations will execute.
+                return Ok(if stop.load(Ordering::Relaxed) {
+                    "stopped"
+                } else {
+                    "done"
+                });
+            } else {
+                (cur, cur)
+            }
+        } else {
+            (cur, cur)
+        }
+    };
     let mut done = false;
-    let mut checked = base;
     let mut plan = CheckPlan::postflop(base, req.target_exploit_pct).every(base, req.check_every);
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || discard.load(Ordering::Relaxed) {
             break;
         }
         yield_to_waiters();
         let mut s = lock_unpoisoned(&solver);
-        if s.iteration >= base + req.max_iterations {
+        if s.iteration >= base.saturating_add(req.max_iterations) {
             break;
         }
         s.iterate();
-        let k = s.iteration - base;
+        let k = s.iteration.saturating_sub(base);
+        let clear_moved = k == 1;
         let timed_out = req.max_seconds.is_some_and(|lim| {
             lim.is_finite() && lim > 0.0 && start.elapsed().as_secs_f64() >= lim
         });
@@ -671,11 +1256,17 @@ fn run(
             checked = s.iteration;
             plan.measured(checked, pr.exploit_pct_pot);
             drop(s);
-            record(&status, &pr, base, false);
+            if clear_moved {
+                with_status_gen(&status, sess_gen, |st| st.locks_moved = false);
+            }
+            record(&status, sess_gen, &pr, base, false);
             if pr.exploit_pct_pot <= req.target_exploit_pct || timed_out {
                 done = true;
                 break;
             }
+        } else if clear_moved {
+            drop(s);
+            with_status_gen(&status, sess_gen, |st| st.locks_moved = false);
         }
     }
     // A stopped solve measures its accuracy once more, so the figure shown
@@ -686,7 +1277,7 @@ fn run(
         if s.iteration > checked {
             let pr = s.progress(start.elapsed().as_secs_f64());
             drop(s);
-            record(&status, &pr, base, false);
+            record(&status, sess_gen, &pr, base, false);
         }
     }
     Ok(if done || !stop.load(Ordering::Relaxed) {
@@ -719,6 +1310,13 @@ fn session_solver() -> Result<Arc<Mutex<MwSolver>>, ApiError> {
         .ok_or_else(|| bad_request("no 3-way spot built yet"))
 }
 
+fn session_solver_with_gen() -> Result<(Arc<Mutex<MwSolver>>, u64), ApiError> {
+    lock_unpoisoned(&MW.session)
+        .as_ref()
+        .map(|s| (s.solver.clone(), s.gen))
+        .ok_or_else(|| bad_request("no 3-way spot built yet"))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodeRequest {
@@ -740,9 +1338,9 @@ async fn node(Json(req): Json<NodeRequest>) -> Result<Json<MwNodeView>, ApiError
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ExploitRequest {
-    path: Vec<PathStep>,
-    exploiter: usize,
+pub(crate) struct ExploitRequest {
+    pub(crate) path: Vec<PathStep>,
+    pub(crate) exploiter: usize,
 }
 
 async fn exploit(Json(req): Json<ExploitRequest>) -> Result<Json<ExploitView>, ApiError> {
@@ -758,23 +1356,253 @@ async fn exploit(Json(req): Json<ExploitRequest>) -> Result<Json<ExploitView>, A
     Ok(Json(v))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MwLockRequest {
+    pub(crate) path: Vec<PathStep>,
+    pub(crate) mode: LockMode,
+    #[serde(default)]
+    pub(crate) label: String,
+    #[serde(default)]
+    pub(crate) lock_path: bool,
+    #[serde(default)]
+    pub(crate) lock_path_own: bool,
+}
+
+pub(crate) fn mw_lock_edit_label(mode: &LockMode, at: &str, frozen: usize) -> String {
+    let what = match mode {
+        LockMode::Freeze => "Lock as solved".to_string(),
+        LockMode::Range { .. } => "Lock frequencies".to_string(),
+        LockMode::Fit { .. } => "Lock frequencies (least EV loss)".to_string(),
+        LockMode::Hands { edits } => match edits.as_slice() {
+            [one] => format!("Lock {}", one.combo),
+            many => format!("Lock {} combos", many.len()),
+        },
+    };
+    let line = match frozen {
+        0 => String::new(),
+        1 => " (+1 earlier decision frozen)".to_string(),
+        n => format!(" (+{n} earlier decisions frozen)"),
+    };
+    format!("{what} · {at}{line}")
+}
+
+fn reject_if_running() -> Result<(), ApiError> {
+    if running() {
+        return Err((
+            StatusCode::CONFLICT,
+            "stop the solve before changing locks".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Must be called while holding `solver`: verifies the session generation has
+/// not been replaced AND no solve is running.
+fn reject_if_stale_or_running(sess_gen: u64) -> Result<(), ApiError> {
+    let st = lock_unpoisoned(&MW.status);
+    if st.session_gen != sess_gen {
+        return Err((
+            StatusCode::CONFLICT,
+            "the 3-way spot was replaced while editing locks".into(),
+        ));
+    }
+    if st.state == "running" {
+        return Err((
+            StatusCode::CONFLICT,
+            "stop the solve before changing locks".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// After a lock mutation on `s`, verify `sess_gen` is still live (returning
+/// `409 Conflict` if the spot was replaced while editing, e.g. during a slow
+/// Fit), clear stale pre-lock accuracy from `MW.status`, and update the live
+/// VRAM estimate in O(num_locks) using the cached zero-lock baseline.
+fn sync_status_after_lock_edit(
+    s: &MwSolver,
+    sess_gen: u64,
+    changed: bool,
+    moved_changed: bool,
+) -> Result<(), ApiError> {
+    let lock_bytes = lock_sigma_bytes(s);
+    let mut st = lock_unpoisoned(&MW.status);
+    if st.session_gen != sess_gen {
+        return Err((
+            StatusCode::CONFLICT,
+            "the 3-way spot was replaced while editing locks".into(),
+        ));
+    }
+    if !changed {
+        return Ok(());
+    }
+    st.locks_moved = s.locks_moved();
+    if moved_changed || s.locks_moved() {
+        st.history.clear();
+        st.exploit_pct = 0.0;
+        st.shown_pct = None;
+        st.gaps = [0.0; NP];
+        st.evs = [0.0; NP];
+    }
+    let base_vram = st.base_vram_bytes;
+    let base_min = st.base_gpu_min_bytes;
+    if let Some(tree) = st.tree.as_mut() {
+        if base_vram > 0 {
+            tree.vram_mb = (base_vram + lock_bytes) as f64 / 1e6;
+        }
+        if base_min > 0 {
+            tree.gpu_min_mb = (base_min + lock_bytes) as f64 / 1e6;
+        }
+    }
+    Ok(())
+}
+
+async fn lock_node(Json(req): Json<MwLockRequest>) -> Result<Json<serde_json::Value>, ApiError> {
+    reject_if_running()?;
+    let (solver, sess_gen) = session_solver_with_gen()?;
+    let (frozen, history) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let mut s = handler_lock(&solver);
+        reject_if_stale_or_running(sess_gen)?;
+        let before_moved = s.locks_moved();
+        let at = if req.label.is_empty() {
+            s.path_description(&req.path).map_err(bad_request)?
+        } else {
+            req.label.clone()
+        };
+        let frozen = s
+            .record_lock_edit(|s| {
+                let frozen = if req.lock_path_own {
+                    s.lock_node(&req.path, req.mode.clone(), at.clone())?;
+                    s.freeze_own_line(&req.path, &at)?
+                } else {
+                    s.lock_node_on_line(&req.path, req.mode.clone(), at.clone(), req.lock_path)?
+                };
+                Ok((frozen, mw_lock_edit_label(&req.mode, &at, frozen)))
+            })
+            .map_err(bad_request)?;
+        sync_status_after_lock_edit(&s, sess_gen, true, s.locks_moved() != before_moved)?;
+        Ok((frozen, s.lock_history()))
+    })
+    .await
+    .map_err(|e| bad_request(e.to_string()))??;
+    Ok(Json(
+        serde_json::json!({"ok": true, "frozen": frozen, "history": history}),
+    ))
+}
+
+async fn unlock_node(Json(req): Json<NodeRequest>) -> Result<Json<serde_json::Value>, ApiError> {
+    reject_if_running()?;
+    let (solver, sess_gen) = session_solver_with_gen()?;
+    let (removed, history) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let mut s = handler_lock(&solver);
+        reject_if_stale_or_running(sess_gen)?;
+        let before_moved = s.locks_moved();
+        let desc = s.path_description(&req.path).map_err(bad_request)?;
+        let label = format!("Unlock · {desc}");
+        let removed = s
+            .record_lock_edit(|s| Ok((s.unlock_node(&req.path)?, label)))
+            .map_err(bad_request)?;
+        sync_status_after_lock_edit(&s, sess_gen, removed, s.locks_moved() != before_moved)?;
+        Ok((removed, s.lock_history()))
+    })
+    .await
+    .map_err(|e| bad_request(e.to_string()))??;
+    Ok(Json(
+        serde_json::json!({"ok": true, "removed": removed, "history": history}),
+    ))
+}
+
+async fn list_locks() -> Result<Json<Vec<String>>, ApiError> {
+    let solver = session_solver()?;
+    let locks = tokio::task::spawn_blocking(move || handler_lock(&solver).list_locks())
+        .await
+        .map_err(|e| bad_request(e.to_string()))?;
+    Ok(Json(locks))
+}
+
+async fn list_locks_detail() -> Result<Json<LocksView>, ApiError> {
+    let solver = session_solver()?;
+    let view = tokio::task::spawn_blocking(move || handler_lock(&solver).locks_view())
+        .await
+        .map_err(|e| bad_request(e.to_string()))?;
+    Ok(Json(view))
+}
+
+async fn clear_locks() -> Result<Json<serde_json::Value>, ApiError> {
+    reject_if_running()?;
+    let (solver, sess_gen) = session_solver_with_gen()?;
+    let (removed, history) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let mut s = handler_lock(&solver);
+        reject_if_stale_or_running(sess_gen)?;
+        let before_moved = s.locks_moved();
+        let removed = s
+            .record_lock_edit(|s| Ok((s.clear_all_locks(), "Clear all locks".to_string())))
+            .map_err(bad_request)?;
+        sync_status_after_lock_edit(&s, sess_gen, removed > 0, s.locks_moved() != before_moved)?;
+        Ok((removed, s.lock_history()))
+    })
+    .await
+    .map_err(|e| bad_request(e.to_string()))??;
+    Ok(Json(
+        serde_json::json!({"ok": true, "removed": removed, "history": history}),
+    ))
+}
+
+async fn lock_history() -> Result<Json<LockHistoryView>, ApiError> {
+    let solver = session_solver()?;
+    let view = tokio::task::spawn_blocking(move || handler_lock(&solver).lock_history())
+        .await
+        .map_err(|e| bad_request(e.to_string()))?;
+    Ok(Json(view))
+}
+
+async fn lock_history_step(undo: bool) -> Result<Json<serde_json::Value>, ApiError> {
+    reject_if_running()?;
+    let (solver, sess_gen) = session_solver_with_gen()?;
+    let (label, history) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let mut s = handler_lock(&solver);
+        reject_if_stale_or_running(sess_gen)?;
+        let before_moved = s.locks_moved();
+        let res = if undo {
+            s.undo_lock_edit()
+        } else {
+            s.redo_lock_edit()
+        };
+        let label = res.map_err(bad_request)?;
+        sync_status_after_lock_edit(
+            &s,
+            sess_gen,
+            label.is_some(),
+            s.locks_moved() != before_moved,
+        )?;
+        Ok((label, s.lock_history()))
+    })
+    .await
+    .map_err(|e| bad_request(e.to_string()))??;
+    Ok(Json(
+        serde_json::json!({"ok": true, "label": label, "history": history}),
+    ))
+}
+
+async fn lock_undo() -> Result<Json<serde_json::Value>, ApiError> {
+    lock_history_step(true).await
+}
+
+async fn lock_redo() -> Result<Json<serde_json::Value>, ApiError> {
+    lock_history_step(false).await
+}
+
+/// The file of a save. Its name is made as with two players, which is also
+/// what the page goes by when it asks before a save is written over. Until
+/// 1.83.0 a letter outside a to z became a dash: a file from then is found by
+/// the name it has in the list.
 fn save_path(name: &str) -> Result<std::path::PathBuf, String> {
-    let clean: String = name
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let clean = clean.trim_matches('.').trim().to_string();
-    if clean.is_empty() {
+    let clean = crate::clean_save_name(name);
+    if clean.chars().all(|c| matches!(c, '.' | ' ')) {
         return Err("save name is empty".into());
     }
-    Ok(std::path::Path::new(SAVE_DIR).join(format!("{clean}.gtomw")))
+    crate::named_file(SAVE_DIR, &clean, "gtomw")
 }
 
 #[derive(Deserialize)]
@@ -784,25 +1612,57 @@ struct NameRequest {
 }
 
 async fn save(Json(req): Json<NameRequest>) -> Result<Json<serde_json::Value>, ApiError> {
-    let solver = session_solver()?;
+    if running() {
+        return Err((
+            StatusCode::CONFLICT,
+            "stop the solve before saving (mid-solve saves can checkpoint stale data)".into(),
+        ));
+    }
+    let (solver, sess_gen) = session_solver_with_gen()?;
     let path = save_path(&req.name).map_err(bad_request)?;
-    let exploit = {
-        let st = lock_unpoisoned(&MW.status);
-        (st.iteration > 0).then_some(st.exploit_pct)
-    };
     let out = path.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        std::fs::create_dir_all(SAVE_DIR).map_err(|e| e.to_string())?;
-        let mut s = handler_lock(&solver);
-        s.ensure_symmetric();
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        std::fs::create_dir_all(SAVE_DIR).map_err(|e| bad_request(e.to_string()))?;
+        let s = handler_lock(&solver);
+        let exploit = {
+            let st = lock_unpoisoned(&MW.status);
+            if st.session_gen != sess_gen {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "the 3-way spot was replaced before saving".into(),
+                ));
+            }
+            if st.state == "running" {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "stop the solve before saving (mid-solve saves can checkpoint stale data)"
+                        .into(),
+                ));
+            }
+            if s.locks_moved() {
+                None
+            } else {
+                st.history
+                    .last()
+                    .filter(|h| h.iteration == s.iteration)
+                    .map(|h| h.exploit_pct)
+            }
+        };
         let tmp = path.with_extension("tmp");
-        let f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        solver::multiway::save::save(&s, exploit, f)?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        let res = (|| -> Result<(), String> {
+            let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            solver::multiway::save::save_small(&s, exploit, &mut f)?;
+            f.sync_all().map_err(|e| e.to_string())?;
+            drop(f);
+            std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res.map_err(bad_request)
     })
     .await
-    .map_err(|e| bad_request(e.to_string()))?
-    .map_err(bad_request)?;
+    .map_err(|e| bad_request(e.to_string()))??;
     Ok(Json(
         serde_json::json!({"ok": true, "path": out.to_string_lossy()}),
     ))
@@ -813,39 +1673,46 @@ async fn load(
     Json(req): Json<NameRequest>,
 ) -> Result<Json<MwStatus>, ApiError> {
     let path = save_path(&req.name).map_err(bad_request)?;
-    // Vet the file before the loaded spot is dropped for it.
+    crate::still_there(&path, &req.name)?;
+    // Vet the file (header, algo, tree node limit, RAM cap, exact payload length)
+    // BEFORE dropping the loaded spot so a bad/truncated/oversized save cannot
+    // destroy unsaved work.
+    let cap = ram_cap_mb()
+        + arena_credit_mb()
+        + crate::old_arena_credit_mb(&app)
+        + crate::multiway4_api::arena_credit_mb();
     let probe = path.clone();
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
         let f = std::fs::File::open(&probe).map_err(|e| format!("{}: {e}", probe.display()))?;
-        solver::multiway::save::peek(f).map(|_| ())
+        let (hdr, spot) = solver::multiway::save::check(&f, Some(MAX_NODES))?;
+        if let Some(a) = &hdr.algo {
+            Algorithm::parse(a)?;
+        }
+        let arena_mb = spot.arena_bytes(Storage::Compressed) as f64 / 1e6;
+        let tree_mb = spot.tree.bytes() as f64 / 1e6;
+        // Account for both the parsed header lock buffers and the solver's map.
+        let lock_peak_mb = 2.0 * solver::multiway::save::lock_bytes(&hdr) as f64 / 1e6;
+        if arena_mb + tree_mb + lock_peak_mb > cap {
+            return Err(format!(
+                "this save needs {arena_mb:.0} MB of solver memory + {tree_mb:.0} MB of tree \
+                 + {lock_peak_mb:.0} MB of lock buffers, over the RAM cap of {cap:.0} MB"
+            ));
+        }
+        Ok(())
     })
     .await
     .map_err(|e| bad_request(e.to_string()))?
     .map_err(bad_request)?;
-    drop_all(&app).await?;
-    let (s, hdr, secs) = tokio::task::spawn_blocking(move || {
+    crate::replace_postflop(app, move |_, old| {
+        drop(old);
         let t0 = Instant::now();
         let f = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let (s, hdr) = solver::multiway::save::load(f, Storage::Compressed)?;
-        Ok::<_, String>((s, hdr, t0.elapsed().as_secs_f64()))
+        let (s, hdr) =
+            solver::multiway::save::load_with_limit(f, Storage::Compressed, Some(MAX_NODES))?;
+        let info = tree_info_for_solver(&s, t0.elapsed().as_secs_f64());
+        Ok(install(s, info, "done", None, hdr.exploit_pct_pot))
     })
     .await
-    .map_err(|e| bad_request(e.to_string()))?
-    .map_err(bad_request)?;
-    let info = tree_info(&s.spot, secs);
-    let iteration = s.iteration;
-    install(s, info, "done", None);
-    let mut st = lock_unpoisoned(&MW.status);
-    st.iteration = iteration;
-    st.exploit_pct = hdr.exploit_pct_pot.unwrap_or(0.0);
-    if let Some(e) = hdr.exploit_pct_pot {
-        st.history.push(MwHistoryPoint {
-            iteration,
-            exploit_pct: e,
-            elapsed_secs: 0.0,
-        });
-    }
-    Ok(Json(st.clone()))
 }
 
 #[derive(Serialize)]
@@ -856,7 +1723,15 @@ struct SaveEntry {
     exploit_pct: Option<f64>,
 }
 
+pub(crate) fn saved_names() -> Vec<String> {
+    saved_entries().into_iter().map(|s| s.name).collect()
+}
+
 async fn list_saves() -> Json<Vec<SaveEntry>> {
+    Json(saved_entries())
+}
+
+fn saved_entries() -> Vec<SaveEntry> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(SAVE_DIR) {
         for e in rd.flatten() {
@@ -867,22 +1742,377 @@ async fn list_saves() -> Json<Vec<SaveEntry>> {
             let Ok(f) = std::fs::File::open(&p) else {
                 continue;
             };
-            if let Ok(h) = solver::multiway::save::peek(f) {
+            if let Ok(h) = solver::multiway::save::peek_summary(f) {
                 out.push(SaveEntry {
                     name: p
                         .file_stem()
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned(),
-                    board: h.config.board,
+                    board: h.board().to_string(),
                     iteration: h.iteration,
-                    exploit_pct: h.exploit_pct_pot,
+                    exploit_pct: h.effective_exploit_pct(),
                 });
             }
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    Json(out)
+    out
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::*;
+
+    fn sample_request(seats: Option<[String; NP]>) -> MwSpotRequest {
+        MwSpotRequest {
+            board: "Ks9d4c".into(),
+            ranges: ["AA", "KK", "QQ"].map(String::from),
+            starting_pot: 30.0,
+            stacks: [45.0, 45.0, 45.0],
+            sizes: vec![SizeRow {
+                bet: "50".into(),
+                raise: "60".into(),
+            }],
+            rake_pct: 0.0,
+            rake_cap: 0.0,
+            max_raises: Some(3),
+            allin_threshold: Some(67.0),
+            add_allin: true,
+            icm: None,
+            side_gains: None,
+            seats,
+        }
+    }
+
+    #[test]
+    fn seat_sanitization_strips_markup_and_caps_length_on_build_and_load() {
+        let dirty = [
+            "<img src=x onerror=alert(1)>".to_string(),
+            "  \"CO\" & 'x' `y`  ".to_string(),
+            "a-very-long-seat-name".to_string(),
+        ];
+        let expected = [
+            "img src=x on".to_string(),
+            "CO  x y".to_string(),
+            "a-very-long-".to_string(),
+        ];
+
+        // Build path (`spot_config`)
+        let cfg = spot_config(&sample_request(Some(dirty.clone()))).unwrap();
+        assert_eq!(cfg.seats, Some(expected.clone()));
+
+        // Load path (`spot_request_from_config`, e.g. crafted `.gtomw` save)
+        let raw_cfg = MwSpotConfig {
+            board: "Ks9d4c".into(),
+            ranges: ["AA", "KK", "QQ"].map(String::from),
+            tree: MwTreeConfig::uniform(30.0, 45.0, &[], &[]),
+            seats: Some(dirty),
+        };
+        let loaded = spot_request_from_config(&raw_cfg);
+        assert_eq!(loaded.seats, Some(expected));
+        for seat in loaded.seats.as_ref().unwrap() {
+            assert!(seat.chars().count() <= 12);
+            assert!(!seat.contains(['<', '>', '&', '"', '\'', '`']));
+        }
+
+        // Trailing space exposed by the 12-char cap is trimmed too
+        assert_eq!(clean_seat_name("hello world !"), "hello world");
+        assert_eq!(clean_seat_name("<b>BTN</b>"), "bBTN/b");
+        assert_eq!(clean_seat_name("<>&\"'`"), "");
+        assert_eq!(clean_seat_name("UTG+1"), "UTG+1");
+        // Multi-byte UTF-8 caps cleanly by Unicode scalar values (12 chars)
+        assert_eq!(clean_seat_name("ИгрокПервыйДваТри"), "ИгрокПервыйД");
+        assert_eq!(
+            clean_seat_name("プレイヤー名前テスト一二三四"),
+            "プレイヤー名前テスト一二"
+        );
+
+        // Valid seats and omitted seats pass through unchanged
+        let clean = ["BB", "CO", "BTN"].map(String::from);
+        let ok_cfg = spot_config(&sample_request(Some(clean.clone()))).unwrap();
+        assert_eq!(ok_cfg.seats, Some(clean.clone()));
+        assert_eq!(spot_request_from_config(&ok_cfg).seats, Some(clean));
+
+        let none_cfg = spot_config(&sample_request(None)).unwrap();
+        assert_eq!(none_cfg.seats, None);
+        assert_eq!(spot_request_from_config(&none_cfg).seats, None);
+    }
+}
+
+#[cfg(test)]
+mod last_words_tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_solve_starts_nothing_it_cannot_end_in_time() {
+        let [stop, discard] = [(); 2].map(|_| AtomicBool::new(false));
+        let last_words = LastWords {
+            stop: &stop,
+            discard: &discard,
+            stopped: Default::default(),
+        };
+        let secs = Duration::from_secs;
+        let now = Instant::now();
+        assert!(!last_words.too_late(now, secs(3600)));
+
+        stop.store(true, Ordering::Relaxed);
+        assert!(!last_words.too_late(now, Duration::ZERO));
+        assert!(!last_words.too_late(now, secs(8)));
+        assert!(last_words.too_late(now, secs(12)));
+        // most of it was done when STOP came
+        let before = now.checked_sub(secs(8)).unwrap();
+        assert!(!last_words.too_late(before, secs(12)));
+
+        // the time runs from STOP on, however little the next step takes
+        *lock_unpoisoned(&last_words.stopped) = now.checked_sub(secs(11));
+        assert!(last_words.too_late(now, Duration::ZERO));
+
+        stop.store(false, Ordering::Relaxed);
+        discard.store(true, Ordering::Relaxed);
+        assert!(last_words.too_late(now, Duration::ZERO));
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+    use solver::{multiway::MwTreeConfig, tree::parse_sizes};
+
+    fn river(iterations: u32) -> MwSolver {
+        let spot = MwSpot::new(MwSpotConfig {
+            board: "Ks9d4c7h2s".into(),
+            ranges: ["AA,KQs,QJs", "KK-JJ,AKs", "QQ-88,AQs"].map(String::from),
+            tree: MwTreeConfig::uniform(30.0, 45.0, &parse_sizes("66").unwrap(), &[]),
+            seats: None,
+        })
+        .unwrap();
+        let mut s = MwSolver::new(Arc::new(spot), Storage::Compressed);
+        s.iteration = iterations;
+        s
+    }
+
+    /// A save is looked at before the solve that is open goes for it: one that
+    /// was cut off takes nobody's work along.
+    #[tokio::test]
+    async fn a_save_that_was_cut_off_leaves_the_open_solve_alone() {
+        let _guard = MW_TEST_LOCK.lock().await;
+        let open = river(7);
+        let info = tree_info(&open.spot, 0.0);
+        install(open, info, "done", None, None);
+        let iteration = || {
+            let session = lock_unpoisoned(&MW.session);
+            let solver = session.as_ref().map(|s| s.solver.clone());
+            solver.map(|s| lock_unpoisoned(&s).iteration)
+        };
+        let mut full = Vec::new();
+        solver::multiway::save::save(&river(9), None, &mut full).unwrap();
+        let name = format!("unit cut {}", std::process::id());
+        let path = save_path(&name).unwrap();
+        std::fs::create_dir_all(SAVE_DIR).unwrap();
+        let mut seen = Vec::new();
+        for left in [full.len() - 1, full.len() / 2, full.len()] {
+            std::fs::write(&path, &full[..left]).unwrap();
+            let request = Json(NameRequest { name: name.clone() });
+            let opened = load(State(Arc::new(AppState::default())), request).await;
+            seen.push((opened.is_ok(), iteration()));
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(seen, [(false, Some(7)), (false, Some(7)), (true, Some(9))]);
+        drop_session();
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn tiny_river_request() -> MwSpotRequest {
+        MwSpotRequest {
+            board: "Ks9d4c7h2s".into(),
+            ranges: ["AA,KK".into(), "QQ,JJ".into(), "TT,99".into()],
+            starting_pot: 30.0,
+            stacks: [60.0; NP],
+            sizes: vec![
+                SizeRow {
+                    bet: "50".into(),
+                    raise: String::new(),
+                },
+                SizeRow {
+                    bet: "50".into(),
+                    raise: String::new(),
+                },
+                SizeRow {
+                    bet: "50".into(),
+                    raise: String::new(),
+                },
+            ],
+            rake_pct: 0.0,
+            rake_cap: 0.0,
+            max_raises: Some(1),
+            allin_threshold: Some(85.0),
+            add_allin: false,
+            icm: None,
+            side_gains: None,
+            seats: None,
+        }
+    }
+
+    #[test]
+    fn save_path_rejects_windows_reserved_and_overlong_names() {
+        for bad in [
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "COM1",
+            "COM9",
+            "LPT1",
+            "LPT9",
+            "CON.test",
+            "NUL.gtomw",
+            "...",
+        ] {
+            assert!(save_path(bad).is_err(), "{bad}");
+        }
+        assert!(save_path(&"x".repeat(crate::MAX_SAVE_NAME_CHARS + 1)).is_err());
+        assert!(save_path(&"x".repeat(crate::MAX_SAVE_NAME_CHARS)).is_ok());
+        assert!(save_path("COM0").is_ok());
+        assert!(save_path("v1.2 spot").is_ok());
+    }
+
+    #[tokio::test]
+    async fn save_409_unmeasured_exploit_none_corrupt_load_preserves_session_and_stand_down() {
+        let _guard = MW_TEST_LOCK.lock().await;
+        let app = Arc::new(AppState::default());
+        let pid = std::process::id();
+        let save_name = format!("pr7_mw_ok_{pid}");
+        let trunc_name = format!("pr7_mw_trunc_{pid}");
+        let trail_name = format!("pr7_mw_trail_{pid}");
+        let cleanup = [
+            save_path(&save_name).unwrap(),
+            save_path(&trunc_name).unwrap(),
+            save_path(&trail_name).unwrap(),
+        ];
+
+        let _ = build(State(app.clone()), Json(tiny_river_request()))
+            .await
+            .unwrap();
+
+        // 1) save() returns 409 Conflict while running.
+        lock_unpoisoned(&MW.status).state = "running".into();
+        let err = save(Json(NameRequest {
+            name: save_name.clone(),
+        }))
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        lock_unpoisoned(&MW.status).state = "stopped".into();
+
+        // 2) solve() rejects an invalid engine BEFORE mutating solver.algo.
+        let err = solve(
+            State(app.clone()),
+            Json(SolveRequest {
+                max_seconds: Default::default(),
+                max_iterations: 1,
+                target_exploit_pct: 100.0,
+                check_every: None,
+                engine: Some("bogus".into()),
+                algorithm: Some("cfr+".into()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            lock_unpoisoned(&session_solver().unwrap()).algo,
+            Algorithm::Dcfr
+        );
+
+        // 3) save() writes exploit_pct_pot: None when iteration has no matching history point.
+        {
+            let s = session_solver().unwrap();
+            lock_unpoisoned(&s).iteration = 5;
+            let mut st = lock_unpoisoned(&MW.status);
+            st.iteration = 5;
+            st.exploit_pct = 0.0;
+            st.history.clear();
+        }
+        let _ = save(Json(NameRequest {
+            name: save_name.clone(),
+        }))
+        .await
+        .unwrap();
+        let hdr = solver::multiway::save::peek(std::fs::File::open(&cleanup[0]).unwrap()).unwrap();
+        assert_eq!(hdr.iteration, 5);
+        assert_eq!(hdr.exploit_pct_pot, None);
+
+        // 4) Truncated and trailing-bytes .gtomw loads fail 400 and preserve the live session.
+        let good_bytes = std::fs::read(&cleanup[0]).unwrap();
+        std::fs::write(&cleanup[1], &good_bytes[..good_bytes.len() - 4]).unwrap();
+        let mut trail_bytes = good_bytes.clone();
+        trail_bytes.push(0x42);
+        std::fs::write(&cleanup[2], &trail_bytes).unwrap();
+
+        for bad_name in [&trunc_name, &trail_name] {
+            let err = load(
+                State(app.clone()),
+                Json(NameRequest {
+                    name: bad_name.clone(),
+                }),
+            )
+            .await
+            .err()
+            .expect("corrupt save should fail");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "{bad_name}");
+            assert!(
+                lock_unpoisoned(&MW.session).is_some(),
+                "live session was dropped on bad load {bad_name}"
+            );
+            assert_eq!(lock_unpoisoned(&MW.status).iteration, 5);
+        }
+
+        // 5) multiway_api::solve stands down ShareState without AB-BA deadlock.
+        app.share.set_test_on_solver(true);
+        let app2 = app.clone();
+        let pool = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(5) {
+                if running() && app2.share.is_test_stopped() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app2.share.set_test_on_solver(false);
+        });
+        let t0 = Instant::now();
+        let _ = solve(
+            State(app.clone()),
+            Json(SolveRequest {
+                max_seconds: Default::default(),
+                max_iterations: 1,
+                target_exploit_pct: 100.0,
+                check_every: None,
+                engine: Some("cpu".into()),
+                algorithm: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "multiway solve deadlocked on stand_down: {:?}",
+            t0.elapsed()
+        );
+        assert!(!app.share.is_test_on_solver());
+        pool.join().unwrap();
+
+        drop_session();
+        for p in &cleanup {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "gpu"))]
@@ -906,10 +2136,7 @@ mod first_pass_tests {
         }
     }
 
-    /// A small flop, solved until the first pass has gone a few rounds and is
-    /// then stopped (`discard`: because another spot takes its place).
-    fn stopped_early(discard: bool) -> (MwSolver, MwStatus) {
-        let _every = EveryFlop::new();
+    fn small_flop() -> MwSolver {
         let bets = parse_sizes("66").unwrap();
         let spot = MwSpot::new(MwSpotConfig {
             board: "Ks9d4c".into(),
@@ -918,22 +2145,34 @@ mod first_pass_tests {
             seats: None,
         })
         .unwrap();
-        let solver = MwSolver::new(Arc::new(spot), Storage::Compressed);
-        assert!(Plan::of_three(&solver, 0.1).is_some());
-        let solver = Arc::new(Mutex::new(solver));
-        let status = Arc::new(Mutex::new(MwStatus::default()));
-        let [stop, thrown_away] = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
-        let req = SolveRequest {
+        MwSolver::new(Arc::new(spot), Storage::Compressed)
+    }
+
+    fn request() -> SolveRequest {
+        SolveRequest {
+            max_seconds: Default::default(),
             max_iterations: 1000,
             target_exploit_pct: 0.1,
             check_every: None,
             engine: None,
             algorithm: None,
-        };
+        }
+    }
+
+    /// A small flop, solved until the first pass has gone a few rounds and is
+    /// then stopped (`discard`: because another spot takes its place).
+    fn stopped_early(discard: bool) -> (MwSolver, MwStatus) {
+        let _every = EveryFlop::new();
+        let solver = small_flop();
+        assert!(Plan::of_three(&solver, 0.1).is_some());
+        let solver = Arc::new(Mutex::new(solver));
+        let status = Arc::new(Mutex::new(MwStatus::default()));
+        let [stop, thrown_away] = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+        let req = request();
         let solve = {
             let (solver, stop) = (solver.clone(), stop.clone());
             let (status, thrown_away) = (status.clone(), thrown_away.clone());
-            std::thread::spawn(move || run(solver, stop, thrown_away, status, req, "gpu".into()))
+            std::thread::spawn(move || run(solver, stop, thrown_away, status, 0, req, "gpu".into()))
         };
         while lock_unpoisoned(&status).iteration == 0 && !solve.is_finished() {
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -959,9 +2198,667 @@ mod first_pass_tests {
         assert!((shown - real).abs() < 0.05, "{shown} shown, really {real}");
     }
 
+    /// The card has room for the first pass and not for the real game: the
+    /// processor goes on from what was learned, not from nothing.
+    #[test]
+    fn the_processor_goes_on_from_the_first_pass() {
+        let _every = EveryFlop::new();
+        let mut room_gb = 1.0;
+        let end = loop {
+            std::env::set_var("SOLVER_GPU_MEM_GB", format!("{room_gb}"));
+            let solver = Arc::new(Mutex::new(small_flop()));
+            let status = Arc::new(Mutex::new(MwStatus::default()));
+            let [stop, discard] = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+            let req = SolveRequest {
+                max_iterations: 1,
+                ..request()
+            };
+            let end = run(
+                solver.clone(),
+                stop,
+                discard,
+                status.clone(),
+                0,
+                req,
+                "auto".into(),
+            );
+            assert_eq!(end, Ok("done"));
+            let st = lock_unpoisoned(&status).clone();
+            if !st.gpu {
+                let rounds = lock_unpoisoned(&solver).iteration;
+                break (rounds, st.iteration, st.gpu_note);
+            }
+            room_gb *= 0.93;
+        };
+        std::env::remove_var("SOLVER_GPU_MEM_GB");
+        assert_eq!(
+            (end.0, end.1),
+            (WARM_CLOCK + 1, WARM_CLOCK + 1),
+            "{}",
+            end.2
+        );
+        assert!(end.2.contains("the GPU could not take it"), "{}", end.2);
+    }
+
     #[test]
     fn a_new_spot_ends_the_first_pass_at_once() {
         let (solver, st) = stopped_early(true);
         assert!(st.history.is_empty() && solver.iteration <= WARM_CLOCK);
+    }
+}
+
+#[cfg(all(test, feature = "gpu"))]
+mod stop_after_a_copy_tests {
+    use super::*;
+    use solver::{multiway::MwTreeConfig, tree::parse_sizes};
+
+    /// STOP comes right after a round was copied for Browse. Where a round
+    /// takes a second and more, every one is.
+    #[test]
+    fn stop_right_after_a_copy_still_measures_the_accuracy() {
+        let bets = parse_sizes("66").unwrap();
+        let spot = MwSpot::new(MwSpotConfig {
+            board: "Ks9d4c7h2s".into(),
+            ranges: ["AA,KQs,QJs,99,44", "KK-JJ,AKs,JTs,77", "QQ-88,AQs,T9s,KQo"].map(String::from),
+            tree: MwTreeConfig::uniform(30.0, 45.0, &bets, &[]),
+            seats: None,
+        })
+        .unwrap();
+        let solver = MwSolver::new(Arc::new(spot), Storage::Compressed);
+        let solver = Arc::new(Mutex::new(solver));
+        let status = Arc::new(Mutex::new(MwStatus::default()));
+        let [stop, discard] = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+        let req = SolveRequest {
+            max_seconds: Default::default(),
+            max_iterations: 100_000_000,
+            target_exploit_pct: 0.0,
+            check_every: Some(100_000_000), // none before STOP
+            engine: None,
+            algorithm: None,
+        };
+        let solve = {
+            let (solver, stop, status) = (solver.clone(), stop.clone(), status.clone());
+            std::thread::spawn(move || run(solver, stop, discard, status, 0, req, "gpu".into()))
+        };
+        let pause = || std::thread::sleep(Duration::from_millis(5));
+        let rounds = || lock_unpoisoned(&status).iteration;
+        while rounds() == 0 && !solve.is_finished() {
+            pause();
+        }
+        // The copy waits for whoever browses. Once the solve stands still
+        // there, STOP is pressed before it can go on.
+        let browsing = lock_unpoisoned(&solver);
+        let mut last = (rounds(), Instant::now());
+        while last.1.elapsed() < Duration::from_secs(3) {
+            pause();
+            if rounds() != last.0 {
+                last = (rounds(), Instant::now());
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        drop(browsing);
+        assert_eq!(solve.join().unwrap(), Ok("stopped"));
+
+        let (solver, st) = (lock_unpoisoned(&solver), lock_unpoisoned(&status));
+        assert!(solver.iteration > 0);
+        let shown = st.history.last().map(|h| h.iteration);
+        assert_eq!(shown, Some(solver.iteration), "the round it is from");
+        let real = solver.progress(0.0).exploit_pct_pot;
+        let shown = st.exploit_pct;
+        assert!((shown - real).abs() < 0.05, "{shown} shown, really {real}");
+    }
+}
+
+#[cfg(test)]
+mod lock_api_tests {
+    use super::*;
+    use solver::query::HandEdit;
+
+    #[tokio::test]
+    async fn mw_lock_endpoints_lifecycle_conflict_and_solve_preserve_metadata() {
+        let _guard = MW_TEST_LOCK.lock().await;
+        drop_session();
+        let app = Arc::new(AppState::default());
+
+        // Build a fast 3-way river spot (no suit symmetry on Ks9d4c7h2s).
+        let req: MwSpotRequest = serde_json::from_value(serde_json::json!({
+            "board": "Ks9d4c7h2s",
+            "ranges": ["AA,KK,QQ", "JJ,TT,99", "AKs,AQs,KQs"],
+            "starting_pot": 30.0,
+            "stacks": [45.0, 45.0, 45.0],
+            "sizes": [
+                {"bet": "50", "raise": "a"},
+                {"bet": "50", "raise": "a"},
+                {"bet": "50", "raise": "a"}
+            ],
+            "seats": ["BB", "CO", "BTN"]
+        }))
+        .unwrap();
+        let _ = build(State(app.clone()), Json(req.clone())).await.unwrap();
+
+        // Lock root (P0 = BB) to 100% check via Range, and P2 (BTN) after Check > Check via Hands + lock_path_own.
+        let Json(res) = lock_node(Json(MwLockRequest {
+            path: vec![],
+            mode: LockMode::Range {
+                freqs: vec![1.0, 0.0],
+            },
+            label: "BB root check".into(),
+            lock_path: false,
+            lock_path_own: false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(res["history"]["locked_nodes"], 1);
+
+        let Json(res) = lock_node(Json(MwLockRequest {
+            path: vec![PathStep::Action { index: 0 }, PathStep::Action { index: 0 }],
+            mode: LockMode::Hands {
+                edits: vec![HandEdit {
+                    combo: "AsQs".into(),
+                    freqs: vec![0.0, 1.0],
+                }],
+            },
+            label: "BTN AsQs bet".into(),
+            lock_path: false,
+            lock_path_own: true,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(res["history"]["locked_nodes"], 2);
+        assert_eq!(res["history"]["undo"].as_array().unwrap().len(), 2);
+
+        // Verify GET /api/mw/locks, /locks/list, /locks/history, /node.
+        let Json(labels) = list_locks().await.unwrap();
+        assert_eq!(labels.len(), 2);
+
+        let Json(list) = list_locks_detail().await.unwrap();
+        assert_eq!(list.locks.len(), 2);
+        assert_eq!(list.locks[1].player, 2);
+
+        let Json(nv) = node(Json(NodeRequest { path: vec![] })).await.unwrap();
+        assert!(nv.locked);
+
+        // Undo & Redo roundtrip.
+        let Json(u) = lock_undo().await.unwrap();
+        assert_eq!(u["history"]["locked_nodes"], 1);
+        assert_eq!(u["history"]["redo"].as_array().unwrap().len(), 1);
+
+        let Json(r) = lock_redo().await.unwrap();
+        assert_eq!(r["history"]["locked_nodes"], 2);
+
+        // Simulate running state: mutating lock endpoints must return 409 Conflict,
+        // while read-only lock queries still succeed.
+        lock_unpoisoned(&MW.status).state = "running".into();
+        assert_eq!(
+            lock_node(Json(MwLockRequest {
+                path: vec![],
+                mode: LockMode::Freeze,
+                label: String::new(),
+                lock_path: false,
+                lock_path_own: false,
+            }))
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            unlock_node(Json(NodeRequest { path: vec![] }))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(clear_locks().await.unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(lock_undo().await.unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(lock_redo().await.unwrap_err().0, StatusCode::CONFLICT);
+        assert!(list_locks_detail().await.is_ok());
+        lock_unpoisoned(&MW.status).state = "ready".into();
+
+        // Solve on GPU when compiled with gpu feature (else CPU) and verify
+        // lock_labels and lock_history survive intact across GPU/CPU solve syncs.
+        #[cfg(feature = "gpu")]
+        let engine = if crate::gpu_enabled() { "auto" } else { "cpu" };
+        #[cfg(not(feature = "gpu"))]
+        let engine = "cpu";
+        let _ = solve(
+            State(app.clone()),
+            Json(SolveRequest {
+                max_seconds: Default::default(),
+                max_iterations: 40,
+                target_exploit_pct: 0.0,
+                check_every: Some(20),
+                engine: Some(engine.into()),
+                algorithm: None,
+            }),
+        )
+        .await
+        .unwrap();
+        for _ in 0..400 {
+            let Json(s) = status().await;
+            if s.state != "running" {
+                assert_eq!(s.state, "done", "solve failed: {}", s.error);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        // Labels & Undo stack MUST survive GPU adopt_from_gpu syncs!
+        let Json(hist) = lock_history().await.unwrap();
+        assert_eq!(hist.locked_nodes, 2);
+        assert_eq!(hist.undo.len(), 2);
+        let Json(labels) = list_locks().await.unwrap();
+        assert_eq!(labels.len(), 2);
+
+        // Change a lock after > WARM_CLOCK iterations: stale pre-lock accuracy
+        // must be cleared immediately, and saving before re-solve must NOT save
+        // the old exploitability.
+        let _ = lock_node(Json(MwLockRequest {
+            path: vec![],
+            mode: LockMode::Range {
+                freqs: vec![0.0, 1.0],
+            },
+            label: "BB root bet".into(),
+            lock_path: false,
+            lock_path_own: false,
+        }))
+        .await
+        .unwrap();
+        let Json(stale_st) = status().await;
+        assert!(stale_st.locks_moved);
+        assert!(stale_st.history.is_empty());
+        assert_eq!(stale_st.exploit_pct, 0.0);
+        let pre_resolve_save = format!("mw_lock_stale_{}", std::process::id());
+        let _ = save(Json(NameRequest {
+            name: pre_resolve_save.clone(),
+        }))
+        .await
+        .unwrap();
+        let pre_path = save_path(&pre_resolve_save).unwrap();
+        let pre_hdr =
+            solver::multiway::save::peek(std::fs::File::open(&pre_path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&pre_path);
+        assert!(
+            pre_hdr.exploit_pct_pot.is_none(),
+            "must not save stale pre-lock exploitability"
+        );
+        assert_eq!(pre_hdr.locks_moved, Some(true));
+
+        // max_iterations == 0 after a lock change must NOT rewind iteration to WARM_CLOCK.
+        let _ = solve(
+            State(app.clone()),
+            Json(SolveRequest {
+                max_seconds: Default::default(),
+                max_iterations: 0,
+                target_exploit_pct: 0.0,
+                check_every: Some(25),
+                engine: Some(engine.into()),
+                algorithm: None,
+            }),
+        )
+        .await
+        .unwrap();
+        for _ in 0..400 {
+            let Json(s) = status().await;
+            if s.state != "running" {
+                assert_eq!(s.state, "done");
+                assert_eq!(s.iteration, 40, "0-iter check must not rewind iteration");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Now re-solve with positive budget: restarts at WARM_CLOCK (20) + 25 = 45,
+        // and increments `solves` so Browse clears its stale-solve banner.
+        let solves_before = status().await.0.solves;
+        let _ = solve(
+            State(app.clone()),
+            Json(SolveRequest {
+                max_seconds: Default::default(),
+                max_iterations: 25,
+                target_exploit_pct: 0.0,
+                check_every: Some(25),
+                engine: Some(engine.into()),
+                algorithm: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let mut final_st = MwStatus::default();
+        for _ in 0..400 {
+            let Json(s) = status().await;
+            if s.state != "running" {
+                final_st = s;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            final_st.state, "done",
+            "re-solve failed: {}",
+            final_st.error
+        );
+        assert_eq!(final_st.iteration, solver::warm::WARM_CLOCK + 25);
+        assert_eq!(final_st.solves, solves_before + 1);
+        assert!(!final_st.locks_moved);
+
+        // Stale session generation rejected with 409 Conflict (both before and
+        // after lock edit).
+        let cur_gen = lock_unpoisoned(&MW.status).session_gen;
+        assert_eq!(
+            reject_if_stale_or_running(cur_gen.wrapping_sub(1))
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+        {
+            let solver_arc = session_solver().unwrap();
+            let s = lock_unpoisoned(&solver_arc);
+            assert_eq!(
+                sync_status_after_lock_edit(&s, cur_gen.wrapping_sub(1), true, true)
+                    .unwrap_err()
+                    .0,
+                StatusCode::CONFLICT
+            );
+        }
+
+        // R2-05: At iteration <= WARM_CLOCK, solve(max_iterations=0) must NOT
+        // clear locks_moved.
+        let mut req_short = req.clone();
+        req_short.board = "Ks9d4c7h2s".into();
+        let _ = build(State(app.clone()), Json(req_short.clone()))
+            .await
+            .unwrap();
+        let _ = solve(
+            State(app.clone()),
+            Json(SolveRequest {
+                max_seconds: Default::default(),
+                max_iterations: 5,
+                target_exploit_pct: 0.0,
+                check_every: Some(5),
+                engine: Some("cpu".into()),
+                algorithm: None,
+            }),
+        )
+        .await
+        .unwrap();
+        for _ in 0..200 {
+            if status().await.0.state != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = lock_node(Json(MwLockRequest {
+            path: vec![],
+            mode: LockMode::Range {
+                freqs: vec![0.4, 0.6],
+            },
+            label: "early-lock".into(),
+            lock_path: false,
+            lock_path_own: false,
+        }))
+        .await
+        .unwrap();
+        assert!(status().await.0.locks_moved);
+        let _ = solve(
+            State(app.clone()),
+            Json(SolveRequest {
+                max_seconds: Default::default(),
+                max_iterations: 0,
+                target_exploit_pct: 0.0,
+                check_every: Some(5),
+                engine: Some("cpu".into()),
+                algorithm: None,
+            }),
+        )
+        .await
+        .unwrap();
+        for _ in 0..200 {
+            if status().await.0.state != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            status().await.0.locks_moved,
+            "0-iter solve at iter <= WARM_CLOCK must keep locks_moved=true"
+        );
+        assert!(lock_unpoisoned(&session_solver().unwrap()).locks_moved());
+
+        // R2-02: Real concurrent race: hold old solver mutex (as SAVE does),
+        // call solve(), replace session via install() (as BUILD does), release
+        // old solver mutex -> solve() MUST return 409 and NOT start on spot B.
+        let old_solver = session_solver().unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _g = lock_unpoisoned(&old_solver);
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        let app_race = app.clone();
+        let solve_fut = tokio::spawn(async move {
+            solve(
+                State(app_race),
+                Json(SolveRequest {
+                    max_seconds: Default::default(),
+                    max_iterations: 10,
+                    target_exploit_pct: 0.0,
+                    check_every: Some(10),
+                    engine: Some("cpu".into()),
+                    algorithm: Some("pcfr+".into()),
+                }),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Replace session with a fresh spot B while solve() is blocked waiting on A.
+        let cfg_b = spot_config(&req_short).unwrap();
+        let sp_b = Arc::new(MwSpot::new(cfg_b).unwrap());
+        let info_b = tree_info(&sp_b, 0.0);
+        let solver_b = MwSolver::new(sp_b, Storage::Compressed);
+        install(solver_b, info_b, "ready", Some(req_short), None);
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        let race_res = solve_fut.await.unwrap();
+        assert_eq!(
+            race_res.unwrap_err().0,
+            StatusCode::CONFLICT,
+            "solve blocked on replaced session A must return 409, not solve B"
+        );
+        let st_b = status().await.0;
+        assert_eq!(st_b.state, "ready");
+        assert_eq!(st_b.solves, 0);
+        assert_eq!(
+            lock_unpoisoned(&session_solver().unwrap()).algo,
+            Algorithm::Dcfr
+        );
+
+        // Restore original locked session for Save + Load + Unlock + Clear checks.
+        let _ = build(State(app.clone()), Json(req.clone())).await.unwrap();
+        let _ = lock_node(Json(MwLockRequest {
+            path: vec![],
+            mode: LockMode::Range {
+                freqs: vec![0.5, 0.5],
+            },
+            label: "root-50-50".into(),
+            lock_path: false,
+            lock_path_own: false,
+        }))
+        .await
+        .unwrap();
+        let _ = lock_node(Json(MwLockRequest {
+            path: vec![PathStep::Action { index: 0 }, PathStep::Action { index: 0 }],
+            mode: LockMode::Range {
+                freqs: vec![0.2, 0.8],
+            },
+            label: "btn-20-80".into(),
+            lock_path: false,
+            lock_path_own: false,
+        }))
+        .await
+        .unwrap();
+        let _ = solve(
+            State(app.clone()),
+            Json(SolveRequest {
+                max_seconds: Default::default(),
+                max_iterations: 25,
+                target_exploit_pct: 0.0,
+                check_every: Some(25),
+                engine: Some("cpu".into()),
+                algorithm: None,
+            }),
+        )
+        .await
+        .unwrap();
+        for _ in 0..200 {
+            if status().await.0.state != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Save + Load roundtrip preserves locks and labels cleanly.
+        let save_name = format!("mw_lock_test_{}", std::process::id());
+        let _ = save(Json(NameRequest {
+            name: save_name.clone(),
+        }))
+        .await
+        .unwrap();
+        let path = save_path(&save_name).unwrap();
+        let loaded_st = load(
+            State(app.clone()),
+            Json(NameRequest {
+                name: save_name.clone(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded_st.iteration, 25);
+        // SOLVE once more goes on from that answer: until something newer is
+        // measured (here at STOP) the status says how good that one is
+        assert!(loaded_st.exploit_pct > 0.0);
+        assert_eq!(loaded_st.shown_pct, Some(loaded_st.exploit_pct));
+        let _ = solve(
+            State(app.clone()),
+            Json(SolveRequest {
+                max_seconds: Default::default(),
+                max_iterations: 100_000,
+                target_exploit_pct: 0.0,
+                check_every: Some(100_000),
+                engine: Some("cpu".into()),
+                algorithm: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status().await.0.shown_pct, loaded_st.shown_pct);
+        let _ = stop().await;
+        let Json(loaded_labels) = list_locks().await.unwrap();
+        assert_eq!(loaded_labels.len(), 2);
+
+        // Unlock & Clear all locks.
+        let Json(u) = unlock_node(Json(NodeRequest { path: vec![] }))
+            .await
+            .unwrap();
+        assert_eq!(u["removed"], true);
+        assert_eq!(u["history"]["locked_nodes"], 1);
+
+        let Json(c) = clear_locks().await.unwrap();
+        assert_eq!(c["removed"], 1);
+        assert_eq!(c["history"]["locked_nodes"], 0);
+
+        drop_session();
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use solver::{query::LockMode, tree::parse_sizes};
+
+    /// A turn solved on the processor, then once more, with locks set in
+    /// between or not and with somebody looking at the second solve or not:
+    /// the status and three decisions at the end, and how often it was looked at.
+    fn solved(look: bool, lock: bool) -> (MwStatus, Vec<String>, usize) {
+        let bets = parse_sizes("66").unwrap();
+        let spot = MwSpot::new(MwSpotConfig {
+            // spades and diamonds are alike here: a look fills the twin branches
+            board: "Kh9h5h2c".into(),
+            ranges: ["AA,KQs,QJs,99", "KK,QQ,AKs,JTs", "JJ-99,AQs,T9s"].map(String::from),
+            tree: MwTreeConfig::uniform(30.0, 45.0, &bets, &bets),
+            seats: None,
+        })
+        .unwrap();
+        let solver = Arc::new(Mutex::new(MwSolver::new(
+            Arc::new(spot),
+            Storage::Compressed,
+        )));
+        let status = Arc::new(Mutex::new(MwStatus::default()));
+        let solve = || {
+            let [stop, discard] = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+            let (solver, status) = (solver.clone(), status.clone());
+            let req = SolveRequest {
+                max_seconds: Default::default(),
+                max_iterations: 24, // (a lock restarts a solve of more than 20)
+                target_exploit_pct: 0.0,
+                check_every: None,
+                engine: None,
+                algorithm: None,
+            };
+            std::thread::spawn(move || run(solver, stop, discard, status, 0, req, "cpu".into()))
+        };
+        assert_eq!(solve().join().unwrap(), Ok("done"));
+
+        let river = |card: &str| {
+            let mut path = vec![PathStep::Action { index: 0 }; NP];
+            path.push(PathStep::Card { card: card.into() });
+            path
+        };
+        let paths = [vec![], river("3s"), river("3d")];
+        if lock {
+            let mut s = lock_unpoisoned(&solver);
+            for path in &paths[..2] {
+                let freqs = vec![0.25, 0.75];
+                s.lock_node(path, LockMode::Range { freqs }, "x".into())
+                    .unwrap();
+            }
+        }
+        let view = || {
+            let mut s = handler_lock(&solver);
+            s.ensure_symmetric();
+            let read = |path: &Vec<PathStep>| node_view(&s, path).unwrap();
+            (paths.iter().map(read))
+                .map(|view| serde_json::to_string(&view).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let again = solve();
+        let mut looks = 0;
+        while !again.is_finished() {
+            if look {
+                view();
+                looks += 1;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(again.join().unwrap(), Ok("done"));
+        let st = lock_unpoisoned(&status).clone();
+        (st, view(), looks)
+    }
+
+    #[test]
+    fn looking_at_a_running_solve_changes_nothing_in_it() {
+        for lock in [false, true] {
+            let (alone, untouched, _) = solved(false, lock);
+            let (watched, nodes, looks) = solved(true, lock);
+            assert!(looks > 1);
+            assert_eq!(nodes[0].contains(r#""locked":true"#), lock);
+            assert_eq!(watched.iteration, alone.iteration);
+            assert_eq!(watched.exploit_pct, alone.exploit_pct);
+            assert!(nodes == untouched, "the same solve to the last digit");
+            assert_eq!(watched.shown_pct, Some(watched.exploit_pct));
+        }
     }
 }

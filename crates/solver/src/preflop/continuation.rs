@@ -30,8 +30,8 @@ pub struct ContinuationEstimate {
 impl PreflopSolver {
     /// Read-only one-action deviations. By default, use the saved average
     /// strategy at every later decision. Values are in original bb relative
-    /// to folding here, conditioned on opponents reaching this node. This
-    /// uses the existing model, without a physical card-removal correction.
+    /// to folding here, conditioned on opponents reaching this node (using
+    /// blocker-adjusted chances when `card_removal` is enabled).
     /// `best_response` optimizes only the acting player's later decisions;
     /// opponents keep their saved policies. Useful for unused branches where
     /// the hero's average continuation may be poorly accumulated.
@@ -58,12 +58,18 @@ impl PreflopSolver {
                 *v /= mass;
             }
         }
-        let mass: f64 = reaches
-            .iter()
-            .enumerate()
-            .filter(|(q, _)| *q != p)
-            .map(|(_, r)| r.iter().sum::<f32>() as f64)
-            .product();
+        let mut mass = [1f64; NUM_CLASSES];
+        if self.cfg.card_removal {
+            super::removal::reach_chances(p, &reaches, &mut mass);
+        } else {
+            let plain: f64 = reaches
+                .iter()
+                .enumerate()
+                .filter(|(q, _)| *q != p)
+                .map(|(_, r)| r.iter().sum::<f32>() as f64)
+                .product();
+            mass = [plain; NUM_CLASSES];
+        }
         let mut result = Vec::new();
         for a in 0..nd.actions.len() {
             let values = self.traverse(
@@ -79,7 +85,14 @@ impl PreflopSolver {
             result.push(
                 values
                     .into_iter()
-                    .map(|v| v as f64 / mass + nd.invested[p])
+                    .enumerate()
+                    .map(|(h, v)| {
+                        if mass[h] > 1e-12 {
+                            v as f64 / mass[h] + nd.invested[p]
+                        } else {
+                            0.0
+                        }
+                    })
                     .collect(),
             );
         }
@@ -130,28 +143,52 @@ impl PreflopSolver {
         } else {
             "static"
         };
-        let mut players = Vec::with_capacity(2);
-        for p in live {
+        // What the hand is worth to seat p from here, over the hands it holds.
+        let value_of = |p: usize| -> Option<f64> {
             let mut values = [0.0; NUM_CLASSES];
             self.terminal_value(node, p, &normalized, &mut values);
-            let probability: f64 = normalized
-                .iter()
-                .enumerate()
-                .filter(|(q, _)| *q != p)
-                .map(|(_, r)| r.iter().sum::<f32>() as f64)
-                .product();
+            let mut prob = [1.0; NUM_CLASSES];
+            if self.cfg.card_removal {
+                super::removal::reach_chances(p, &normalized, &mut prob);
+            } else {
+                let plain: f64 = normalized
+                    .iter()
+                    .enumerate()
+                    .filter(|(q, _)| *q != p)
+                    .map(|(_, r)| r.iter().sum::<f32>() as f64)
+                    .product();
+                prob = [plain; NUM_CLASSES];
+            }
             let net: f64 = normalized[p]
                 .iter()
                 .zip(values)
-                .map(|(&w, v)| w as f64 * v as f64 / probability)
+                .map(|(&w, v)| w as f64 * v as f64)
                 .sum();
-            let own_mass = normalized[p].iter().map(|&w| w as f64).sum::<f64>();
+            let denom: f64 = normalized[p]
+                .iter()
+                .zip(prob)
+                .map(|(&w, pr)| w as f64 * pr)
+                .sum();
+            (denom.is_finite() && denom > 1e-12).then(|| net / denom + nd.invested[p])
+        };
+        let mut players = Vec::with_capacity(2);
+        for p in live {
             players.push(ContinuationPlayerValue {
                 position: self.cfg.positions[p].clone(),
-                value_bb: net / own_mass + nd.invested[p],
+                value_bb: value_of(p)?,
             });
         }
         let total_value_bb = players.iter().map(|p| p.value_bb).sum::<f64>();
+        // A side game also moves money to and from the players who folded;
+        // it adds up to nothing over the table.
+        let others_bb: f64 = if self.has_side_game() {
+            (0..self.n)
+                .filter(|p| nd.live & (1 << p) == 0)
+                .map(value_of)
+                .sum::<Option<f64>>()?
+        } else {
+            0.0
+        };
         let note = if calibrated {
             "The calibrated model embeds its training rake; this heads-up continuation does not respond to the requested rake. The unallocated amount combines embedded rake and model error, so it is not an expected-rake estimate. Send to postflop setup to solve a selected board with the requested rake."
         } else if model == "leafnet" {
@@ -168,12 +205,18 @@ impl PreflopSolver {
             players,
             pot_bb: nd.pot,
             total_value_bb,
-            unallocated_bb: nd.pot - total_value_bb,
+            unallocated_bb: nd.pot - total_value_bb - others_bb,
             requested_rake_pct: self.cfg.rake_pct,
             requested_rake_cap_bb: self.cfg.rake_cap,
             rake_on_starting_pot_bb: self.rake_of(nd.pot),
             requested_rake_applied: !calibrated,
-            note: note.into(),
+            note: if self.seven_deuce.is_some() {
+                format!("{note} The values count the seven-deuce prize, won and paid.")
+            } else if self.has_side_game() {
+                format!("{note} The values count what winning the pot is worth in the side game.")
+            } else {
+                note.into()
+            },
         })
     }
 }

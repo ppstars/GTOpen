@@ -38,6 +38,7 @@ mod narrow_offsets;
 mod net;
 mod removal;
 mod rnr;
+mod seven_deuce;
 mod terminal_unroll;
 pub use adaptive_throughput::ThroughputSelection;
 pub use large_game::{
@@ -252,6 +253,9 @@ pub struct PreflopGpu {
     /// Seats whose own update pass writes nothing (frozen / fully ruled):
     /// skipped outright, like the CPU's seat_static.
     static_seats: Vec<bool>,
+    /// Bitmask of seats with `seat_frozen[seat] == true`: their strategy sums
+    /// never decay, even at nodes forced by a point lock or profile (`src == 2`).
+    frozen_mask: u32,
     constrained_br: Vec<bool>,
     n_act: u32,
     // mutable state
@@ -281,6 +285,8 @@ pub struct PreflopGpu {
     removal: Option<removal::RemovalGpu>,
     /// The three-player leaf net and its corrections (leaf3.rs).
     leaf3: Option<leaf3::Leaf3Gpu>,
+    /// The prize of a seven-deuce game; None in every other.
+    seven_deuce: Option<seven_deuce::SevenDeuceGpu>,
     /// The trust dial's free types and mixtures (hero mode with a dial).
     rnr: Option<Box<rnr::GpuRnr>>,
     /// Large-game mode: the tree is worked through in parts (large_game.rs).
@@ -288,6 +294,9 @@ pub struct PreflopGpu {
     large: Option<Box<large_game::Device>>,
     /// Its CDFs shared between equal reaches, on the packed tables.
     large_sharing: Option<large_game::Sharing>,
+    /// Last field: synchronizes after every `CudaSlice` has enqueued
+    /// `cuMemFreeAsync` and before the final `Arc<CudaStream>` destroys it.
+    _sync_on_drop: crate::gpu::SyncStreamOnDrop,
 }
 
 // Terminal values remain live across BR/average passes. Action values are
@@ -1082,6 +1091,7 @@ pub fn vram_estimate_mb(s: &PreflopSolver) -> f64 {
             + mw_bytes
             + forced_bytes
             + icm::IcmGpu::bytes(s)
+            + seven_deuce::SevenDeuceGpu::bytes(s)
             + rnr::bytes(s)) as f64
             / 1e6
 }
@@ -1101,6 +1111,7 @@ fn base_need_mb(s: &PreflopSolver, value_blocks: usize, reach_blocks: usize) -> 
     minimum_vram_mb(s, value_blocks)
         + ((eq_channels - 1) * NUM_CLASSES * NUM_CLASSES * 4) as f64 / 1e6
         + icm::IcmGpu::bytes(s) as f64 / 1e6
+        + seven_deuce::SevenDeuceGpu::bytes(s) as f64 / 1e6
         + leaf_bytes as f64 / 1e6
         + leaf3::Leaf3Gpu::bytes(s) as f64 / 1e6
         + removal::RemovalGpu::bytes(s, reach_blocks, eq_channels * NUM_CLASSES * NUM_CLASSES)
@@ -1600,10 +1611,6 @@ impl PreflopGpu {
         if large.is_some() && (cohorts || unrolled || _narrow) {
             return Err("large-game mode uses the normal plan's kernels".into());
         }
-        if s.leaf3.is_some() && s.icm.is_some() {
-            // leaf3.rs refuses this pair on install; a kernel must not find out
-            return Err("the three-player leaf net does not price tournament payouts".into());
-        }
         // Blockers reprice terminals around the other kernels on every plan
         // (the shared-evaluation variants only change how multiway CDFs are
         // built and read). The legacy pairwise product shares the heads-up
@@ -1613,10 +1620,10 @@ impl PreflopGpu {
                 "blockers (card removal) need the coupled multiway model on the GPU".into(),
             );
         }
-        // ICM rewrites the terminal money per traverser, which only the
-        // normal plan's kernels read.
-        if s.icm.is_some() && (cohorts || unrolled || _narrow) {
-            return Err("ICM games use the normal GPU plan".into());
+        // ICM (and a side game) rewrites or adds to the terminal money per
+        // traverser, which only the normal plan does.
+        if s.pays_beyond_chips() && (cohorts || unrolled || _narrow) {
+            return Err("ICM games and side games use the normal GPU plan".into());
         }
         // Side-pot terminals (unequal stacks) and the 3-way table have their
         // own kernels in the normal plan only; the shared-CDF throughput
@@ -1673,6 +1680,7 @@ impl PreflopGpu {
             ));
         }
 
+        crate::gpu::ensure_nvrtc()?;
         let ctx = CudaContext::new(0).map_err(e)?;
         let stream = ctx.new_stream().map_err(e)?;
         unsafe { ctx.disable_event_tracking() };
@@ -1802,6 +1810,11 @@ impl PreflopGpu {
             need = reserve_forced_vram_mb(need, forced.len(), budget_mb)?;
         }
         let static_seats: Vec<bool> = (0..np).map(|p| s.seat_static(p)).collect();
+        let frozen_mask: u32 =
+            s.seat_frozen
+                .iter()
+                .enumerate()
+                .fold(0u32, |m, (i, &f)| if f { m | (1u32 << i) } else { m });
         let n_forced = src.iter().filter(|&&x| x == 2).count();
         let n_frozen = src.iter().filter(|&&x| x == 1).count();
 
@@ -2067,8 +2080,33 @@ impl PreflopGpu {
                 }
             }
         }
+        let (tw_ew, tw_w) = match tw_table {
+            Some(t) => {
+                // Transpose (h*169 + a)*169 + b -> (a*169 + b)*169 + h so
+                // consecutive warp threads evaluating hero classes read
+                // coalesced memory, matching d_eq above.
+                let transpose_tw = |src: &[f32]| -> Vec<f32> {
+                    let n = NUM_CLASSES;
+                    let mut dst = vec![0f32; n * n * n];
+                    for a in 0..n {
+                        let dst_a = a * n * n;
+                        for h in 0..n {
+                            let src_row = &src[(h * n + a) * n..(h * n + a + 1) * n];
+                            for (b, &v) in src_row.iter().enumerate() {
+                                dst[dst_a + b * n + h] = v;
+                            }
+                        }
+                    }
+                    dst
+                };
+                let (ew, w) = t.arrays();
+                (transpose_tw(ew), transpose_tw(w))
+            }
+            None => (vec![0f32], vec![0f32]),
+        };
         let removal_gpu = removal::RemovalGpu::new(&ctx, &stream, s, arch, reach_blocks, &eq)?;
         let mut leaf3_gpu = leaf3::Leaf3Gpu::new(&ctx, &stream, s, arch)?;
+        let seven_deuce_gpu = seven_deuce::SevenDeuceGpu::new(&ctx, &stream, s, arch)?;
         let cprob: Vec<f32> = (0..NUM_CLASSES).map(class_prob).collect();
 
         let arena_len = s.arena_len;
@@ -2465,12 +2503,8 @@ impl PreflopGpu {
                     tw_terms.as_slice()
                 })
                 .map_err(e)?,
-            d_tw_ew: stream
-                .clone_htod(tw_table.map_or(&[0f32][..], |t| t.arrays().0))
-                .map_err(e)?,
-            d_tw_w: stream
-                .clone_htod(tw_table.map_or(&[0f32][..], |t| t.arrays().1))
-                .map_err(e)?,
+            d_tw_ew: stream.clone_htod(&tw_ew).map_err(e)?,
+            d_tw_w: stream.clone_htod(&tw_w).map_err(e)?,
             tw_nterms: tw_terms.len() as u32,
             use_tw: tw_table.is_some() as i32,
             use_multiway: use_multiway as i32,
@@ -2486,6 +2520,7 @@ impl PreflopGpu {
                 stream.clone_htod(&forced).map_err(e)?
             },
             static_seats,
+            frozen_mask,
             constrained_br: (0..np).map(|p| s.constrained_br(p)).collect(),
             d_regrets: stream.clone_htod(regs_dev).map_err(e)?,
             d_strat: stream.clone_htod(strat_dev).map_err(e)?,
@@ -2513,10 +2548,12 @@ impl PreflopGpu {
             icm: icm_gpu,
             removal: removal_gpu,
             leaf3: leaf3_gpu,
+            seven_deuce: seven_deuce_gpu,
             rnr: rnr_gpu,
             large: None,
             large_sharing: None,
             _ctx: ctx,
+            _sync_on_drop: crate::gpu::SyncStreamOnDrop(stream.clone()),
             stream,
         };
         let gpu = match large {
@@ -2547,8 +2584,8 @@ impl PreflopGpu {
         &mut self,
         experiment: super::convergence_research::Experiment,
     ) -> Result<(), String> {
-        if self.icm.is_some() {
-            return Err("research experiments do not support ICM games".into());
+        if self.icm.is_some() || self.seven_deuce.is_some() {
+            return Err("research experiments do not support ICM games or side games".into());
         }
         if self.rnr.is_some() {
             return Err("research experiments do not support the trust dial".into());
@@ -2876,6 +2913,7 @@ impl PreflopGpu {
         self.interface_terminals(p)?;
         self.multiway_terminals(p, gate)?;
         self.leaf3_terminals(p)?;
+        self.seven_deuce_terminals(p)?;
         self.removal_scale(p)
     }
 
@@ -2883,7 +2921,9 @@ impl PreflopGpu {
         #[cfg(test)]
         self.phase_mark("ordinary_terminals", p)?;
         let tcount = self.nterms as i32;
-        let term_flags = self.use_multiway | if self.removal.is_some() { 2 } else { 0 };
+        let term_flags = self.use_multiway
+            | if self.removal.is_some() { 2 } else { 0 }
+            | if self.use_tw != 0 { 4 } else { 0 };
         unsafe {
             self.stream
                 .launch_builder(&self.f_terminal)
@@ -3308,7 +3348,11 @@ impl PreflopGpu {
         s: &mut PreflopSolver,
         stop: Option<&AtomicBool>,
     ) -> Result<bool, String> {
-        self.try_iterate_counter(&mut s.iteration, stop)
+        let done = self.try_iterate_counter(&mut s.iteration, stop)?;
+        if done {
+            s.accept_locks();
+        }
+        Ok(done)
     }
 
     /// Device-owned learning without borrowing the published CPU solver.
@@ -3404,9 +3448,11 @@ impl PreflopGpu {
                 .launch_builder(&self.f_discount)
                 .arg(discount_nodes)
                 .arg(&n_act)
+                .arg(&self.d_actor)
                 .arg(&self.d_na)
                 .arg(&self.d_off)
                 .arg(&self.d_src)
+                .arg(&self.frozen_mask)
                 .arg(&mut self.d_regrets)
                 .arg(&mut self.d_strat)
                 .arg(&pos)
@@ -3420,6 +3466,45 @@ impl PreflopGpu {
         self.stream.synchronize().map_err(e)?;
         self.warmed = true;
         Ok(true)
+    }
+
+    /// Scale the main arenas node by node: positive and negative regrets, and
+    /// the strategy sums of every seat but the frozen ones.
+    fn discount(&mut self, pos: f32, neg: f32, sd: f32) -> Result<(), String> {
+        let n_act = self.n_act as i32;
+        unsafe {
+            self.stream
+                .launch_builder(&self.f_discount)
+                .arg(&self.d_act_nodes)
+                .arg(&n_act)
+                .arg(&self.d_actor)
+                .arg(&self.d_na)
+                .arg(&self.d_off)
+                .arg(&self.d_src)
+                .arg(&self.frozen_mask)
+                .arg(&mut self.d_regrets)
+                .arg(&mut self.d_strat)
+                .arg(&pos)
+                .arg(&neg)
+                .arg(&sd)
+                .launch(Self::cfg(n_act as u32))
+                .map_err(e)?;
+        }
+        Ok(())
+    }
+
+    /// `PreflopSolver::restart_after_locks` for the averages on the card:
+    /// scale them by what it returned. The caller moves its round count back
+    /// (`WARM_CLOCK`), as the host's went.
+    pub fn scale_averages(&mut self, keep: f32) -> Result<(), String> {
+        self.discount(1.0, 1.0, keep)?;
+        if let Some(r) = self.rnr.take() {
+            let done = self.rnr_discount(&r, 1.0, 1.0, keep);
+            self.rnr = Some(r);
+            done?;
+        }
+        self.leaf_mark_moved();
+        self.stream.synchronize().map_err(e)
     }
 
     /// Combine the last sweep's root values into a scalar EV.
@@ -3622,6 +3707,12 @@ impl PreflopGpu {
     #[allow(dead_code)]
     fn _keep(&self) -> usize {
         self.d_kind.len() + self.d_winner.len() + self.arena_len
+    }
+}
+
+impl Drop for PreflopGpu {
+    fn drop(&mut self) {
+        let _ = self.stream.synchronize();
     }
 }
 

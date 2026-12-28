@@ -24,18 +24,20 @@ pub enum DispatchSaveMode {
     SmallGto,
     FullGto,
     CompactGto,
+    PackedGto,
 }
 
 impl DispatchSaveMode {
     pub fn parse(raw: Option<&str>) -> Result<Self, String> {
         match raw.map(str::trim).filter(|s| !s.is_empty()) {
             None | Some("full_gto") => Ok(Self::FullGto),
+            Some("packed_gto") => Ok(Self::PackedGto),
             Some("compact_gto") => Ok(Self::CompactGto),
             Some("small_gto") => Ok(Self::SmallGto),
             Some("small_cfr") => Ok(Self::SmallCfr),
             Some("full_cfr") => Ok(Self::FullCfr),
             Some(other) => Err(format!(
-                "unknown save mode {other:?} (expected small_cfr, full_cfr, small_gto, full_gto, or compact_gto)"
+                "unknown save mode {other:?} (expected small_cfr, full_cfr, small_gto, full_gto, packed_gto, or compact_gto)"
             )),
         }
     }
@@ -43,7 +45,7 @@ impl DispatchSaveMode {
     pub fn extension(self) -> &'static str {
         match self {
             Self::SmallCfr | Self::FullCfr => "cfr",
-            Self::SmallGto | Self::FullGto | Self::CompactGto => "gto",
+            Self::SmallGto | Self::FullGto | Self::CompactGto | Self::PackedGto => "gto",
         }
     }
 
@@ -54,6 +56,7 @@ impl DispatchSaveMode {
             Self::SmallGto => "small_gto",
             Self::FullGto => "full_gto",
             Self::CompactGto => "compact_gto",
+            Self::PackedGto => "packed_gto",
         }
     }
 }
@@ -160,14 +163,17 @@ pub fn save_with_progress<F: FnMut(DispatchProgress)>(
         }
     }
     match mode {
-        DispatchSaveMode::SmallCfr => pio_cfr::save_pio_cfr(solver, path, CfrSaveMode::Small, |p| {
-            on_progress(DispatchProgress {
-                phase: p.phase,
-                bytes_written: p.bytes_written,
-                nodes_done: p.nodes_done,
-                nodes_total: p.nodes_total,
-            });
-        }),
+        DispatchSaveMode::PackedGto => save_packed(solver, path, None),
+        DispatchSaveMode::SmallCfr => {
+            pio_cfr::save_pio_cfr(solver, path, CfrSaveMode::Small, |p| {
+                on_progress(DispatchProgress {
+                    phase: p.phase,
+                    bytes_written: p.bytes_written,
+                    nodes_done: p.nodes_done,
+                    nodes_total: p.nodes_total,
+                });
+            })
+        }
         DispatchSaveMode::FullCfr => pio_cfr::save_pio_cfr(solver, path, CfrSaveMode::Full, |p| {
             on_progress(DispatchProgress {
                 phase: p.phase,
@@ -238,4 +244,17 @@ pub fn load_any_with_progress<F: FnMut(DispatchLoadProgress)>(
         let is_small = solver.is_small_save;
         Ok((solver, is_small))
     }
+}
+
+pub fn save_packed(solver: &Solver, path: &str, accuracy: Option<f64>) -> Result<u64, String> {
+    if solver.is_small_save {
+        return Err("Rebuild the full tree before saving all streets".into());
+    }
+    if let Some(parent) = Path::new(path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    solver.save_small(path, accuracy)?;
+    std::fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|e| e.to_string())
 }

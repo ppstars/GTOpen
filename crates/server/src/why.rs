@@ -29,7 +29,7 @@ use solver::{
     Solver,
 };
 
-use crate::{bad_request, lock_unpoisoned, ApiError, AppState};
+use crate::{bad_request, browse_lock, lock_unpoisoned, ApiError, AppState};
 
 /// Finished splits kept for a return to the same decision.
 const CACHE: usize = 8;
@@ -165,6 +165,25 @@ pub(crate) async fn why_progress(State(state): State<Arc<AppState>>) -> Json<Why
     Json(*lock_unpoisoned(&state.why.progress))
 }
 
+/// Clears `WhyProgress` when a request exits without storing a completed
+/// result, as long as no newer request has taken over.
+struct ClearProgress<'a> {
+    why: &'a WhyState,
+    me: u64,
+    done: bool,
+}
+
+impl Drop for ClearProgress<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let mut prog = lock_unpoisoned(&self.why.progress);
+            if self.why.newest.load(Ordering::SeqCst) == self.me {
+                *prog = WhyProgress::default();
+            }
+        }
+    }
+}
+
 fn run(
     app: &AppState,
     me: u64,
@@ -172,15 +191,22 @@ fn run(
     lock_gen: &AtomicU64,
     req: &WhyRequest,
 ) -> Result<Arc<ReasonsView>, ApiError> {
+    let mut guard = ClearProgress {
+        why: &app.why,
+        me,
+        done: false,
+    };
     let newest = || app.why.newest.load(Ordering::SeqCst) == me;
     let set = |p: WhyProgress| {
+        let mut prog = lock_unpoisoned(&app.why.progress);
         if newest() {
-            *lock_unpoisoned(&app.why.progress) = p;
+            *prog = p;
         }
     };
     let locks = lock_gen.load(Ordering::Relaxed);
+    let runs = lock_unpoisoned(&app.status).solves;
     let plan = {
-        let mut s = lock_unpoisoned(solver);
+        let mut s = browse_lock(solver);
         // the pieces lean on suit-symmetric strategies, as /api/node does
         s.ensure_symmetric();
         if let Some(rare) = s.rare_step(&req.path).map_err(bad_request)? {
@@ -203,8 +229,15 @@ fn run(
         .iter()
         .find(|(k, _)| k.same(&key))
     {
+        // A superseded worker does not clear progress on exit; this cache hit
+        // finishes without running the loop, so `guard` resets it on drop.
         return Ok(hit.clone());
     }
+    // Validate `req.groups` before `line_copy` so bad groups never pay for a
+    // private solve; `copy` shares the same `Arc<Spot>`, so `acc` fits both.
+    let mut acc = browse_lock(solver)
+        .reasons_acc(&plan, &req.groups)
+        .map_err(bad_request)?;
 
     // the session's solve is no longer the one the plan was read from
     let moved = || {
@@ -213,30 +246,28 @@ fn run(
             .is_some_and(|s| Arc::ptr_eq(&s.solver, solver));
         !still_loaded
             || lock_gen.load(Ordering::Relaxed) != locks
-            || lock_unpoisoned(solver).iteration != plan.iteration
+            || browse_lock(solver).iteration != plan.iteration
     };
     let total = plan.len();
     let copy = if plan.unsolved().is_empty() {
         None
     } else {
         Some(line_copy(
-            app, solver, &path, req, &plan, locks, &moved, &newest, &set,
+            app, solver, &path, req, &plan, locks, runs, &moved, &newest, &set,
         )?)
     };
     // on the copy the two actions are the ones asked for, both played
     let side = match &copy {
-        Some(c) => Some(
-            c.reasons_plan(&req.path, Some(plan.base), Some(plan.target))
-                .map_err(bad_request)?,
-        ),
+        Some(c) => {
+            let mut p = c
+                .reasons_plan(&req.path, Some(plan.base), Some(plan.target))
+                .map_err(bad_request)?;
+            p.mark_solved(true, true);
+            Some(p)
+        }
         None => None,
     };
     let work = side.as_ref().unwrap_or(&plan);
-    let mut acc = match &copy {
-        Some(c) => c.reasons_acc(work, &req.groups),
-        None => lock_unpoisoned(solver).reasons_acc(work, &req.groups),
-    }
-    .map_err(bad_request)?;
 
     set(WhyProgress {
         running: true,
@@ -264,7 +295,7 @@ fn run(
                 c.reasons_step(work, done..end, &req.groups, &mut acc);
             }
             None => {
-                let s = lock_unpoisoned(solver);
+                let s = browse_lock(solver);
                 if s.iteration != plan.iteration {
                     drop(s);
                     set(WhyProgress::default());
@@ -308,6 +339,7 @@ fn run(
         total,
         ..Default::default()
     });
+    guard.done = true;
     Ok(result)
 }
 
@@ -347,13 +379,41 @@ fn line_copy(
     req: &WhyRequest,
     plan: &ReasonsPlan,
     locks: u64,
+    runs: u32,
     moved: &(dyn Fn() -> bool + Sync),
     newest: &(dyn Fn() -> bool + Sync),
     set: &dyn Fn(WhyProgress),
 ) -> Result<Arc<Solver>, ApiError> {
+    // A short solve can finish before the watcher gets its first timeslice.
+    // Check synchronously too, including before caching an old session's copy.
+    let cancelled = || !newest() || moved() || lock_unpoisoned(&app.status).state == "running";
+    let conflict_reason = || conflict(if newest() { MOVED } else { SUPERSEDED });
+    if cancelled() {
+        return Err(conflict_reason());
+    }
     let actions = plan.unsolved();
     let from = Arc::downgrade(solver);
+    let mut solved_to = lock_unpoisoned(&app.status).exploit_pct;
+    // LOAD and RE-SOLVE clear the private copy under the session lock.
+    // A fast worker can finish before its watcher ever runs. Check under
+    // that same lock when taking or publishing a copy so an old worker
+    // cannot evict the new session's copy or put the previous one back.
+    let current_session = || {
+        let session = lock_unpoisoned(&app.session);
+        if !newest() {
+            return Err(conflict(SUPERSEDED));
+        }
+        let same = session.as_ref().is_some_and(|s| {
+            Arc::ptr_eq(&s.solver, solver) && s.lock_gen.load(Ordering::Relaxed) == locks
+        });
+        let status = lock_unpoisoned(&app.status);
+        if !same || status.state == "running" || status.solves != runs {
+            return Err(conflict(MOVED));
+        }
+        Ok(session)
+    };
     {
+        let _session = current_session()?;
         let mut kept = lock_unpoisoned(&app.why.aside);
         match kept.as_ref() {
             Some(a)
@@ -371,7 +431,7 @@ fn line_copy(
     }
     const CANNOT: &str = "WHY cannot work out the line the range hardly plays here";
     let mut copy = {
-        let s = lock_unpoisoned(solver);
+        let s = browse_lock(solver);
         if let Err(need_mb) = crate::room_for_copy(&s) {
             return Err(bad_request(format!(
                 "{CANNOT}: it needs {need_mb:.0} MB of free memory."
@@ -383,7 +443,6 @@ fn line_copy(
     // The new line starts behind the rest, so the aim is tighter than the
     // session's own accuracy. A loaded save does not say how accurate it is:
     // measured here, before the copy is changed.
-    let mut solved_to = lock_unpoisoned(&app.status).exploit_pct;
     if solved_to <= 0.0 {
         solved_to = copy.exploitability() / copy.spot.tree.config.starting_pot * 100.0;
     }
@@ -404,12 +463,16 @@ fn line_copy(
         })
     };
     progress(0);
+    if cancelled() {
+        return Err(conflict_reason());
+    }
+    app.share.stand_down();
     let (stop, over) = (AtomicBool::new(false), AtomicBool::new(false));
     std::thread::scope(|sc| {
         // the solve only looks at the flag: something has to raise it
         sc.spawn(|| {
             while !over.load(Ordering::Relaxed) {
-                if !newest() || moved() || lock_unpoisoned(&app.status).state == "running" {
+                if cancelled() {
                     stop.store(true, Ordering::Relaxed);
                     return;
                 }
@@ -419,15 +482,13 @@ fn line_copy(
         let _over = Raise(&over);
         crate::report_solve_watch(&mut copy, rounds, target, &stop, &|it, _| progress(it));
     });
-    if stop.load(Ordering::Relaxed) {
-        if !newest() {
-            return Err(conflict(SUPERSEDED));
-        }
+    if stop.load(Ordering::Relaxed) || cancelled() {
         set(WhyProgress::default());
-        return Err(conflict(MOVED));
+        return Err(conflict_reason());
     }
     copy.ensure_symmetric();
     let copy = Arc::new(copy);
+    let _session = current_session()?;
     *lock_unpoisoned(&app.why.aside) = Some(Aside {
         solver: from,
         path: path.to_string(),
@@ -763,6 +824,59 @@ mod tests {
     }
 
     #[test]
+    fn a_private_solve_cannot_put_the_old_copy_back_after_load() {
+        let (state, old, path) = range_bet_session();
+        let req = request(&old, path);
+        let lock_gen = lock_unpoisoned(&state.session)
+            .as_ref()
+            .unwrap()
+            .lock_gen
+            .clone();
+
+        // LOAD won the race after the request obtained the previous
+        // solver but before its background task got to run.
+        let (replacement, _) = session();
+        let next = lock_unpoisoned(&replacement.session).take().unwrap();
+        install_session(&state, next, StatusInfo::default());
+        let err = run(&state, 0, &old, &lock_gen, &req).unwrap_err();
+        assert_eq!(err, conflict(MOVED));
+        assert!(lock_unpoisoned(&state.why.aside).is_none());
+        assert!(!state.why.running());
+    }
+
+    #[test]
+    fn a_load_while_why_works_is_checked_even_if_the_watcher_misses_it() {
+        let (state, old, path) = range_bet_session();
+        let req = request(&old, path);
+        let plan = lock_unpoisoned(&old)
+            .reasons_plan(&req.path, req.base, req.target)
+            .unwrap();
+        let (replacement, _) = session();
+        // The first progress update comes after the copy was made.
+        // Model the watcher missing the switch, independent of timing.
+        let load = |_: WhyProgress| {
+            if let Some(next) = lock_unpoisoned(&replacement.session).take() {
+                install_session(&state, next, StatusInfo::default());
+            }
+        };
+        let result = line_copy(
+            &state,
+            &old,
+            &serde_json::to_string(&req.path).unwrap(),
+            &req,
+            &plan,
+            0,
+            0,
+            &|| false,
+            &|| true,
+            &load,
+        );
+        assert!(lock_unpoisoned(&replacement.session).is_none());
+        assert_eq!(result.err(), Some(conflict(MOVED)));
+        assert!(lock_unpoisoned(&state.why.aside).is_none());
+    }
+
+    #[test]
     fn an_older_request_gives_way_and_changed_locks_end_it() {
         let (state, solver) = session();
         let req = request(&solver, vec![]);
@@ -782,5 +896,107 @@ mod tests {
         let err = run(&state, 5, &other, &lock_gen, &req).unwrap_err();
         assert_eq!(err, conflict(MOVED));
         assert!(lock_unpoisoned(&state.why.cache).is_empty());
+    }
+
+    #[tokio::test]
+    async fn progress_is_cleared_on_cache_hit_and_invalid_groups_skips_line_copy() {
+        // Invalid groups on a range-bet node: rejected before line_copy, and
+        // any stale running flag left by a superseded worker is cleared.
+        let (state, _, path) = range_bet_session();
+        *lock_unpoisoned(&state.why.progress) = WhyProgress {
+            running: true,
+            done: 5,
+            total: 20,
+            line: true,
+            line_rounds: 12,
+        };
+        let err = why_split(
+            State(state.clone()),
+            Json(WhyRequest {
+                path: path.clone(),
+                base: None,
+                target: None,
+                groups: vec![],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(lock_unpoisoned(&state.why.aside).is_none());
+        assert!(!state.why.running());
+
+        // Cache hit after a superseded worker left running: true clears it.
+        let (state, solver, path) = ip_checks(0.4);
+        let first = why_split(State(state.clone()), Json(request(&solver, path.clone())))
+            .await
+            .unwrap();
+        *lock_unpoisoned(&state.why.progress) = WhyProgress {
+            running: true,
+            done: 3,
+            total: 20,
+            line: false,
+            line_rounds: 0,
+        };
+        let hit = why_split(State(state.clone()), Json(request(&solver, path)))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert!(!state.why.running());
+    }
+
+    #[tokio::test]
+    async fn private_copy_keeps_originally_solved_action_solved_after_halving() {
+        use solver::query::{HandEdit, LockMode};
+        let config: SpotConfig = serde_json::from_str(
+            r#"{
+            "board":"Ks8s4d2c", "range_oop":"QQ-99,AQs,KQs,JTs,T9s,AQo", "range_ip":"AA-TT,AKs,KQs,QJs,76s,AKo",
+            "tree":{"starting_pot":20.0,"effective_stack":90.0,
+                "oop":[{},{"bet":[{"PotPct":66.0}],"raise":[{"PotPct":60.0}]},{"bet":[{"PotPct":66.0}]}],
+                "ip":[{},{"bet":[{"PotPct":33.0},{"PotPct":100.0}],"raise":[{"PotPct":60.0}]},{"bet":[{"PotPct":66.0}]}]}
+        }"#,
+        )
+        .unwrap();
+        let mut solver = Solver::new(Arc::new(Spot::new(config).unwrap()));
+        let path = vec![PathStep::Action { index: 0 }];
+        let edits = solver.spot.hands[1]
+            .iter()
+            .map(|h| HandEdit {
+                combo: solver::combo_to_string(h.c1, h.c2),
+                freqs: vec![0.01, 0.91, 0.08],
+            })
+            .collect();
+        solver
+            .lock_node(&path, LockMode::Hands { edits }, "three-way".into())
+            .unwrap();
+        for _ in 0..25 {
+            solver.iterate();
+        }
+        let solver = Arc::new(Mutex::new(solver));
+        let state = Arc::new(AppState::default());
+        install_session(
+            &state,
+            Session {
+                solver: solver.clone(),
+                stop: Arc::new(AtomicBool::new(false)),
+                worker: None,
+                lock_gen: Arc::new(AtomicU64::new(0)),
+            },
+            StatusInfo {
+                state: "done".into(),
+                ..Default::default()
+            },
+        );
+        let mut req = request(&solver, path);
+        req.base = Some(0);
+        req.target = Some(2);
+        let view = why_split(State(state.clone()), Json(req)).await.unwrap();
+        assert!(view.aside && view.base_solved && view.target_solved);
+        assert!((view.base_share - 0.01).abs() < 1e-3, "{}", view.base_share);
+        assert!(
+            (view.target_share - 0.08).abs() < 1e-3,
+            "{}",
+            view.target_share
+        );
+        assert!(!state.why.running());
     }
 }

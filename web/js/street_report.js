@@ -274,6 +274,13 @@ export function poolPlayers(level, cards) {
 /** Equity realization: EV over (pot x equity). */
 export const eqr = (ev, eq, pot) => eq > 1e-9 && pot > 0 ? ev / (eq * pot) : null;
 
+/** EV over folding can be negative. Scale from the lowest value or zero to
+ *  the highest or zero, keeping the signed numbers on the labels. */
+export function evScale(values) {
+  const lo = Math.min(0, ...values), hi = Math.max(0, ...values);
+  return x => hi > lo ? (x - lo) / (hi - lo) : 0;
+}
+
 /** Row and column of a hand on the 13 x 13 grid (pairs on the diagonal,
  *  suited above it). */
 export function cellOf(c1, c2) {
@@ -640,24 +647,113 @@ export function streetSpot(spot, view) {
   const here = (view.history || []).filter(s => s.kind === 'action').pop();
   const paid = Math.max(...(view.put || [0, 0])) - (spot.starting_pot || 0) / 2;
   const stack = here && here.stack > 0 ? here.stack : (spot.effective_stack || 0) - paid;
-  return { ...spot, board: view.board.join(''), range_oop: ranges[0], range_ip: ranges[1],
-    starting_pot: +(+view.pot).toFixed(4), effective_stack: +(+stack).toFixed(4) };
+  const eff = +(+stack).toFixed(4);
+  const out = { ...spot, board: view.board.join(''), range_oop: ranges[0], range_ip: ranges[1],
+    starting_pot: +(+view.pot).toFixed(4), effective_stack: eff };
+  if (Array.isArray(spot.icm?.behind)) {
+    const spent = Math.max(0, (spot.effective_stack || 0) - eff);
+    out.icm = { ...spot.icm, behind: spot.icm.behind.map(b => Math.max(eff, +(b - spent).toFixed(4))) };
+  }
+  return out;
 }
 
 // --------------------------------------------------------------- names ----
 
 export const STREET_NAMES = ['flop', 'turn', 'river'];
 
-/** The report's key in the library and its title. The key holds the line,
- *  so building the same line again replaces the old report. */
-export function reportName(board, path, street) {
-  const steps = path.map(s => s.type === 'card' ? 'c' + s.card : 'a' + s.index).join(',');
-  return `${street} cards ${board.join('')} ${steps}`.trim();
+/** What the user settled in a solve instead of leaving it to be solved: the
+ *  locked decisions, the players who play a player model, and how far that read
+ *  is trusted. Null when there is nothing. `list`: the server's locks,
+ *  `history`: its list of lock edits, which names the models. */
+export function settledOf(list, trust = null, history = null) {
+  const locks = (list?.locks || []).map(l => ({ player: l.player, path: l.path, line: l.line || [], actions: l.actions || [], freqs: l.freqs }));
+  const models = (list?.profile || []).flatMap((n, p) => (n > 0 ? [{ player: p, name: modelName(history, p) }] : []));
+  // the dial is about the model only, and full trust is what an unset one means
+  return locks.length || models.length ? { locks, models, trust: models.length && trust != null && trust < 1 ? trust : null } : null;
 }
 
-/** Two spots are the same solve for reading more of it later. */
-export function sameSolve(report, status) {
-  const strip = s => { if (!s) return null; const { positions, ...rest } = s; void positions; return JSON.stringify(rest); };
-  return !!status?.spot_request && strip(status.spot_request) === strip(report.spot)
-    && (status.iteration ?? 0) === (report.iteration ?? 0);
+/** The model a player was given last ("Profile locks · IP = Whale", newest
+ *  first), null when the edits do not reach back that far. */
+function modelName(history, player) {
+  const start = `Profile locks · ${['OOP', 'IP'][player]}`;
+  const last = (history?.undo || []).find(l => l === start || l.startsWith(`${start} = `));
+  return last?.slice(start.length + 3) || null;
+}
+
+const UNSOLVED = 'It was not solved again after that, so all other play is still from before.';
+
+/** The tags of a report read from such a solve: [{ word, tip }]. `pos(p)`: a
+ *  player's name. `settled.unsolved`: made before the solve that answers it. */
+export function settledTags(settled, pos) {
+  const tags = [];
+  if (settled?.models.length) {
+    const who = settled.models.map(m => `${pos(m.player)} plays ${m.name ? `the player model ${m.name}` : 'a player model'}`);
+    tags.push({ word: 'player model', tip: `${who.join(' and ')} in this solve${settled.trust != null ? `, trusted ${Math.round(100 * settled.trust)}%` : ''}${settled.unsolved ? `. ${UNSOLVED}` : ', so the report shows play against that, not GTO.'}` });
+  }
+  if (settled?.locks.length) {
+    const mix = l => l.actions.map((a, i) => `${a} ${Math.round(100 * l.freqs[i])}%`).join(', ');
+    const at = settled.locks.map(l => `${pos(l.player)} ${l.line.length ? `after ${l.line.join(', ')}` : 'first to act'}${l.actions.length ? ` (${mix(l)})` : ''}`), more = at.length - 3;
+    tags.push({ word: 'locked play', tip: `You locked play in this solve: ${at.slice(0, 3).join('; ')}${more > 0 ? `; and ${more} more` : ''}. ${settled.unsolved ? UNSOLVED : 'So the report shows the answer to that, not GTO.'}` });
+  }
+  return tags;
+}
+
+/** The part of a report's key that says what was settled. `plays`: how each
+ *  hand plays at each locked decision (`playAt`). How often the range takes an
+ *  action there (`freqs`) will not do: it follows how often each hand gets
+ *  there, which moves while the solve runs on. `rates`: the labels of the
+ *  model's own locks, for two models of one name. */
+export const settledKey = (settled, plays = [], rates = []) => settled
+  && [settled.locks.map((l, i) => [l.player, l.path, plays[i] ?? l.freqs]), settled.models, settled.trust, rates];
+
+/** How each hand plays at the decision of `view`, in one short text. */
+export const playAt = view => numberOf(JSON.stringify(view.players[view.player].hands.map(h => [h.combo, h.strategy])));
+
+// a spot without the players' names, which are labels only
+const spotOnly = spot => { if (!spot) return null; const { positions, ...rest } = spot; void positions; return rest; };
+// a short number for a text (FNV-1a)
+const numberOf = text => {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+  return (h >>> 0).toString(36);
+};
+
+/** The key a report is kept under. It holds the line, the spot and what the
+ *  user settled in the solve (`settledKey`): building the same again replaces
+ *  the old report, and the same cards in another spot, or with play locked, are
+ *  a new one. */
+export function reportName(board, path, street, spot = null, settled = null) {
+  const steps = path.map(s => s.type === 'card' ? 'c' + s.card : 'a' + s.index).join(',');
+  return `${street} cards ${board.join('')} ${steps}`.trim() + (spot ? ` #${numberOf(JSON.stringify([spotOnly(spot), settled]))}` : '');
+}
+
+// a spot as one text, whatever order its fields come in: a report the server kept has them sorted
+const spotText = spot => JSON.stringify(spotOnly(spot), (_, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort()) : x));
+
+/** The name a report of `spot` is kept under: `name`, where the one before of
+ *  the same spot is replaced, or the next after it, "(2)", when a report of
+ *  another spot has that. `read(name)`: a kept report. */
+export async function freeName(name, spot, read) {
+  for (let n = 1; ; n++) {
+    const at = n > 1 ? `${name} (${n})` : name, old = await read(at).catch(() => null);
+    if (!old || (old.spot && spotText(old.spot) === spotText(spot))) return at;
+  }
+}
+
+/** The solve that is open is of the report's spot: a line of the one is a line
+ *  of the other, however long each was solved. */
+export const sameSpot = (report, status) => !!status?.spot_request && spotText(status.spot_request) === spotText(report.spot);
+
+/** Two spots are the same solve for reading more of it later. `settled`: of
+ *  the solve that is open now (an older report does not say). */
+export function sameSolve(report, status, settled = null) {
+  return sameSpot(report, status) && (status.iteration ?? 0) === (report.iteration ?? 0)
+    && (report.settled === undefined || sameSettled(report.settled, settled));
+}
+
+// A saved solve comes back without the names of its models: only two known names can differ.
+function sameSettled(a, b) {
+  const known = (a?.models || []).every((m, i) => m.name && b?.models[i]?.name);
+  const text = s => JSON.stringify(s && [s.locks.map(l => [l.player, l.path, l.freqs]), s.models.map(m => [m.player, known ? m.name : null]), s.trust]);
+  return text(a) === text(b);
 }

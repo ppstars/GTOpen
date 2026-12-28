@@ -10,7 +10,9 @@ mod arena;
 #[cfg(feature = "preflop-research")]
 mod continuation;
 pub mod plan;
+mod seven_deuce;
 pub(crate) mod small;
+pub(crate) mod wddm;
 #[cfg(feature = "preflop-research")]
 pub use continuation::{StoredContinuationGpu, StoredWorkspace, SymmetricContinuationGpu};
 #[cfg(feature = "preflop-research")]
@@ -529,6 +531,8 @@ pub struct GpuSolver {
     f_down_chance: CudaFunction,
     f_up_fold: CudaFunction,
     f_up_show: CudaFunction,
+    /// The seven-deuce prize, on spots that have one.
+    prize: Option<seven_deuce::PrizeGpu>,
     f_up_chance: CudaFunction,
     f_up_action: CudaFunction,
     f_up_action_eval: CudaFunction,
@@ -613,6 +617,8 @@ pub struct GpuSolver {
     d_free: Option<FreeDev>,
     /// `Solver::average_epoch` this solve's averages belong to.
     average_epoch: u32,
+    /// `Solver::regret_epoch` this solve's device regrets belong to.
+    regret_epoch: [u32; 2],
     // least-exploitable fits (rebuilt via update_fits; see fit.rs)
     /// Device arena offset per node (u64::MAX = not traversed).
     h_node_data_off: Vec<u64>,
@@ -653,6 +659,7 @@ pub struct GpuSolver {
     /// what each of them learns from.
     turn_branches: Vec<Branch>,
     river_branches: Vec<Branch>,
+    cluster_rivers: Option<clusters::Rivers>,
 
     pub iteration: u32,
     /// As `Solver::regrets_ahead`.
@@ -660,6 +667,20 @@ pub struct GpuSolver {
     pub algo: Algorithm,
     /// Board cards the solve starts with (its averaging depends on it).
     board_cards: usize,
+    /// Last field: synchronizes after every `CudaSlice` has enqueued
+    /// `cuMemFreeAsync` and before the final `Arc<CudaStream>` destroys it.
+    _sync_on_drop: SyncStreamOnDrop,
+}
+
+/// Trailing RAII guard placed last on GPU solver structs so stream-ordered
+/// `cuMemFreeAsync` calls from dropped device slices finish before stream
+/// destruction and before outer `CardUse` waiters wake.
+pub(crate) struct SyncStreamOnDrop(pub(crate) Arc<CudaStream>);
+
+impl Drop for SyncStreamOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.synchronize();
+    }
 }
 
 /// The free villain's device arenas ("trust the read").
@@ -731,6 +752,10 @@ impl GpuReady {
             "a solver at iteration 0 holds a solve"
         );
         plain
+    }
+
+    pub(crate) fn usable_for(&self, solver: &Solver) -> bool {
+        self.use_isomorphism == solver.use_isomorphism && (!self.blank[0] || Self::is_new(solver))
     }
 }
 
@@ -914,14 +939,15 @@ impl GpuSolver {
     }
 
     /// [`GpuSolver::new_auto`] with the host's part of the normal layout
-    /// already done ([`GpuReady::of_spot`] of the same spot).
+    /// already done ([`GpuReady::of_spot`] or [`GpuReady::of_new`] of the same spot).
     pub fn new_auto_from(
         solver: &Solver,
         budget_bytes: u64,
         ready: Option<GpuReady>,
     ) -> Result<GpuSolver, String> {
+        ensure_nvrtc()?;
         let ready = ready
-            .filter(|r| !r.blank[0] && r.use_isomorphism == solver.use_isomorphism)
+            .filter(|r| r.usable_for(solver))
             .or_else(|| GpuReady::of_new(solver));
         if let Ok(gpu) = Self::normal(solver, budget_bytes, ready) {
             return Ok(gpu);
@@ -962,6 +988,7 @@ impl GpuSolver {
         legacy_budget: bool,
         ready: Option<GpuReady>,
     ) -> Result<GpuSolver, String> {
+        ensure_nvrtc()?;
         if solver.algo == Algorithm::PcfrPlus {
             return Err("GPU solver supports dcfr/cfr+ only".into());
         }
@@ -1134,12 +1161,15 @@ impl GpuSolver {
             + (0..2)
                 .map(|p| (plan.arena_words(p, 0) + plan.arena_words(p, 1)) as u64 * 4)
                 .sum::<u64>();
-        println!(
-            "gpu: {} nodes, {} levels, staging+arenas {:.1} MB",
-            n,
-            plan.num_levels,
-            staging as f64 / 1e6
-        );
+        // not worth a line for a small tree: a job of turn spots solves hundreds of them
+        if n >= 20_000 {
+            println!(
+                "gpu: {} nodes, {} levels, staging+arenas {:.1} MB",
+                n,
+                plan.num_levels,
+                staging as f64 / 1e6
+            );
+        }
 
         let mut fold_card_off = [Vec::with_capacity(53), Vec::with_capacity(53)];
         let mut fold_card_idx = [Vec::new(), Vec::new()];
@@ -1162,6 +1192,7 @@ impl GpuSolver {
             f_down_chance: reach_func("down_chance")?,
             f_up_fold: reach_func("up_fold")?,
             f_up_show: reach_func("up_show")?,
+            prize: seven_deuce::PrizeGpu::new(&ctx, &solver.spot, small_module.is_some())?,
             f_up_chance: func("up_chance")?,
             f_up_action: func("up_action")?,
             f_up_action_eval: func("up_action_eval")?,
@@ -1260,6 +1291,7 @@ impl GpuSolver {
             d_reach_read,
             d_free: None,
             average_epoch: solver.average_epoch,
+            regret_epoch: solver.regret_epoch,
             d_regrets,
             d_strat,
             arena_layout,
@@ -1282,11 +1314,13 @@ impl GpuSolver {
             budget: None, // set below, once the initial uploads are done
             turn_branches: plan.turn_branches,
             river_branches: plan.river_branches,
+            cluster_rivers: plan.cluster_rivers,
             iteration: solver.iteration,
             regrets_ahead: solver.regrets_ahead,
             algo: solver.algo,
             board_cards: solver.spot.board.len(),
             _ctx: ctx,
+            _sync_on_drop: SyncStreamOnDrop(stream.clone()),
             stream,
             _module: module,
         };
@@ -1804,6 +1838,7 @@ impl GpuSolver {
                         .launch(Self::cfg(sp.count, nh_o as u32 * 4))
                         .map_err(e)?;
                 }
+                self.add_prize(a, sp, false)?;
                 prof_acc(st, prof, 3, t0)?;
             }
             let sp = ls.show;
@@ -1844,6 +1879,7 @@ impl GpuSolver {
                         .launch(Self::cfg(sp.count, show_shared))
                         .map_err(e)?;
                 }
+                self.add_prize(a, sp, true)?;
                 prof_acc(st, prof, 4, t0)?;
             }
             let sp = ls.chance;
@@ -2448,6 +2484,12 @@ impl GpuSolver {
         }
         self.stream.synchronize().map_err(e)?;
         for p in 0..2 {
+            // Regrets the host cleared since (a restart after a profile lock,
+            // before an in-place GPU update failed) stay cleared: the device
+            // still has the ones from before.
+            if solver.regret_epoch[p] != self.regret_epoch[p] {
+                continue;
+            }
             let len = self.d_regrets[p].len();
             self.stream
                 .memcpy_dtoh(
@@ -2459,7 +2501,12 @@ impl GpuSolver {
             self.arena_layout[p].write(solver, p, 0, &self.h_staging.as_slice()[..len]);
         }
         // after a first pass: the turn and river cards it left out
-        clusters::hand_over(solver, &self.river_branches, &self.turn_branches);
+        clusters::hand_over(
+            solver,
+            &self.river_branches,
+            &self.turn_branches,
+            self.cluster_rivers.as_ref(),
+        );
         if self.d_free.is_some() {
             self.sync_free_to_cpu(solver, true)?;
         } else if let Some(r) = solver.rnr_active() {
@@ -2746,6 +2793,16 @@ impl GpuSolver {
         self.d_lock_off = self.stream.clone_htod(&lock_off).map_err(e)?;
         self.d_lock_off_free = self.stream.clone_htod(&lock_off_free).map_err(e)?;
         self.d_lock_sigma = self.stream.clone_htod(&lock_sigma).map_err(e)?;
+        // Sync any host-cleared regrets BEFORE `sync_free()` so a profile
+        // switch onto `p` cannot copy stale pre-clear regrets into `d_free`.
+        for p in 0..2 {
+            if solver.regret_epoch[p] != self.regret_epoch[p] {
+                self.stream
+                    .memset_zeros(&mut self.d_regrets[p])
+                    .map_err(e)?;
+                self.regret_epoch[p] = solver.regret_epoch[p];
+            }
+        }
         // the dial can change with the locks or on its own (set_trust)
         self.rnr = solver.rnr_active();
         self.sync_free()?;
@@ -2755,11 +2812,6 @@ impl GpuSolver {
             // one: then no average is kept, which is right after any restart.
             let missed = solver.average_epoch != self.average_epoch.wrapping_add(1);
             let keep = if missed { 0.0 } else { solver.kept.averages };
-            if let Some(p) = solver.kept.forgot {
-                self.stream
-                    .memset_zeros(&mut self.d_regrets[p])
-                    .map_err(e)?;
-            }
             let count = self.d_action_nodes.len() as i32;
             for p in 0..2 {
                 if let Some(small) = &self.small {
@@ -2803,6 +2855,68 @@ impl GpuSolver {
     }
 }
 
+impl Drop for GpuSolver {
+    fn drop(&mut self) {
+        let _ = self.stream.synchronize();
+    }
+}
+
+#[cfg(windows)]
+const NVRTC_MISSING_ERR: &str = concat!(
+    "CUDA NVRTC library (nvrtc64_120_0.dll) not found; ",
+    "install nvidia-cuda-nvrtc-cu12 into .cuda-nvrtc",
+);
+#[cfg(not(windows))]
+const NVRTC_MISSING_ERR: &str = concat!(
+    "CUDA NVRTC library (libnvrtc.so.12) not found; ",
+    "install nvidia-cuda-nvrtc-cu12 into ~/.local/cuda-nvrtc",
+);
+
+/// Whether the CUDA NVRTC runtime compiler library can be loaded.
+/// Caches `true` once found; `false` is re-checked on later calls.
+pub fn nvrtc_available() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static AVAILABLE: AtomicBool = AtomicBool::new(false);
+    if AVAILABLE.load(Ordering::Relaxed) {
+        return true;
+    }
+    // SAFETY: probes whether `libnvrtc` / `nvrtc64_*.dll` can be dynamically loaded.
+    if unsafe { cudarc::nvrtc::sys::is_culib_present() } {
+        AVAILABLE.store(true, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+/// Return `Ok(())` when NVRTC is loadable, or a clear error naming the missing library.
+pub fn ensure_nvrtc() -> Result<(), String> {
+    if nvrtc_available() {
+        Ok(())
+    } else {
+        Err(NVRTC_MISSING_ERR.into())
+    }
+}
+
+/// The card cannot be used only because NVRTC is not installed: NVIDIA's
+/// driver is there. What the app then tells the user to do.
+pub fn only_nvrtc_missing() -> bool {
+    !nvrtc_available() && cuda_driver_available()
+}
+
+fn cuda_driver_available() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static AVAILABLE: AtomicBool = AtomicBool::new(false);
+    if AVAILABLE.load(Ordering::Relaxed) {
+        return true;
+    }
+    // SAFETY: probes whether `nvcuda.dll` / `libcuda.so` can be dynamically loaded.
+    if unsafe { cudarc::driver::sys::is_culib_present() } {
+        AVAILABLE.store(true, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
 /// Shared CUDA context and compiled postflop module, kept for the life of
 /// the process once they exist, so repeated report/sweep solves skip
 /// PTX->SASS module loading. A failure is not kept: the card can be full
@@ -2815,6 +2929,7 @@ fn shared_context_and_module() -> Result<(Arc<CudaContext>, Arc<CudaModule>), St
     if let Some(shared) = slot.as_ref() {
         return Ok(shared.clone());
     }
+    ensure_nvrtc()?;
     let ctx = CudaContext::new(0).map_err(e)?;
     // Everything in a GpuSolver runs on one stream, so cudarc's
     // cross-stream event tracking is unnecessary — and the events it
@@ -2984,17 +3099,26 @@ pub fn estimate_vram(spot: &crate::game::Spot) -> u64 {
     spot.vram_estimate_bytes()
 }
 
-fn mem_ctx() -> Option<&'static Arc<CudaContext>> {
-    static MEM_CTX: std::sync::OnceLock<Option<Arc<CudaContext>>> = std::sync::OnceLock::new();
-    // Without a CUDA runtime on the machine cudarc panics while loading it;
-    // that is "no device" here, not a crash of the caller.
-    MEM_CTX
-        .get_or_init(|| {
-            std::panic::catch_unwind(|| CudaContext::new(0).ok())
+fn mem_ctx() -> Option<Arc<CudaContext>> {
+    if !nvrtc_available() || !cuda_driver_available() {
+        return None;
+    }
+    static MEM_CTX: std::sync::Mutex<Option<Arc<CudaContext>>> = std::sync::Mutex::new(None);
+    let ctx = {
+        let mut slot = MEM_CTX.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ctx) = slot.as_ref() {
+            ctx.clone()
+        } else {
+            // Without a CUDA runtime on the machine cudarc panics while loading it;
+            // that is "no device" here, not a crash of the caller.
+            let ctx = std::panic::catch_unwind(|| CudaContext::new(0).ok())
                 .ok()
-                .flatten()
-        })
-        .as_ref()
+                .flatten()?;
+            *slot = Some(ctx.clone());
+            ctx
+        }
+    };
+    Some(ctx)
 }
 
 /// Basic GPU 0 hardware information queried from CUDA.
@@ -3008,7 +3132,7 @@ pub struct GpuDeviceInfo {
 /// GPU 0 model name and live `(free_bytes, total_bytes)`, or `None` if unavailable.
 pub fn device_info() -> Option<GpuDeviceInfo> {
     let ctx = mem_ctx()?;
-    let (free, total) = ctx.mem_get_info().ok()?;
+    let (free, total) = wddm::vram_info_bytes_for(&ctx)?;
     let name = ctx.name().unwrap_or_else(|_| "NVIDIA GPU".to_string());
     Some(GpuDeviceInfo {
         name,
@@ -3018,12 +3142,12 @@ pub fn device_info() -> Option<GpuDeviceInfo> {
 }
 
 /// (free, total) device VRAM in MB for GPU 0, or None if it can't be queried
-/// (no device / driver). Caches the primary-context handle so repeated queries
-/// don't re-init the device; `mem_get_info` always reads live free memory.
+/// (no device / driver / NVRTC). Caches the primary-context handle once
+/// acquired (transient init errors are not cached); always reads live free memory.
 pub fn vram_info_mb() -> Option<(u64, u64)> {
     let ctx = mem_ctx()?;
-    let (free, total) = ctx.mem_get_info().ok()?;
-    Some((free as u64 / 1_000_000, total as u64 / 1_000_000))
+    let (free, total) = wddm::vram_info_bytes_for(&ctx)?;
+    Some((free / 1_000_000, total / 1_000_000))
 }
 
 /// Per-node offsets (-1 = unlocked) for every lock and for the free
@@ -3897,6 +4021,7 @@ mod tests {
             contextual_betting: None,
             cbet: [60.0, 55.0, 50.0],
             fold_to_bet: [70.0, 70.0, 75.0],
+            fold_to_pot: None,
             raise_bet: 0.0,
             donk: 30.0,
             lead: None,
@@ -4435,6 +4560,50 @@ mod tests {
         }
     }
 
+    /// The seven-deuce prize in every layout: grouping changes no bit, and the
+    /// device's exploitability is the CPU's on the downloaded arenas.
+    #[test]
+    fn seven_deuce_in_every_layout() {
+        let start = || {
+            let mut config = scratch_solver("7s7h2d", 0.05).spot.config.clone();
+            config.range_oop += ",72o,72s:0.5";
+            config.range_ip += ",72o:0.6,72s";
+            config.tree.seven_deuce = Some(crate::seven_deuce::SevenDeucePrize {
+                gain: 15.0,
+                pay: 5.0,
+                suited: true,
+            });
+            let spot = Arc::new(Spot::new(config).unwrap());
+            Solver::with_storage(spot, crate::store::Storage::Compressed)
+        };
+        let s = start();
+        assert!(s.spot.prize.as_ref().unwrap().in_play());
+        let pot = s.spot.tree.config.starting_pot;
+        for small in std::iter::once(None).chain(RiverMode::ALL.map(Some)) {
+            let mut whole: Option<Vec<_>> = None;
+            for cards in [0, 1, 5] {
+                let o = HuGpuOptions {
+                    small,
+                    ..low_memory_options(None, Some(cards))
+                };
+                let label = format!("{small:?} {cards} cards");
+                let mut g = GpuSolver::with_options(&s, &o).expect("test requires CUDA");
+                for _ in 0..60 {
+                    g.iterate().unwrap();
+                }
+                let digests = arena_digests(&g);
+                assert_eq!(whole.get_or_insert(digests.clone()), &digests, "{label}");
+                let mut host = start();
+                let e = g.exploitability(&host).unwrap();
+                g.sync_to_cpu(&mut host).unwrap();
+                host.ensure_symmetric();
+                let cpu = host.exploitability();
+                println!("{label}: {:.4}% pot", e / pot * 100.0);
+                assert!((e - cpu).abs() <= 3e-4 * pot, "{label}: gpu {e} cpu {cpu}");
+            }
+        }
+    }
+
     /// What has no low-memory layout in f32 runs in small numbers, whole: node
     /// locks, a least-exploitable fit and "trust the read", set before the
     /// solve and changed in the middle of it. Each ends about as close as f32.
@@ -4444,6 +4613,7 @@ mod tests {
             contextual_betting: None,
             cbet: [60.0, 55.0, 50.0],
             fold_to_bet: [70.0, 70.0, 75.0],
+            fold_to_pot: None,
             raise_bet: 0.0,
             donk: 30.0,
             lead: None,
@@ -4744,5 +4914,22 @@ mod tests {
         }
 
         assert_eq!(lifecycle, 12);
+    }
+
+    #[test]
+    fn gpu_ready_of_new_is_reused_only_while_solver_is_new() {
+        let mut s = scratch_solver("KsQs2d", 0.0);
+        let ready = GpuReady::of_new(&s).expect("fresh solver yields GpuReady");
+        assert!(ready.usable_for(&s));
+
+        s.use_isomorphism = !s.use_isomorphism;
+        assert!(!ready.usable_for(&s));
+        s.use_isomorphism = !s.use_isomorphism;
+
+        s.iteration = 1;
+        assert!(!ready.usable_for(&s));
+
+        let spot_ready = GpuReady::of_spot(&s.spot, s.use_isomorphism);
+        assert!(spot_ready.usable_for(&s));
     }
 }

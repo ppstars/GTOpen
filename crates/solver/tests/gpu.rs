@@ -617,17 +617,53 @@ fn gpu_clairvoyance_closed_form() {
 /// must agree with the CPU's on the same arenas. The same with bounties.
 #[test]
 fn gpu_icm_matches_cpu() {
-    icm_flop_matches_cpu(None);
-    icm_flop_matches_cpu(Some(solver::icm::bounty::Bounties {
-        start: 0.0,
-        seats: vec![15.0, 6.0],
-        elsewhere: 12.0,
-        paid: 0.5,
-    }));
+    let prizes = |bounties| {
+        move |tree: &mut TreeConfig| {
+            tree.icm = Some(solver::icm::postflop::PostflopIcm {
+                payouts: vec![50.0, 30.0, 20.0],
+                behind: Some(vec![20.0, 31.0]),
+                others: vec![12.0, 25.0],
+                field_groups: vec![],
+                bounties,
+            })
+        }
+    };
+    general_sum_flop_matches_cpu("ICM", prizes(None));
+    general_sum_flop_matches_cpu(
+        "bounties",
+        prizes(Some(solver::icm::bounty::Bounties {
+            start: 0.0,
+            seats: vec![15.0, 6.0],
+            elsewhere: 12.0,
+            paid: 0.5,
+        })),
+    );
 }
 
-fn icm_flop_matches_cpu(bounties: Option<solver::icm::bounty::Bounties>) {
-    let config = SpotConfig {
+/// The same with a side game that is worth more to one player than to the
+/// other, on top of raked chips.
+#[test]
+fn gpu_side_game_matches_cpu() {
+    general_sum_flop_matches_cpu("side game", |tree| {
+        (tree.rake_pct, tree.rake_cap) = (0.05, 1.0);
+        tree.side_gains = Some(vec![vec![4.0, -1.0], vec![-2.0, 0.5]]);
+    });
+}
+
+/// The seven-deuce prize, which goes with the winner's cards: everybody dealt
+/// in pays, or only the two on the flop, suited 7-2 or not.
+#[test]
+fn gpu_seven_deuce_matches_cpu() {
+    for (gain, pay, suited) in [(25.0, 5.0, true), (5.0, 5.0, false)] {
+        general_sum_flop_matches_cpu("seven-deuce", |tree| {
+            (tree.rake_pct, tree.rake_cap) = (0.05, 1.0);
+            tree.seven_deuce = Some(solver::seven_deuce::SevenDeucePrize { gain, pay, suited });
+        });
+    }
+}
+
+fn general_sum_flop_matches_cpu(name: &str, change: impl FnOnce(&mut TreeConfig)) {
+    let mut config = SpotConfig {
         board: "Th9h2c".to_string(),
         range_oop: "QQ,JJ,TT,99,AhKh,AsKs,87s".to_string(),
         range_ip: "AA,KK,AQs,JTs,T9s".to_string(),
@@ -637,16 +673,14 @@ fn icm_flop_matches_cpu(bounties: Option<solver::icm::bounty::Bounties>) {
             oop: [sizing("50", ""), sizing("50", ""), sizing("50", "")],
             ip: [sizing("50", ""), sizing("50", ""), sizing("50", "")],
             add_allin: true,
-            icm: Some(solver::icm::postflop::PostflopIcm {
-                payouts: vec![50.0, 30.0, 20.0],
-                behind: Some(vec![20.0, 31.0]),
-                others: vec![12.0, 25.0],
-                field_groups: vec![],
-                bounties,
-            }),
             ..Default::default()
         },
     };
+    change(&mut config.tree);
+    if config.tree.seven_deuce.is_some() {
+        config.range_oop += ",72o:0.5,72s,77";
+        config.range_ip += ",72o:0.4,72s:0.4,A2s";
+    }
     let mut cpu = Solver::new(Arc::new(Spot::new(config.clone()).unwrap()));
     cpu.use_isomorphism = false;
     for _ in 0..300 {
@@ -663,7 +697,9 @@ fn icm_flop_matches_cpu(bounties: Option<solver::icm::bounty::Bounties>) {
     gpu.sync_to_cpu(&mut host).unwrap();
     let e_gpu = host.exploitability() / 6.0 * 100.0;
     let e_gpu_own = gpu.exploitability(&host).unwrap() / 6.0 * 100.0;
-    eprintln!("ICM flop: cpu {e_cpu:.4}% pot, gpu {e_gpu:.4}% (gpu best response {e_gpu_own:.4}%)");
+    eprintln!(
+        "{name} flop: cpu {e_cpu:.4}% pot, gpu {e_gpu:.4}% (gpu best response {e_gpu_own:.4}%)"
+    );
     assert!(
         e_cpu < 1.0 && e_gpu < 1.0,
         "both should converge: cpu {e_cpu}, gpu {e_gpu}"
@@ -742,7 +778,8 @@ fn gpu_warm_start_is_a_head_start() {
 /// Locks that change under a running device solve (warm.rs,
 /// `restart_after_locks`): the device's averages keep saying what they said,
 /// count as `WARM_CLOCK` rounds from there on, and the new answer comes in
-/// fewer rounds than by outweighing the old one.
+/// fewer rounds than by outweighing the old one. (340 and 120 on the CPU, with
+/// the button always betting. Never betting changes less: 120 and 60 to 80.)
 #[test]
 fn gpu_lock_change_restarts_the_averages_in_place() {
     use solver::{warm::WARM_CLOCK, LockMode, PathStep, Storage};
@@ -780,8 +817,8 @@ fn gpu_lock_change_restarts_the_averages_in_place() {
             .collect::<Vec<f32>>()
     };
     let path = [PathStep::Action { index: 0 }];
-    let never_bets = LockMode::Range {
-        freqs: vec![1.0, 0.0],
+    let always_bets = LockMode::Range {
+        freqs: vec![0.0, 1.0],
     };
     let mut rounds = vec![];
     for restart in [false, true] {
@@ -792,7 +829,7 @@ fn gpu_lock_change_restarts_the_averages_in_place() {
         }
         gpu.sync_to_cpu(&mut host).unwrap();
         let before = play(&mut host);
-        host.lock_node(&path, never_bets.clone(), "x".into())
+        host.lock_node(&path, always_bets.clone(), "x".into())
             .unwrap();
         assert!(host.locks_moved());
         if restart {
@@ -813,4 +850,250 @@ fn gpu_lock_change_restarts_the_averages_in_place() {
     }
     println!("went on {} rounds, restarted {}", rounds[0], rounds[1]);
     assert!(rounds[1] * 2 <= rounds[0], "{rounds:?}");
+}
+
+/// `GpuSolver::new_auto_from` accepts a prebuilt `GpuReady::of_new` (while
+/// still rejecting it if the solver mutated since) and respects `budget_bytes`
+/// by stepping down to low-memory layouts or refusing below the floor.
+#[test]
+fn gpu_new_auto_from_reuses_ready_and_respects_budget() {
+    use solver::{
+        gpu::{estimate_low_memory_bytes, estimate_resident_bytes, GpuReady},
+        Storage,
+    };
+
+    let spot = Arc::new(
+        Spot::new(SpotConfig {
+            board: "KsQs2d".to_string(),
+            range_oop: "AA,KK,QQ,JJ,TT,99,AKs,AQs,JTs,87s,AKo".to_string(),
+            range_ip: "AA,QQ,TT,77,55,AQs,KQs,QJs,98s,AQo".to_string(),
+            tree: TreeConfig {
+                starting_pot: 10.0,
+                effective_stack: 40.0,
+                oop: [
+                    sizing("50", "2.5x"),
+                    sizing("50", "2.5x"),
+                    sizing("50", "2.5x"),
+                ],
+                ip: [
+                    sizing("50", "2.5x"),
+                    sizing("50", "2.5x"),
+                    sizing("50", "2.5x"),
+                ],
+                ..Default::default()
+            },
+        })
+        .unwrap(),
+    );
+
+    let fresh = Solver::with_storage(spot.clone(), Storage::Compressed);
+    let normal_need = estimate_resident_bytes(&spot, fresh.use_isomorphism);
+    let floor = estimate_low_memory_bytes(&spot, fresh.use_isomorphism, Storage::Compressed);
+    assert!(
+        floor < normal_need,
+        "expected low-memory floor {floor} < resident {normal_need}"
+    );
+
+    let ready = GpuReady::of_new(&fresh).expect("fresh solver yields GpuReady");
+    let mut with_ready = GpuSolver::new_auto_from(&fresh, normal_need, Some(ready)).unwrap();
+    let mut plain = GpuSolver::new_auto(&fresh, normal_need).unwrap();
+    assert!(with_ready.groups().is_empty() && !with_ready.terminal_scratch());
+    assert!(with_ready.small_numbers().is_none());
+    assert_eq!(with_ready.device_bytes(), plain.device_bytes());
+    for _ in 0..20 {
+        with_ready.iterate().unwrap();
+        plain.iterate().unwrap();
+    }
+    let e_ready = with_ready.exploitability(&fresh).unwrap();
+    let e_plain = plain.exploitability(&fresh).unwrap();
+    assert!(
+        (e_ready - e_plain).abs() < 1e-6,
+        "with_ready {e_ready} vs plain {e_plain}"
+    );
+    drop((with_ready, plain));
+
+    let mut iterated = Solver::with_storage(spot.clone(), Storage::Compressed);
+    let stale = GpuReady::of_new(&iterated).expect("fresh solver yields GpuReady");
+    for _ in 0..5 {
+        iterated.iterate();
+    }
+    let mut from_stale = GpuSolver::new_auto_from(&iterated, normal_need, Some(stale)).unwrap();
+    let mut from_plain = GpuSolver::new_auto(&iterated, normal_need).unwrap();
+    assert_eq!(from_stale.iteration, 5);
+    let e_stale = from_stale.exploitability(&iterated).unwrap();
+    let e_ref = from_plain.exploitability(&iterated).unwrap();
+    assert!(
+        (e_stale - e_ref).abs() < 1e-6,
+        "stale ready must upload non-blank arenas: {e_stale} vs {e_ref}"
+    );
+    drop((from_stale, from_plain));
+
+    let mut tight =
+        GpuSolver::new_auto_from(&fresh, normal_need - 1, GpuReady::of_new(&fresh)).unwrap();
+    assert!(
+        tight.small_numbers().is_some() || tight.terminal_scratch() || !tight.groups().is_empty(),
+        "tight budget must step down from normal resident layout"
+    );
+    assert!(tight.device_bytes().total() <= normal_need - 1);
+    for _ in 0..5 {
+        tight.iterate().unwrap();
+    }
+    assert!(tight.exploitability(&fresh).unwrap().is_finite());
+    drop(tight);
+
+    assert!(
+        GpuSolver::new_auto_from(&fresh, floor - 1, GpuReady::of_new(&fresh)).is_err(),
+        "budget below low-memory floor must be rejected"
+    );
+}
+
+/// When the host restarted for a profile lock (clearing the hero's regrets and
+/// bumping `average_epoch`) before an in-place GPU lock update failed,
+/// `sync_regrets` must restore the villain's baseline regrets without
+/// clobbering the hero's cleared regrets.
+#[test]
+fn gpu_sync_regrets_preserves_forgotten_hero_after_restart() {
+    use solver::{query::PostflopStats, Storage};
+
+    let spot = Arc::new(
+        Spot::new(SpotConfig {
+            board: "Kh9d5c2h".to_string(),
+            range_oop: "AA,KK,99,AK,KQ,QJs,JTs,T8s,76s,A5s".to_string(),
+            range_ip: "AK,KQ,KJ,QQ,JJ,TT,A9s,98s,55".to_string(),
+            tree: TreeConfig {
+                starting_pot: 100.0,
+                effective_stack: 200.0,
+                oop: [sizing("", ""), sizing("75", ""), sizing("75", "")],
+                ip: [sizing("", ""), sizing("75", ""), sizing("75", "")],
+                ..Default::default()
+            },
+        })
+        .unwrap(),
+    );
+
+    let mut host = Solver::with_storage(spot.clone(), Storage::Compressed);
+    let mut gpu = GpuSolver::new(&host).unwrap();
+    for _ in 0..30 {
+        gpu.iterate().unwrap();
+    }
+    gpu.sync_strategy(&mut host).unwrap();
+
+    let villain = 1;
+    let hero = 1 - villain;
+    let stats = PostflopStats {
+        contextual_betting: None,
+        cbet: [60.0, 55.0, 50.0],
+        fold_to_bet: [70.0, 70.0, 75.0],
+        fold_to_pot: None,
+        raise_bet: 0.0,
+        donk: 30.0,
+        bet_size: "min".into(),
+        lead: None,
+        stab: None,
+        bet_pct: None,
+    };
+    host.lock_profile(villain, &stats, None).unwrap();
+    host.restart_after_locks(gpu.iteration);
+    assert_ne!(gpu.average_epoch(), host.average_epoch);
+    assert!(
+        host.regrets[hero].is_blank(),
+        "restart_after_locks should clear hero regrets"
+    );
+
+    gpu.sync_regrets(&mut host).unwrap();
+    assert!(
+        host.regrets[hero].is_blank(),
+        "sync_regrets must preserve hero's cleared regrets across epoch mismatch"
+    );
+    assert!(
+        !host.regrets[villain].is_blank(),
+        "sync_regrets must still restore villain's baseline regrets"
+    );
+
+    // A trust level set after the lock restarts once more.
+    host.set_trust(Some(0.5)).unwrap();
+    gpu.sync_regrets(&mut host).unwrap();
+    assert!(
+        host.regrets[hero].is_blank(),
+        "a second restart must not bring the hero's old regrets back"
+    );
+
+    let mut same_epoch = Solver::with_storage(spot, Storage::Compressed);
+    gpu.sync_regrets(&mut same_epoch).unwrap();
+    assert!(
+        !same_epoch.regrets[0].is_blank() && !same_epoch.regrets[1].is_blank(),
+        "same-epoch sync_regrets must copy both players' regrets"
+    );
+}
+
+/// Two restarts on the host before `GpuSolver::update_locks` (a profile lock's
+/// `restart_after_locks`, which forgets hero regrets, followed by `set_trust`,
+/// which overwrites `kept.forgot` with `None`) must still zero hero device
+/// regrets via `regret_epoch`.
+#[test]
+fn gpu_double_restart_still_zeroes_hero_regrets() {
+    use solver::query::PostflopStats;
+    let spot = Arc::new(
+        Spot::new(SpotConfig {
+            board: "Ks9h5d3c2s".to_string(),
+            range_oop: "AA,KK,99,AK,KQ,KJs,K9s,QJ,JT,T8s,76s,A4s,64s".to_string(),
+            range_ip: "AK,KQ,KJ,KT,QQ,JJ,TT,99,A9s,98s,55,QJs".to_string(),
+            tree: TreeConfig {
+                starting_pot: 100.0,
+                effective_stack: 300.0,
+                oop: [sizing("", ""), sizing("", ""), sizing("75", "100")],
+                ip: [sizing("", ""), sizing("", ""), sizing("75", "100")],
+                ..Default::default()
+            },
+        })
+        .unwrap(),
+    );
+    let mut host = Solver::new(spot);
+    let mut gpu = GpuSolver::new(&host).unwrap();
+    for _ in 0..40 {
+        gpu.iterate().unwrap();
+    }
+    gpu.sync_to_cpu(&mut host).unwrap();
+    assert!(
+        !host.regrets[0].is_blank(),
+        "hero regrets should be populated before restart"
+    );
+
+    let profile = PostflopStats {
+        contextual_betting: None,
+        cbet: [60.0, 55.0, 50.0],
+        fold_to_bet: [70.0, 70.0, 75.0],
+        fold_to_pot: None,
+        raise_bet: 0.0,
+        donk: 30.0,
+        bet_size: "min".into(),
+        lead: None,
+        stab: None,
+        bet_pct: None,
+    };
+    host.lock_profile(1, &profile, None).unwrap();
+    host.restart_after_locks(gpu.iteration);
+    assert!(host.regrets[0].is_blank(), "host cleared hero regrets");
+    // Second restart before GPU sees the first overwrites `kept.forgot`.
+    host.set_trust(Some(0.5)).unwrap();
+
+    gpu.update_locks(&host).unwrap();
+    gpu.sync_to_cpu(&mut host).unwrap();
+    assert!(
+        host.regrets[0].is_blank(),
+        "double restart before update_locks must still zero hero device regrets"
+    );
+    assert!(
+        !host.regrets[1].is_blank(),
+        "villain device regrets should be preserved"
+    );
+
+    // Once `regret_epoch` is synced, another `update_locks` must not re-zero.
+    gpu.iterate().unwrap();
+    gpu.update_locks(&host).unwrap();
+    gpu.sync_to_cpu(&mut host).unwrap();
+    assert!(
+        !host.regrets[0].is_blank(),
+        "in-sync regret_epoch must not re-zero hero regrets"
+    );
 }

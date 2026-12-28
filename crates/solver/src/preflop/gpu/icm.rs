@@ -1,8 +1,10 @@
 //! ICM payoffs on the GPU. Before each traverser's terminal pass,
 //! `pf_icm_prepare` (icm.cu) rewrites that traverser's pot amounts and
 //! investments so the chip-EV terminal kernels return ICM values; see
-//! `IcmTables` in preflop/icm.rs for the model and the CPU reference. With
-//! bounties `pf_icm_split` then adds what split all-ins are worth.
+//! `IcmTables` in preflop/icm.rs for the model and the CPU reference. When
+//! two-player all-ins have a non-zero split-pot correction (non-linear ICM
+//! payouts, bounties, or a side game), `pf_icm_split` then adds what split
+//! all-ins are worth.
 use super::*;
 
 pub(super) struct IcmGpu {
@@ -25,10 +27,14 @@ pub(super) struct IcmGpu {
     d_a_values: CudaSlice<f32>,
     d_weight: CudaSlice<f32>,
     d_pot: CudaSlice<f32>,
+    /// The pot before rake over the pot after it.
+    d_gross: CudaSlice<f32>,
     d_commit: CudaSlice<f32>,
     d_wins: CudaSlice<f32>,
-    /// All-ins between two players in a game with bounties (none without).
-    split_count: u32,
+    d_needs_odds: CudaSlice<u32>,
+    /// All-ins between two players with a non-zero split-pot correction
+    /// (none in affine ICM without bounties).
+    pub(super) split_count: u32,
     d_split_terms: CudaSlice<u32>,
     d_split: CudaSlice<f32>,
     /// Chance of a split per pair of classes, the blockers' weights and the
@@ -42,13 +48,12 @@ impl IcmGpu {
     /// Device bytes the tables need, for the VRAM estimate.
     pub(super) fn bytes(s: &PreflopSolver) -> usize {
         let Some(t) = s.icm.as_ref() else { return 0 };
-        let summary = s.icm_summary().map_or(0, |x| x.outcomes);
         let terms = t.terminal_count();
-        terms * (36 + 8 * s.n)
-            + summary * (4 + 4 * s.n)
+        terms * (44 + 8 * s.n)
+            + t.outcomes() * (4 + 4 * s.n)
             + terms * 16 * 4
             + NUM_CLASSES * NUM_CLASSES * 4
-            + if s.cfg.has_bounties() {
+            + if t.has_splits() {
                 terms * 4 * (s.n + 1) + 3 * NUM_CLASSES * NUM_CLASSES * 4
             } else {
                 0
@@ -103,7 +108,7 @@ impl IcmGpu {
         let module = ctx.load_module(ptx).map_err(e)?;
         let nonempty = |v: &[u32]| if v.is_empty() { vec![0u32] } else { v.to_vec() };
         let nonempty_f = |v: &[f32]| if v.is_empty() { vec![0f32] } else { v.to_vec() };
-        // Tables of 169 x 169 only a game with bounties reads.
+        // Tables of 169 x 169 that only a game with split terms reads.
         let (mut ties, mut deals, mut tied) = (vec![0f32], vec![0f32], vec![0f32]);
         if !flat.split_terms.is_empty() {
             ties = crate::preflop::equity::TieTable::standard().t.clone();
@@ -152,8 +157,10 @@ impl IcmGpu {
             d_a_values: stream.clone_htod(&nonempty_f(&flat.a_values)).map_err(e)?,
             d_weight: stream.clone_htod(&nonempty_f(&flat.weight)).map_err(e)?,
             d_pot: stream.clone_htod(&nonempty_f(&flat.pot)).map_err(e)?,
+            d_gross: stream.clone_htod(&nonempty_f(&flat.gross)).map_err(e)?,
             d_commit: stream.clone_htod(&nonempty_f(&flat.commit)).map_err(e)?,
             d_wins: stream.clone_htod(&nonempty_f(&flat.wins)).map_err(e)?,
+            d_needs_odds: stream.clone_htod(&nonempty(&flat.needs_odds)).map_err(e)?,
         }))
     }
 }
@@ -197,6 +204,8 @@ impl PreflopGpu {
                 .arg(&has_split)
                 .arg(&icm.d_split)
                 .arg(&icm.d_ties)
+                .arg(&icm.d_gross)
+                .arg(&icm.d_needs_odds)
                 .arg(&mut self.d_pots)
                 .arg(&mut self.d_potg)
                 .arg(&mut self.d_inv)
@@ -211,8 +220,9 @@ impl PreflopGpu {
         Ok(())
     }
 
-    /// Add what split all-ins are worth to traverser p, in a game with
-    /// bounties. Runs after the showdown kernels, before blockers rescale.
+    /// Add what split all-ins are worth to traverser p, when split-pot
+    /// corrections are active. Runs after the showdown kernels, before
+    /// blockers rescale.
     pub(super) fn icm_split(&mut self, p: i32) -> Result<(), String> {
         let Some(icm) = &self.icm else { return Ok(()) };
         if icm.split_count == 0 {

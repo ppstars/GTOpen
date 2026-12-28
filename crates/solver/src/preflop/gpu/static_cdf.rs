@@ -824,11 +824,8 @@ fn c24_four_sample_prefixes_and_hands() {
 
 #[cfg(all(test, feature = "preflop-research"))]
 fn table(kind: usize) -> CoupledDeck {
-    let mut d = CoupledDeck {
-        order: vec![0; SAMPLES * 169],
-        lower: vec![0; SAMPLES * 169],
-        upper: vec![0; SAMPLES * 169],
-    };
+    let zeros = || vec![0; SAMPLES * 169];
+    let mut d = CoupledDeck::with_tables(zeros(), zeros(), zeros());
     for s in 0..SAMPLES {
         let mut lo = 0;
         while lo < 169 {
@@ -890,7 +887,11 @@ fn fault(g: &PreflopGpu, stage: u32) -> Result<(), String> {
     ))
 }
 fn integrated_source() -> Result<String, String> {
-    let control = narrow_offsets::source(&exact_reuse::kernel_source(true)?, true)?.replace("\r\n", "\n");
+    integrated(&exact_reuse::kernel_source(true)?)
+}
+/// `integrated_source` from the exact-reuse program.
+pub(super) fn integrated(reuse: &str) -> Result<String, String> {
+    let control = narrow_offsets::source(reuse, true)?.replace("\r\n","\n");
     let mut candidate = source(&control);
     let start = control
         .find("extern \"C\" __global__ void pf_exact_reuse_terminal(")

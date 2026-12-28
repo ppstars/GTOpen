@@ -1,6 +1,6 @@
 # Using GTOpen
 
-The details behind the [README](../README.md)'s tour: units, preflop sizes and values, player models, reports, and how far to trust each kind of result.
+The details behind the [README](../README.md)'s tour: units, preflop sizes and values, player models, reports, your own hands, and how far to trust each kind of result.
 
 ## Units
 
@@ -24,12 +24,24 @@ The details behind the [README](../README.md)'s tour: units, preflop sizes and v
 
 **Straddle.** Pick one in the **Straddle** list and enter its size (default **2 bb**, tables of 3 to 9 players): the first seat (UTG), two or three straddles in a row from UTG, the button with the small blind acting first, the button with UTG acting first, or another seat. The line under the list says who posts, who acts first and the smallest legal open, and opens to change who posts, who acts first and each amount. The last straddler acts last before the flop and keeps the final check/raise option. All sizes stay in the original big blind: a 2 bb straddle needs an ordinary opening raise of at least 4 bb. [Straddle types, rules and limits](straddles.md).
 
+### Node locking
+
+Follow the strip to a decision and open **NODE LOCKING**, beside the chart in a wide window and above it in a narrower one. Type how often the player takes each action and press **LOCK RANGE**, then **RE-SOLVE**. Everyone else adjusts to the lock, and the strip shows each percentage before and after.
+
+- **Whole range or single hands.** Click hands in the chart to lock only those. `Esc` drops the picks.
+- **Which hands move.** **Least EV loss** moves the hands that lose least by it. **Scale** changes every hand in proportion, and does little where most hands always play the same way.
+- **Freeze** keeps a decision exactly as it is played now.
+- The locks are listed above the chart: click one to go there, × to take it off. Undo, redo and clear all are there too, and a saved game keeps its locks.
+- **OLD SOLVE** means the numbers on screen are from before the last change. Press RE-SOLVE.
+
+A lock holds at that one decision, on that exact line. For a player who is off everywhere, use a player model.
+
 ### How hands are valued
 
 The Preflop Lab does not play out the flop, turn and river. It estimates what each hand is worth once the flop comes:
 
 - **Two-player flops** use **learned flop values**: a neural net (the leaf net, `cache/leaf_net_v4.bin`) trained on exact flop solves. It values hands by how they play after the flop and counts rake on the final pot.
-- **Three-player flops** use a second net (`cache/leaf_net_3p_v1.bin`) trained on solved three-player flops, except in games with tournament payouts. Without it a three-way flop was valued as if everyone checked to showdown, which gives every hand its full share of the pot and made calls into three-way pots look too good.
+- **Three-player flops** use a second net (`cache/leaf_net_3p_v1.bin`) trained on solved three-player flops. With tournament payouts its share of the pot is turned into prize money. Without it a three-way flop was valued as if everyone checked to showdown, which gives every hand its full share of the pot and made calls into three-way pots look too good.
 - **Tournament payouts and bounties** use one more net on two-player flops (`cache/leaf_net_icm_v1.bin`), trained on flops solved for prize money: it knows that players take fewer risks near the money and more when a bounty can be won.
 - **Pots with four or more players and all-in pots** use a simpler estimate.
 - **Blockers** are on for every new game, tournament payouts included: each hand accounts for the cards it takes away from the other players' ranges.
@@ -66,6 +78,7 @@ To study such a line, give that seat a player model that takes the action, then 
 
 ## Browse Postflop
 
+- **While it solves.** With two or three players, Browse opens by itself once a solve is within about 1.5% of the pot, and the solve goes on to your target. The line above the grid says how accurate the numbers you see are, and they refresh by themselves. With two you can already set locks: the solve starts again with them. WHY and the turn and river reports wait for its end.
 - **Lock box.** Click or drag hands in the grid (none picked means the whole range), type how often they take each action, and press **LOCK**. For a whole range, **Scale**, **Least EV loss** and **Least exploitable** are three ways to choose which hands shift; hover each to read what it does.
 - **Lock by group.** Set FILTERS (top pair, flush draws, one suit) and choose "the hands your filters show".
 - **Locks list.** On the HANDS OF line above the grid, each lock is a chip that says who, where and what. Click one to go there, or remove it with its ×. Undo and redo lock edits with the buttons or Ctrl+Z / Ctrl+Shift+Z.
@@ -76,8 +89,10 @@ To study such a line, give that seat a player model that takes the action, then 
   - The model's **postflop tendencies** (in the player editor) are used only here and in a vs-villain report. Without Play as model the seat plays the flop like a solver.
   - **Lead %** is how often the player bets first into whoever made the last bet or raise. **Stab %** is how often they bet once that player has checked, or when nobody raised.
   - **Usual bet, % of pot** puts their bets and raises on the nearest size on your menu. A player set to 75 shoves only when all-in is the nearest size.
-  - A model saved before these boxes has one number for lead and stab and always uses the smallest or the largest size. It plays as it did until you edit it.
+  - A model saved before these boxes has one number for lead and stab and always uses the smallest or the largest size, until you edit it.
+  - **Fold vs bet %** is for the usual bet: about 40% of the pot on the flop, 55% on the turn and half on the river. They fold more to a bigger bet and less to a smaller one, [as players do](bet_sizes.md). An all-in counts as a bet half its size, a raise of their own bet as one about a quarter of its size. **Fold vs pot-size bet %** is a player's own number for big bets. Leave it empty for one who reacts like most. This goes for models you saved earlier too; a solve that has a model on it keeps what it was solved with.
 - **Find best size** (Actions panel, at OOP's first flop decision or IP's after a check) searches for the best single bet size on the current board.
+- **Copy range.** The button on the line above the grid copies the hands that get to this decision as text, or only those that take one action, for Setup's range box or another program. "range" in its menu is what is left of each hand after the action, "strategy" how often a hand takes it: 55 that is opened 43% of the time and then calls a 3-bet 70% of the time is 0.3 in the calling range and 0.7 in the strategy. In EXPLOIT it copies the best reply that the grid shows. The Preflop Lab has the same button above its chart.
 
 ## Postflop Reports
 
@@ -95,6 +110,18 @@ Reports use the configuration in **Setup/Solve Postflop** and solve each flop in
 - **Open in Browse** rebuilds and solves the selected report spot; it does not load a stored full solve. Match the board, action line, sizes, and modeling assumptions when comparing frequencies. Different convergence targets can still produce differences.
 
 The players are named by seat (BB, BTN) when the report's spot knows the seats, otherwise OOP and IP. Sorted by board rank, the chart names each run of flops with the same high card under its bars. Use **Group by → High card** in Chart or Table, click column headings to sort, or switch to Hand classes and Textures. Hover a strategy bar for every action's frequency, including zeroes. Search and delete completed reports from the library.
+
+## My Hands
+
+**Files it reads.** Drop in the hand history files as your poker site writes them, several at once if you like. My Hands reads PokerStars, GGPoker, CoinPoker, Winamax, Betclic, Ignition, Bovada, Bodog, 888poker, partypoker, ACR and the other rooms of its network, and the iPoker rooms, whose files end in `.xml`. Betclic sends your hands as a `.zip`: unpack it and drop the `.txt` files in it. A file from another site works when a converter has turned it into PokerStars text.
+
+**Hands that are left out.** Only no-limit hold'em with up to nine players is read. Omaha, limit hold'em and other games are counted and left out.
+
+**Hands that are listed but not checked.** Their row says **not checked**. Point at it to see why: somebody straddled or posted an extra blind, for example, or the file does not show your own cards. "The amounts do not add up" means GTOpen counted the chips of the hand, and they do not fit what the file says was bet or won. A wrong pot would give you a wrong answer, so the hand is not checked.
+
+**Ignition, Bovada and Bodog.** Their files show everybody's cards. GTOpen keeps yours, and those of the players who were still in at the showdown.
+
+**Knockout tournaments.** Each player's own bounty is used only from PokerStars and Betclic files. The other sites do not write what a bounty was at the start, so there the bounties of the game you have open count. In Betclic's Smash Knockout lots are drawn for how much of a bounty is paid. On average that is the whole bounty, so it counts like in any progressive knockout.
 
 ## Saving
 
@@ -117,4 +144,4 @@ Saved solves use GTOpen's own format.
 - **Preflop** uses an approximate continuation model (see [How hands are valued](#how-hands-are-valued)). It does not solve the full multiway game through the river, and overlapping tight ranges in pots of three or more can still expose card-removal errors. [Model details](technical_reference.md#preflop-continuation-model).
 - **Rare preflop lines are not solved**; see [Lines the solution never plays](#lines-the-solution-never-plays).
 - **Player models** combine observations and inference. Sparse or unsupported situations need estimates; a dataset label is not proof that every displayed hand frequency was observed.
-- **3-way postflop** is in beta. Set **Players** to 3 on the Setup/Solve Postflop page. Node locking, find best size, the turn and river reports and Reports are for two players only for now.
+- **3-way postflop** is in beta. Set **Players** to 3 on the Setup/Solve Postflop page. Supports full CPU/GPU solving, Exploit, and node locking; find best size, Why, the turn and river reports and Reports are for two players only for now.

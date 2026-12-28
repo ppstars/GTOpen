@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    game::{fold_cfv, showdown_cfv, Dealt, Spot},
+    game::{Dealt, Spot},
     scratch::{Buf, Scratch},
     store::{Storage, Store},
     tree::{Node, KIND_ACTION, KIND_CHANCE, KIND_TERM_FOLD, KIND_TERM_SHOWDOWN, SENTINEL},
@@ -18,9 +18,13 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Algorithm {
-    /// Discounted CFR (Brown & Sandholm): alpha=1.5, beta=0, gamma=4 (the
-    /// paper's 2 needs about a tenth more iterations here, see `Discounts`).
+    /// Discounted CFR (Brown & Sandholm) with beta=0, an alpha that grows from
+    /// 1.1 to 1.6 and gamma=4 (the paper's 1.5 and 2 need more iterations here,
+    /// see `Discounts`).
     Dcfr,
+    /// `Dcfr` with the published alpha of 1.5 in every iteration, see
+    /// `published`.
+    DcfrPublished,
     /// CFR+ style: regrets floored at zero, quadratic strategy averaging.
     CfrPlus,
     /// Predictive CFR+ (Farina, Kroer & Sandholm): CFR+ regret flooring, with
@@ -34,6 +38,7 @@ impl Algorithm {
     pub fn name(self) -> &'static str {
         match self {
             Algorithm::Dcfr => "dcfr",
+            Algorithm::DcfrPublished => "dcfr-published",
             Algorithm::CfrPlus => "cfr+",
             Algorithm::PcfrPlus => "pcfr+",
         }
@@ -42,9 +47,20 @@ impl Algorithm {
     pub fn parse(s: &str) -> Result<Algorithm, String> {
         match s.to_ascii_lowercase().replace(['-', '_', '+'], "").as_str() {
             "dcfr" => Ok(Algorithm::Dcfr),
+            "dcfrpublished" => Ok(Algorithm::DcfrPublished),
             "cfr" | "cfrplus" => Ok(Algorithm::CfrPlus),
             "pcfr" | "pcfrplus" => Ok(Algorithm::PcfrPlus),
             _ => Err(format!("unknown algorithm {s:?} (use dcfr, cfr+ or pcfr+)")),
+        }
+    }
+
+    /// The same with the published alpha: for solves of more than two players
+    /// (`Discounts::multiway`), and for one whose play after a number of
+    /// iterations is compared between versions.
+    pub fn published(self) -> Algorithm {
+        match self {
+            Algorithm::Dcfr => Algorithm::DcfrPublished,
+            other => other,
         }
     }
 }
@@ -56,6 +72,12 @@ pub struct Discounts {
     pub strat: f32,
 }
 
+/// What is left of a positive regret after iteration `t`: t^a / (t^a + 1).
+fn kept(t: f64, a: f64) -> f32 {
+    let ta = t.powf(a);
+    (ta / (ta + 1.0)) as f32
+}
+
 impl Discounts {
     /// Iteration `t` of a solve that starts with `board_cards` cards dealt.
     /// One that starts on the river counts iteration t as t^2, as the paper
@@ -64,10 +86,14 @@ impl Discounts {
     /// iterations keeps more of them: with t^4 such rivers took up to four
     /// times the iterations, and ordinary rivers, solved in a moment, only
     /// gained a tenth. Turns and flops with such ranges break even.
+    ///
+    /// Its regrets keep the published alpha of 1.5 as well: the growing one of
+    /// `for_iteration` saved a river 6% on average and cost some a third more.
     pub fn for_solve(algo: Algorithm, board_cards: usize, t: u32) -> Discounts {
         let mut d = Self::for_iteration(algo, t);
-        if algo == Algorithm::Dcfr && board_cards == 5 {
+        if matches!(algo, Algorithm::Dcfr | Algorithm::DcfrPublished) && board_cards == 5 {
             let t = t as f64;
+            d.pos = kept(t, 1.5);
             d.strat = (t / (t + 1.0)).powi(2) as f32;
         }
         d
@@ -88,15 +114,38 @@ impl Discounts {
         self
     }
 
+    /// The two for three and four players, with the published alpha. On seven
+    /// turns of three players the growing one of `for_iteration` took as many
+    /// iterations (655 against 630 to 0.3% of the pot, 1,080 against 1,120 to
+    /// 0.1%), and after a lock it took more (1,205 against 1,090 over 16 locks
+    /// on four turns; 2026-12-28). Four players were not tried.
+    pub fn multiway(algo: Algorithm, board_cards: usize, t: u32, ahead: u32) -> Discounts {
+        let algo = algo.published();
+        Self::for_solve(algo, board_cards, t).regrets_ahead(algo, t, ahead)
+    }
+
     /// Iteration `t` of a solve from the flop or the turn. The engines go
-    /// through `for_solve`.
+    /// through `for_solve` and `multiway`.
     pub fn for_iteration(algo: Algorithm, t: u32) -> Discounts {
         let t = t as f64;
         match algo {
-            Algorithm::Dcfr => {
-                let ta = t.powf(1.5);
+            Algorithm::Dcfr | Algorithm::DcfrPublished => {
+                // A small a forgets the play of the first iterations sooner.
+                // Regrets that shrink as fast as new ones come in let the play
+                // of a line swing later on, so a grows from 1.1 to 1.6 over 80
+                // iterations. Against the published 1.5 (2026-12-28), to 0.3%
+                // of the pot: 22% fewer iterations on 12 turns and 13% on 3
+                // flops of single-raised pots with deep stacks, 9% on 4 turns
+                // and 2% on 2 flops of 3-bet pots, 7% on 3 flops with short
+                // stacks. To 0.1%: 25% fewer on the 12 turns, 3% more on the
+                // 4. Narrow ranges (13 spots, 4-bet pots and the like,
+                // 2026-12-25): 2 and 3% fewer to 0.3 and 0.1%.
+                let a = match algo {
+                    Algorithm::DcfrPublished => 1.5,
+                    _ => 1.1 + 0.5 * (t / 80.0).min(1.0),
+                };
                 Discounts {
-                    pos: (ta / (ta + 1.0)) as f32,
+                    pos: kept(t, a),
                     neg: 0.5,
                     // Iteration t counts t^4 in the average strategy. Measured
                     // against t^2 (2026-12-23, issue #78): 7 to 15% fewer
@@ -314,6 +363,10 @@ pub struct Solver {
     /// a GPU solve holding its own arenas can restart too
     /// (`GpuSolver::update_locks`).
     pub average_epoch: u32,
+    /// Per-player counter bumped whenever `Solver::restart` clears that
+    /// player's regrets, so a GPU solve that misses an intermediate restart
+    /// still zeroes `d_regrets[p]` in `GpuSolver::update_locks`.
+    pub(crate) regret_epoch: [u32; 2],
     /// What the latest restart left of the solve.
     pub(crate) kept: crate::rnr::Kept,
     /// A lock was set, changed or removed since the last solve step: what the
@@ -472,6 +525,7 @@ impl Solver {
             trust: None,
             free_arenas: None,
             average_epoch: 0,
+            regret_epoch: [0; 2],
             kept: Default::default(),
             locks_moved: false,
             carried: false,
@@ -553,13 +607,7 @@ impl Solver {
 
     /// Safely decode one action node's slice from `store` into `out` (`na * nh`),
     /// resolving `CompactIso` canonical offsets and twin permutations.
-    pub(crate) fn read_node_f32(
-        &self,
-        store: &Store,
-        node_idx: u32,
-        node: &Node,
-        out: &mut [f32],
-    ) {
+    pub(crate) fn read_node_f32(&self, store: &Store, node_idx: u32, node: &Node, out: &mut [f32]) {
         let Some((src_idx, src_off, perm_k)) = self.resolve_store_node(node_idx, node) else {
             out.fill(0.0);
             return;
@@ -604,7 +652,10 @@ impl Solver {
         };
         let new_regrets = [signed(ds[0]), signed(ds[1])];
         let new_strat = [unsigned(ds[0]), unsigned(ds[1])];
-        let mut new_preds = self.preds.as_ref().map(|_| Box::new([signed(ds[0]), signed(ds[1])]));
+        let mut new_preds = self
+            .preds
+            .as_ref()
+            .map(|_| Box::new([signed(ds[0]), signed(ds[1])]));
         let mut buf = Vec::new();
         for idx in 0..num_nodes {
             let src_off = iso.node_off[idx];
@@ -674,6 +725,7 @@ impl Solver {
             trust: None,
             free_arenas: None,
             average_epoch: self.average_epoch,
+            regret_epoch: self.regret_epoch,
             kept: self.kept,
             locks_moved: self.locks_moved,
             carried: self.carried,
@@ -687,6 +739,26 @@ impl Solver {
             #[cfg(test)]
             traversal_visits: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Reset a fresh solve back to iteration 0 (e.g. if a first-pass warm
+    /// start cannot be uploaded to the card and the solve must fall back to
+    /// starting from nothing).
+    pub fn reset_cold(&mut self) {
+        self.regrets[0].clear();
+        self.regrets[1].clear();
+        self.strat[0].clear();
+        self.strat[1].clear();
+        if let Some(p) = &mut self.preds {
+            for s in p.iter_mut() {
+                s.clear();
+            }
+        }
+        self.free_arenas = None;
+        self.iteration = 0;
+        self.carried = false;
+        self.regrets_ahead = 0;
+        self.sym_dirty = false;
     }
 
     /// Forget what was learned at every decision from `node_idx` down (the
@@ -1067,11 +1139,8 @@ impl Solver {
                     .zip(vals.chunks_exact(nh).zip(sq.chunks_exact(nh)))
                     .zip(sbuf.chunks_exact_mut(nh).zip(sigma.chunks_exact(nh)))
                 {
-                    for (((&qv, rb), &v), &o) in rq_row
-                        .iter()
-                        .zip(rb_row.iter_mut())
-                        .zip(v_row)
-                        .zip(out)
+                    for (((&qv, rb), &v), &o) in
+                        rq_row.iter().zip(rb_row.iter_mut()).zip(v_row).zip(out)
                     {
                         let d = if qv > 0 { d_pos } else { d_neg };
                         let nr = qv as f32 * kr * d + (v - o);
@@ -1145,7 +1214,17 @@ impl Solver {
         out: &mut [f32],
     ) {
         let mut scratch = Scratch::new();
-        self.cfr_s(node_idx, p, reach_p, reach_o, dealt, disc, free, out, &mut scratch);
+        self.cfr_s(
+            node_idx,
+            p,
+            reach_p,
+            reach_o,
+            dealt,
+            disc,
+            free,
+            out,
+            &mut scratch,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1178,39 +1257,17 @@ impl Solver {
         let spot = &*self.spot;
         match node.kind {
             KIND_TERM_FOLD => {
-                let amount = spot.fold_payoff(node_idx, node, p);
-                fold_cfv(
-                    &spot.hands[p],
-                    &spot.hands[1 - p],
-                    reach_o,
-                    &spot.same_combo[p],
-                    amount,
-                    out,
-                );
+                spot.fold_values(node_idx, node, p, reach_o, out);
             }
             KIND_TERM_SHOWDOWN => {
-                let eval = spot.river.get(&dealt);
-                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(node_idx, node, p);
-                showdown_cfv(
-                    eval,
-                    p,
-                    &spot.hands[p],
-                    &spot.hands[1 - p],
-                    reach_o,
-                    &spot.same_combo[p],
-                    t_win,
-                    t_lose,
-                    t_tie,
-                    out,
-                );
+                spot.showdown_values(node_idx, node, &dealt, p, reach_o, out);
             }
             KIND_CHANCE => {
                 self.chance_node_s(node, p, reach_p, reach_o, dealt, disc, free, out, scratch);
             }
             KIND_ACTION => {
                 let na = node.num_children as usize;
-                let par_actions =
-                    dealt.len == 0 && na > 1 && node.street == spot.tree.root_street;
+                let par_actions = dealt.len == 0 && na > 1 && node.street == spot.tree.root_street;
                 if node.player as usize == p {
                     let nh = spot.hands[p].len();
                     let locked = self.lock_view(node_idx, free).is_some();
@@ -1462,7 +1519,17 @@ impl Solver {
                         }
                     }
                     child_out.fill(0.0);
-                    self.cfr_s(child, p, &rp, &ro, dealt.push(c), disc, free, &mut child_out, scratch);
+                    self.cfr_s(
+                        child,
+                        p,
+                        &rp,
+                        &ro,
+                        dealt.push(c),
+                        disc,
+                        free,
+                        &mut child_out,
+                        scratch,
+                    );
                     for ((o, h), &v) in out.iter_mut().zip(hands_p).zip(child_out.iter()) {
                         if h.mask & cm == 0 {
                             *o += v;
@@ -1488,7 +1555,17 @@ impl Solver {
                         }
                     }
                     child_out.fill(0.0);
-                    self.cfr_s(child, p, &rp, &ro, dealt.push(rep), disc, free, &mut child_out, scratch);
+                    self.cfr_s(
+                        child,
+                        p,
+                        &rp,
+                        &ro,
+                        dealt.push(rep),
+                        disc,
+                        free,
+                        &mut child_out,
+                        scratch,
+                    );
                     for &c in cards {
                         if rep_of[c as usize] != rep {
                             continue;
@@ -1549,7 +1626,17 @@ impl Solver {
                     }
                 }
                 let mut child_out = vec![0.0f32; nh];
-                self.cfr_s(child, p, &rp, &ro, dealt.push(c), disc, free, &mut child_out, &mut local_scratch);
+                self.cfr_s(
+                    child,
+                    p,
+                    &rp,
+                    &ro,
+                    dealt.push(c),
+                    disc,
+                    free,
+                    &mut child_out,
+                    &mut local_scratch,
+                );
                 (c, child_out)
             })
             .collect();
@@ -1928,7 +2015,7 @@ impl Solver {
 
     /// Normalized cumulative strategy of `node` from the strategy arena `store`
     /// at the resolved offset `off`.
-    fn strategy_from_at(&self, store: &Store, off: u64, node: &Node, sigma: &mut [f32]) {
+    pub(crate) fn strategy_from_at(&self, store: &Store, off: u64, node: &Node, sigma: &mut [f32]) {
         let p = node.player as usize;
         let nh = self.spot.hands[p].len();
         let na = node.num_children as usize;
@@ -2101,7 +2188,7 @@ impl Solver {
     /// the node's exact scale).
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn permute_store(
+    pub(crate) unsafe fn permute_store(
         store: &Store,
         src_idx: u32,
         src_off: u64,
@@ -2261,85 +2348,34 @@ impl Solver {
     }
 }
 
-/// Regret matching: sigma[a][i] = max(r,0)/sum, uniform when all non-positive.
-/// Row-major contiguous passes so LLVM auto-vectorizes with AVX2/FMA.
+/// Hands regret matching works on at a time. It goes action by action over a
+/// block of hands, which compiles to vector code; hand by hand it does not.
+/// Each hand's sum still adds its actions in order, so no bit changes.
+const MATCH_BLOCK: usize = 64;
+
+/// Regret matching: sigma proportional to positive regrets, uniform when all
+/// regrets are non-positive.
 pub fn regret_match(regrets: &[f32], na: usize, nh: usize, sigma: &mut [f32]) {
     debug_assert_eq!(regrets.len(), na * nh);
     debug_assert_eq!(sigma.len(), na * nh);
-    if nh == 0 || na == 0 {
-        return;
-    }
-    if na == 1 {
-        sigma.fill(1.0);
-        return;
-    }
-    if na == 2 {
-        let (r0, r1) = regrets.split_at(nh);
-        let (s0, s1) = sigma.split_at_mut(nh);
-        for (((dst0, dst1), &rv0), &rv1) in s0.iter_mut().zip(s1.iter_mut()).zip(r0).zip(r1) {
-            let p0 = if rv0 > 0.0 { rv0 } else { 0.0 };
-            let p1 = if rv1 > 0.0 { rv1 } else { 0.0 };
-            let sum = p0 + p1;
-            if sum > 1e-12 {
-                let inv = 1.0 / sum;
-                *dst0 = p0 * inv;
-                *dst1 = p1 * inv;
-            } else {
-                *dst0 = 0.5;
-                *dst1 = 0.5;
-            }
-        }
-        return;
-    }
-    if na == 3 {
-        let (r0, rest) = regrets.split_at(nh);
-        let (r1, r2) = rest.split_at(nh);
-        let (s0, srest) = sigma.split_at_mut(nh);
-        let (s1, s2) = srest.split_at_mut(nh);
-        for (((((dst0, dst1), dst2), &rv0), &rv1), &rv2) in s0
-            .iter_mut()
-            .zip(s1.iter_mut())
-            .zip(s2.iter_mut())
-            .zip(r0)
-            .zip(r1)
-            .zip(r2)
-        {
-            let p0 = if rv0 > 0.0 { rv0 } else { 0.0 };
-            let p1 = if rv1 > 0.0 { rv1 } else { 0.0 };
-            let p2 = if rv2 > 0.0 { rv2 } else { 0.0 };
-            let sum = p0 + p1 + p2;
-            if sum > 1e-12 {
-                let inv = 1.0 / sum;
-                *dst0 = p0 * inv;
-                *dst1 = p1 * inv;
-                *dst2 = p2 * inv;
-            } else {
-                let u = 1.0 / 3.0;
-                *dst0 = u;
-                *dst1 = u;
-                *dst2 = u;
-            }
-        }
-        return;
-    }
-    for (s, &r) in sigma.iter_mut().zip(regrets) {
-        *s = if r > 0.0 { r } else { 0.0 };
-    }
-    let mut stack = [0.0f32; 1326];
-    let denom = &mut stack[..nh];
-    denom.copy_from_slice(&sigma[..nh]);
-    for row in sigma[nh..].chunks_exact(nh) {
-        for (d, &v) in denom.iter_mut().zip(row) {
-            *d += v;
-        }
-    }
     let u = 1.0 / na as f32;
-    for d in denom.iter_mut() {
-        *d = if *d > 1e-12 { 1.0 / *d } else { 0.0 };
-    }
-    for row in sigma.chunks_exact_mut(nh) {
-        for (s, &iv) in row.iter_mut().zip(denom.iter()) {
-            *s = if iv > 0.0 { *s * iv } else { u };
+    for start in (0..nh).step_by(MATCH_BLOCK) {
+        let w = MATCH_BLOCK.min(nh - start);
+        let mut sum = [0f32; MATCH_BLOCK];
+        for a in 0..na {
+            let row = &regrets[a * nh + start..][..w];
+            for (s, &r) in sum.iter_mut().zip(row) {
+                *s += r.max(0.0);
+            }
+        }
+        let inv = sum.map(|s| 1.0 / s);
+        for a in 0..na {
+            let row = &regrets[a * nh + start..][..w];
+            let out = &mut sigma[a * nh + start..][..w];
+            for i in 0..w {
+                let share = row[i].max(0.0) * inv[i];
+                out[i] = if sum[i] > 1e-12 { share } else { u };
+            }
         }
     }
 }
@@ -2349,27 +2385,24 @@ pub fn regret_match(regrets: &[f32], na: usize, nh: usize, sigma: &mut [f32]) {
 pub fn regret_match_q(q: &[i16], na: usize, nh: usize, sigma: &mut [f32]) {
     debug_assert_eq!(q.len(), na * nh);
     debug_assert_eq!(sigma.len(), na * nh);
-    if nh == 0 || na == 0 {
-        return;
-    }
-    for (s, &qv) in sigma.iter_mut().zip(q) {
-        *s = if qv > 0 { qv as f32 } else { 0.0 };
-    }
-    let mut stack = [0.0f32; 1326];
-    let denom = &mut stack[..nh];
-    denom.copy_from_slice(&sigma[..nh]);
-    for row in sigma[nh..].chunks_exact(nh) {
-        for (d, &v) in denom.iter_mut().zip(row) {
-            *d += v;
-        }
-    }
     let u = 1.0 / na as f32;
-    for d in denom.iter_mut() {
-        *d = if *d > 0.0 { 1.0 / *d } else { 0.0 };
-    }
-    for row in sigma.chunks_exact_mut(nh) {
-        for (s, &iv) in row.iter_mut().zip(denom.iter()) {
-            *s = if iv > 0.0 { *s * iv } else { u };
+    for start in (0..nh).step_by(MATCH_BLOCK) {
+        let w = MATCH_BLOCK.min(nh - start);
+        let mut sum = [0i32; MATCH_BLOCK];
+        for a in 0..na {
+            let row = &q[a * nh + start..][..w];
+            for (s, &v) in sum.iter_mut().zip(row) {
+                *s += v.max(0) as i32;
+            }
+        }
+        let inv = sum.map(|s| 1.0 / s as f32);
+        for a in 0..na {
+            let row = &q[a * nh + start..][..w];
+            let out = &mut sigma[a * nh + start..][..w];
+            for i in 0..w {
+                let share = row[i].max(0) as f32 * inv[i];
+                out[i] = if sum[i] > 0 { share } else { u };
+            }
         }
     }
 }
@@ -2378,29 +2411,93 @@ pub fn regret_match_q(q: &[i16], na: usize, nh: usize, sigma: &mut [f32]) {
 /// regret values; normalized in place.
 pub fn regret_match_inplace(sigma: &mut [f32], na: usize, nh: usize) {
     debug_assert_eq!(sigma.len(), na * nh);
-    if nh == 0 || na == 0 {
-        return;
-    }
-    for s in sigma.iter_mut() {
-        if *s < 0.0 {
-            *s = 0.0;
-        }
-    }
-    let mut stack = [0.0f32; 1326];
-    let denom = &mut stack[..nh];
-    denom.copy_from_slice(&sigma[..nh]);
-    for row in sigma[nh..].chunks_exact(nh) {
-        for (d, &v) in denom.iter_mut().zip(row) {
-            *d += v;
-        }
-    }
     let u = 1.0 / na as f32;
-    for d in denom.iter_mut() {
-        *d = if *d > 1e-12 { 1.0 / *d } else { 0.0 };
+    for start in (0..nh).step_by(MATCH_BLOCK) {
+        let w = MATCH_BLOCK.min(nh - start);
+        let mut sum = [0f32; MATCH_BLOCK];
+        for a in 0..na {
+            let row = &sigma[a * nh + start..][..w];
+            for (s, &r) in sum.iter_mut().zip(row) {
+                *s += r.max(0.0);
+            }
+        }
+        let inv = sum.map(|s| 1.0 / s);
+        for a in 0..na {
+            let row = &mut sigma[a * nh + start..][..w];
+            for i in 0..w {
+                let share = row[i].max(0.0) * inv[i];
+                row[i] = if sum[i] > 1e-12 { share } else { u };
+            }
+        }
     }
-    for row in sigma.chunks_exact_mut(nh) {
-        for (s, &iv) in row.iter_mut().zip(denom.iter()) {
-            *s = if iv > 0.0 { *s * iv } else { u };
+}
+
+#[cfg(test)]
+mod regret_match_tests {
+    use super::*;
+
+    /// Regret matching hand by hand, as it was written before.
+    fn by_hand(regrets: &[f32], na: usize, nh: usize, least: f32) -> Vec<u32> {
+        let mut sigma = vec![0u32; na * nh];
+        for i in 0..nh {
+            let mut sum = 0f32;
+            for a in 0..na {
+                sum += regrets[a * nh + i].max(0.0);
+            }
+            for a in 0..na {
+                let v = if sum > least {
+                    let inv = 1.0 / sum;
+                    regrets[a * nh + i].max(0.0) * inv
+                } else {
+                    1.0 / na as f32
+                };
+                sigma[a * nh + i] = v.to_bits();
+            }
+        }
+        sigma
+    }
+
+    #[test]
+    fn blocks_of_hands_match_as_one_hand_does_to_the_bit() {
+        let mut k = 7u32;
+        let mut next = move || {
+            k = k.wrapping_mul(1664525).wrapping_add(1013904223);
+            k >> 8
+        };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for na in 1..=6 {
+            for nh in [1, 2, 7, 63, 64, 65, 128, 257, 1326] {
+                // a third of the hands have no positive regret
+                let q: Vec<i16> = (0..na * nh)
+                    .map(|k| match next() {
+                        v if (k % nh) % 3 == 0 => -((v % 32768) as i16),
+                        v if v % 5 == 0 => 0,
+                        v => (v % 65535) as u16 as i16,
+                    })
+                    .collect();
+                // ties, both zeros and sums on either side of the threshold
+                let r: Vec<f32> = q
+                    .iter()
+                    .map(|&v| match next() % 8 {
+                        0 => 0.0,
+                        1 => -0.0,
+                        2 => v as f32 * 1e-17,
+                        _ => v as f32 * 0.0137,
+                    })
+                    .collect();
+                let mut got = vec![9.0; na * nh];
+                regret_match_q(&q, na, nh, &mut got);
+                // the integer sums are exact in f32 only below 2^24, which
+                // six actions of at most 32767 stay under
+                let as_f32: Vec<f32> = q.iter().map(|&v| v as f32).collect();
+                assert_eq!(bits(&got), by_hand(&as_f32, na, nh, 0.0), "{na} x {nh}");
+                let want = by_hand(&r, na, nh, 1e-12);
+                regret_match(&r, na, nh, &mut got);
+                assert_eq!(bits(&got), want, "{na} x {nh}");
+                got.copy_from_slice(&r);
+                regret_match_inplace(&mut got, na, nh);
+                assert_eq!(bits(&got), want, "{na} x {nh}");
+            }
         }
     }
 }
@@ -2423,6 +2520,22 @@ mod discount_tests {
             assert_eq!(kept(Algorithm::CfrPlus, cards), power(2));
             assert_eq!(kept(Algorithm::PcfrPlus, cards), power(2));
         }
+    }
+
+    /// What three players and the data pool's check count on: t^1.5 / (t^1.5 + 1)
+    /// from the first iteration on, everything else as in `Dcfr`.
+    #[test]
+    fn the_published_pace_keeps_one_alpha() {
+        let published = Algorithm::Dcfr.published();
+        for (cards, t) in [(3, 1), (3, 9), (4, 25), (3, 400), (5, 9)] {
+            let d = Discounts::for_solve(published, cards, t);
+            let ta = (t as f64).powf(1.5);
+            assert_eq!(d.pos, (ta / (ta + 1.0)) as f32);
+            let ours = Discounts::for_solve(Algorithm::Dcfr, cards, t);
+            assert_eq!((d.neg, d.strat), (ours.neg, ours.strat));
+        }
+        assert_eq!(Algorithm::parse(published.name()), Ok(published));
+        assert_eq!(Algorithm::CfrPlus.published(), Algorithm::CfrPlus);
     }
 
     /// After a first pass the average starts young and the regrets do not.

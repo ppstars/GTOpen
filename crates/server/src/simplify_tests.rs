@@ -16,6 +16,8 @@ use crate::{
 
 fn test_spot(board: &str) -> SpotRequest {
     SpotRequest {
+            seven_deuce: Default::default(),
+            side_gains: Default::default(),
         board: board.to_string(),
         range_oop: "AA,KK,QQ,AKs,AQs,KQs".to_string(),
         range_ip: "AA,KK,QQ,JJ,AQs,AJs,KQs".to_string(),

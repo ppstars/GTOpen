@@ -39,6 +39,7 @@ fn icm() -> PreflopConfig {
         field: vec![],
         field_groups: vec![],
         stack_off: 1.0,
+        stack_off_3p: None,
         bounties: None,
     });
     c
@@ -203,4 +204,72 @@ fn gpu_trust_dial_takes_the_normal_plan_and_full_trust_anchors() {
     plain.set_trust(None).unwrap();
     let mut g = PreflopGpu::new(&plain, 8_000).unwrap();
     assert!(g.trust_readout().is_none());
+}
+
+/// A lock changed with the dial on: hero and free types restart alike on the
+/// host and on the card.
+#[test]
+fn gpu_trust_dial_restarts_after_a_lock_as_the_host_does() {
+    let mut s = hero_vs(base(), 0.6);
+    let mut g = PreflopGpu::new(&s, 8_000).expect("gpu init");
+    for _ in 0..100 {
+        g.iterate(&mut s).unwrap();
+    }
+    g.sync_to_cpu(&mut s).unwrap();
+    s.lock_point(&[], None).unwrap();
+    let mut g = PreflopGpu::new(&s, 8_000).expect("gpu init");
+    let keep = s.restart_after_locks().expect("the lock changed");
+    g.scale_averages(keep).unwrap();
+    let play = |s: &PreflopSolver| -> Vec<(Vec<f32>, Option<Vec<f32>>)> {
+        (0..s.nodes.len())
+            .filter(|&i| s.nodes[i].kind == 0)
+            .map(|i| (s.average_strategy(i), s.free_strategy(i)))
+            .collect()
+    };
+    let host = play(&s);
+    g.sync_to_cpu(&mut s).unwrap();
+    for ((a, fa), (b, fb)) in host.iter().zip(&play(&s)) {
+        assert!(worst(a, b) < 1e-6);
+        assert_eq!(fa.is_some(), fb.is_some());
+        if let (Some(fa), Some(fb)) = (fa, fb) {
+            assert!(worst(fa, fb) < 1e-6);
+        }
+    }
+}
+
+/// A trust game solved on the card, saved, loaded and solved on goes on with
+/// the players that adapt as it left them (issue 348).
+#[test]
+fn gpu_goes_on_from_a_saved_trust_game() {
+    let path = std::env::temp_dir().join(format!("gtopen-gpu-rnr-{}.gtop", std::process::id()));
+    let name = path.to_str().unwrap();
+    let mut s = hero_vs(base(), 0.6);
+    let mut g = PreflopGpu::new(&s, 8_000).expect("gpu init");
+    for _ in 0..200 {
+        g.iterate(&mut s).unwrap();
+    }
+    g.sync_to_cpu(&mut s).unwrap();
+    s.save_game(name).unwrap();
+    let mut back = PreflopSolver::load_game(name, table()).unwrap();
+    assert_eq!((back.trust(), back.iteration), (Some(0.6), 200));
+    let mut h = PreflopGpu::new(&back, 8_000).expect("gpu init");
+    for _ in 0..2 {
+        let (a, b) = (
+            g.trust_readout().unwrap().unwrap(),
+            h.trust_readout().unwrap().unwrap(),
+        );
+        println!("left open {a:?}\nloaded    {b:?}");
+        for (x, y) in [
+            (a.hero_ev_vs_read, b.hero_ev_vs_read),
+            (a.hero_ev_vs_mixture, b.hero_ev_vs_mixture),
+            (a.hero_ev_vs_adapting, b.hero_ev_vs_adapting),
+        ] {
+            assert!((x - y).abs() < 1e-4, "{a:?} vs {b:?}");
+        }
+        for _ in 0..50 {
+            g.iterate(&mut s).unwrap();
+            h.iterate(&mut back).unwrap();
+        }
+    }
+    std::fs::remove_file(path).unwrap();
 }

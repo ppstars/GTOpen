@@ -111,6 +111,17 @@ pub struct TreeConfig {
     /// change instead of chips (see `icm::postflop`). The tree is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icm: Option<crate::icm::postflop::PostflopIcm>,
+    /// A side game of the table (`side_game`): `[w][p]` is what player p
+    /// gains, in bb, when player w wins the pot (OOP first). Paid on top of
+    /// the chips, never raked; a split pot pays nothing of it. Not with
+    /// `icm`. The tree is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_gains: Option<crate::side_game::Gains>,
+    /// The seven-deuce prize (`seven_deuce`), in bb: what a player gets for
+    /// winning the pot alone with 7-2, and what the other one pays of it. On
+    /// top of the chips, never raked. Not with `icm`. The tree is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seven_deuce: Option<crate::seven_deuce::SevenDeucePrize>,
 }
 
 fn default_allin_threshold() -> f64 {
@@ -121,10 +132,20 @@ fn default_max_raises() -> u8 {
 }
 
 impl TreeConfig {
-    /// Rake or ICM payoffs make the game general-sum: exploitability
-    /// compares best responses with the players' actual values.
+    /// Only these EVs can be divided by the chip pot for equity realization.
+    pub fn chip_ev(&self) -> bool {
+        self.side_gains.is_none()
+            && self.seven_deuce.is_none()
+            && self.icm.as_ref().is_none_or(|icm| icm.winner_take_all())
+    }
+
+    /// Rake, ICM payoffs or a side game make the game general-sum:
+    /// exploitability compares best responses with the players' actual values.
     pub fn general_sum(&self) -> bool {
-        self.rake_pct > 0.0 || self.icm.is_some()
+        self.rake_pct > 0.0
+            || self.icm.is_some()
+            || self.side_gains.is_some()
+            || self.seven_deuce.is_some()
     }
 }
 
@@ -142,6 +163,8 @@ impl Default for TreeConfig {
             max_raises: default_max_raises(),
             carry_aggressor_through_checks: None,
             icm: None,
+            side_gains: None,
+            seven_deuce: None,
         }
     }
 }
@@ -449,15 +472,51 @@ impl<'a> TreeBuilder<'a> {
                 }
             }
         }
-        // Reject raise-multiple sizes ("2.5x") in bet/donk lists up front:
-        // with no prior bet to multiply they are meaningless there, and they
-        // used to be dropped silently, solving a tree missing a size the
-        // user configured. Only lists the build can consume are checked
-        // (nothing below the root street is read, and IP never donks).
-        // LenientLoad skips the check: saves written before it existed carry
-        // such configs, and their arenas match the tree with the size
-        // dropped, which `legal_actions` still reproduces.
+        // Strict-only checks: LenientLoad stays permissive so legacy .gto saves
+        // continue rebuilding byte-identical trees against their stored arenas.
         if strictness == Strictness::Strict {
+            if !config.allin_threshold.is_finite()
+                || config.allin_threshold <= 0.0
+                || config.allin_threshold > 1.0
+            {
+                return Err(format!(
+                    "allin_threshold must be a finite fraction in (0, 1], got {}",
+                    config.allin_threshold
+                ));
+            }
+            for (player, streets) in [("OOP", &config.oop), ("IP", &config.ip)] {
+                for (street, sizing) in streets.iter().enumerate() {
+                    for (field, list) in [
+                        ("bet", &sizing.bet),
+                        ("raise", &sizing.raise),
+                        ("donk", &sizing.donk),
+                    ] {
+                        for size in list {
+                            let bad = match size {
+                                BetSize::PotPct(p) if *p <= 0.0 => {
+                                    Some(format!("size {p} must be a positive finite number"))
+                                }
+                                BetSize::PrevMult(m) if *m <= 1.0 => {
+                                    Some(format!("raise multiple '{m}x' must be > 1"))
+                                }
+                                _ => None,
+                            };
+                            if let Some(msg) = bad {
+                                let street_name = ["flop", "turn", "river"][street];
+                                return Err(format!("{street_name} {player} {field}: {msg}"));
+                            }
+                        }
+                    }
+                }
+            }
+            // Reject raise-multiple sizes ("2.5x") in bet/donk lists up front:
+            // with no prior bet to multiply they are meaningless there, and they
+            // used to be dropped silently, solving a tree missing a size the
+            // user configured. Only lists the build can consume are checked
+            // (nothing below the root street is read, and IP never donks).
+            // LenientLoad skips the check: saves written before it existed carry
+            // such configs, and their arenas match the tree with the size
+            // dropped, which `legal_actions` still reproduces.
             for (player, streets) in [("OOP", &config.oop), ("IP", &config.ip)] {
                 for street in root_street as usize..3 {
                     let sizing = &streets[street];
@@ -629,7 +688,7 @@ impl<'a> TreeBuilder<'a> {
                     if to < min_to {
                         to = min_to;
                     }
-                    if to >= max_to - 1e-9 || to >= self.config.allin_threshold * max_to - 1e-9 {
+                    if to >= max_to - 1e-6 || to >= self.config.allin_threshold * max_to - 1e-6 {
                         to = max_to;
                     }
                     if to > st.street_bet[opp] + 1e-9 {
@@ -673,7 +732,7 @@ impl<'a> TreeBuilder<'a> {
                     if to <= 1e-9 {
                         continue;
                     }
-                    if to >= max_to - 1e-9 || to >= self.config.allin_threshold * max_to - 1e-9 {
+                    if to >= max_to - 1e-6 || to >= self.config.allin_threshold * max_to - 1e-6 {
                         to = max_to;
                     }
                     tos.push(to);
@@ -789,7 +848,7 @@ impl<'a> TreeBuilder<'a> {
                     self.config.effective_stack - (put[me] - self.config.starting_pot / 2.0);
                 let opp_stack_after =
                     self.config.effective_stack - (put[opp] - self.config.starting_pot / 2.0);
-                let allin = stack_after <= 1e-9 || opp_stack_after <= 1e-9;
+                let allin = stack_after <= 1e-6 || opp_stack_after <= 1e-6;
                 let aggressor = Some(st.to_act ^ 1);
                 self.street_end(st.street, put, aggressor, allin)
             }

@@ -72,6 +72,17 @@ pub(super) const MAGIC_BOUNTIES: &[u8] = b"GTOPREFLOPD\n";
 // game on the formula alone, so it must refuse. Version 14, written "E". A
 // superset of v13 (each earlier feature may be present or not).
 pub(super) const MAGIC_LEAF_ICM: &[u8] = b"GTOPREFLOPE\n";
+// A side game (stand-up, squid) changes every payoff but not the tree's
+// shape: an older binary would drop `side_game` and continue the arenas as a
+// game without it, so it must refuse. Version 15, written "F". A superset of
+// v14 (each earlier feature may be present or not).
+pub(super) const MAGIC_SIDE_GAME: &[u8] = b"GTOPREFLOPF\n";
+// "Trust the read" in hero mode (rnr.rs) is not part of the game, but it
+// decides what the hero solves against: an older binary would drop the level
+// and the adapting players' own arenas and continue as if the reads were
+// certain, so it must refuse. Version 16, written "G". A superset of v15
+// (each earlier feature may be present or not).
+const MAGIC_TRUST: &[u8] = b"GTOPREFLOPG\n";
 
 fn legacy_multiway_equity_model() -> String {
     "legacy_product".into()
@@ -87,6 +98,9 @@ struct Header {
     seat_frozen: Vec<bool>,
     seat_profiles: Vec<Option<SeatProfile>>,
     point_locks: Vec<(u32, Vec<f32>)>,
+    /// Grid marks only. The full strategies above are all a solver needs.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    point_hands: std::collections::BTreeMap<u32, Vec<usize>>,
     /// Hero-mode state (defaulted so pre-2026-07-16 saves keep loading).
     #[serde(default)]
     hero: Option<usize>,
@@ -97,6 +111,20 @@ struct Header {
     /// older readers simply never read past the arenas).
     #[serde(default)]
     hero_backup: Option<(usize, u32)>,
+    /// The point locks changed since the last solve (defaulted: older saves
+    /// go on as they are).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locks_moved: Option<bool>,
+    /// Hero mode: they changed since the TABLE's last solve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    table_locks_moved: Option<bool>,
+    /// The "trust the read" level, left out when it was never set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trust: Option<f32>,
+    /// The seats whose adapting players (`PfFree`) follow at the end of the
+    /// file with a regret and a strategy arena of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    free_seats: Option<Vec<usize>>,
 }
 
 fn write_slice(w: &mut BufWriter<std::fs::File>, slice: &[f32]) -> Result<(), String> {
@@ -121,6 +149,14 @@ fn read_slice(r: &mut BufReader<std::fs::File>, into: &mut [f32]) -> Result<(), 
     let bytes: &mut [u8] =
         unsafe { std::slice::from_raw_parts_mut(into.as_mut_ptr() as *mut u8, len * 4) };
     r.read_exact(bytes).map_err(|e| e.to_string())
+}
+
+fn read_strategy_sums(r: &mut BufReader<std::fs::File>, sums: &mut [f32]) -> Result<(), String> {
+    read_slice(r, sums)?;
+    if sums.iter().any(|x| !x.is_finite() || *x < 0.0) {
+        return Err("invalid strategy sums in preflop save".into());
+    }
+    Ok(())
 }
 
 /// Validate a header's session state against the rebuilt tree BEFORE any of
@@ -160,6 +196,24 @@ fn validate_header(s: &PreflopSolver, header: &Header) -> Result<(), String> {
             ));
         }
     }
+    if let Some(t) = header.trust {
+        if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+            return Err(format!(
+                "save is inconsistent (trust must be between 0 and 1, got {t})"
+            ));
+        }
+    }
+    if let Some(seats) = &header.free_seats {
+        let ruled: Vec<usize> = (0..s.n)
+            .filter(|&i| header.hero != Some(i) && header.seat_profiles[i].is_some())
+            .collect();
+        if header.trust.is_none() || header.hero.is_none() || *seats != ruled || ruled.is_empty() {
+            return Err(format!(
+                "save is inconsistent (adapting players for seats {seats:?}, but hero is {:?} and the seats with a profile are {ruled:?})",
+                header.hero
+            ));
+        }
+    }
     for (idx, sigma) in &header.point_locks {
         let node = s.nodes.get(*idx as usize).ok_or_else(|| {
             format!(
@@ -171,18 +225,7 @@ fn validate_header(s: &PreflopSolver, header: &Header) -> Result<(), String> {
             return Err(format!("point lock at node {idx}: not an action node"));
         }
         let na = node.actions.len();
-        if sigma.len() != na * NUM_CLASSES {
-            return Err(format!(
-                "point lock at node {idx}: sigma has {} entries, expected {na} actions x {NUM_CLASSES} classes = {}",
-                sigma.len(),
-                na * NUM_CLASSES
-            ));
-        }
-        if let Some(v) = sigma.iter().find(|v| !v.is_finite() || **v < 0.0) {
-            return Err(format!(
-                "point lock at node {idx}: invalid frequency {v} (must be finite and >= 0)"
-            ));
-        }
+        super::locks::validate_point_sigma(*idx, na, sigma)?;
     }
     Ok(())
 }
@@ -206,7 +249,15 @@ impl PreflopSolver {
     fn write_game(&self, path: &str) -> Result<(), String> {
         let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
         let mut w = BufWriter::new(file);
-        let magic = if self.cfg.leaf_net_icm.is_some() {
+        let rnr = self.rnr_active();
+        // the adapting players in force; those the next round would drop stay out
+        let free = (self.pf_free.as_deref())
+            .filter(|f| rnr.is_some_and(|(_, h)| h == f.hero) && f.seats == self.trust_seats());
+        let magic = if rnr.is_some() {
+            MAGIC_TRUST
+        } else if self.cfg.side_game.is_some() {
+            MAGIC_SIDE_GAME
+        } else if self.cfg.leaf_net_icm.is_some() {
             MAGIC_LEAF_ICM
         } else if self.cfg.has_bounties() {
             MAGIC_BOUNTIES
@@ -245,6 +296,7 @@ impl PreflopSolver {
             iteration: self.iteration,
             seat_frozen: self.seat_frozen.clone(),
             seat_profiles: self.seat_profiles.clone(),
+            point_hands: self.point_edits.hands.clone(),
             point_locks: self
                 .point_locks
                 .iter()
@@ -253,6 +305,10 @@ impl PreflopSolver {
             hero: self.hero,
             pre_hero_frozen: self.pre_hero_frozen.clone(),
             hero_backup: self.hero_backup_meta(),
+            locks_moved: self.locks_moved.then_some(true),
+            table_locks_moved: self.table_locks_moved.then_some(true),
+            trust: self.trust(),
+            free_seats: free.map(|f| f.seats.clone()),
         };
         let hjson = serde_json::to_string(&header).map_err(|e| e.to_string())?;
         w.write_all(hjson.as_bytes()).map_err(|e| e.to_string())?;
@@ -266,6 +322,13 @@ impl PreflopSolver {
         if let Some(b) = &self.hero_backup {
             write_slice(&mut w, &b.regrets)?;
             write_slice(&mut w, &b.sums)?;
+        }
+        if let Some(f) = free {
+            // SAFETY: as above
+            unsafe {
+                write_slice(&mut w, f.regrets.slice())?;
+                write_slice(&mut w, f.strat.slice())?;
+            }
         }
         w.flush().map_err(|e| e.to_string())?;
         // the data must be durable before the rename unlinks the old save
@@ -291,10 +354,16 @@ impl PreflopSolver {
             && magic != MAGIC_LEAF3
             && magic != MAGIC_BOUNTIES
             && magic != MAGIC_LEAF_ICM
+            && magic != MAGIC_SIDE_GAME
+            && magic != MAGIC_TRUST
         {
             return Err("not a preflop game save".to_string());
         }
-        let leaf_icm = magic == MAGIC_LEAF_ICM;
+        let trust = magic == MAGIC_TRUST;
+        // from v16 on a side game is present or not, like the rest
+        let side_game = magic == MAGIC_SIDE_GAME || trust;
+        // from v15 on the payout net is present or not, like the rest
+        let leaf_icm = magic == MAGIC_LEAF_ICM || side_game;
         // from v14 on bounties are present or not, like the rest
         let bounties = magic == MAGIC_BOUNTIES || leaf_icm;
         // from v13 on the three-player net is present or not, like the rest
@@ -340,7 +409,16 @@ impl PreflopSolver {
             return Err("preflop v4 save is missing its heads-up realization model".into());
         }
         let header: Header = serde_json::from_value(raw_header).map_err(|e| e.to_string())?;
-        if leaf_icm != header.config.leaf_net_icm.is_some() {
+        if trust && header.trust.is_none() {
+            return Err("preflop v16 save is missing its trust level".into());
+        }
+        if !trust && side_game != header.config.side_game.is_some() {
+            return Err(
+                "saves of a game with a side game require preflop v15 format and its settings"
+                    .into(),
+            );
+        }
+        if !side_game && leaf_icm != header.config.leaf_net_icm.is_some() {
             return Err(
                 "saves of a game with the payout net require preflop v14 format and the net's name"
                     .into(),
@@ -403,12 +481,24 @@ impl PreflopSolver {
         // SAFETY: `s` is exclusively ours; nothing else touches its arenas
         unsafe {
             read_slice(&mut r, s.regrets.slice_mut())?;
-            read_slice(&mut r, s.strat_sum.slice_mut())?;
+            read_strategy_sums(&mut r, s.strat_sum.slice_mut())?;
         }
         s.iteration = header.iteration;
         s.seat_frozen = header.seat_frozen;
         s.seat_profiles = header.seat_profiles;
         s.point_locks = header.point_locks.into_iter().collect();
+        for (idx, hands) in &header.point_hands {
+            if !s.point_locks.contains_key(idx)
+                || hands.is_empty()
+                || hands.iter().any(|&h| h >= NUM_CLASSES)
+                || hands.windows(2).any(|w| w[0] >= w[1])
+            {
+                return Err(format!("invalid picked hands for point lock at node {idx}"));
+            }
+        }
+        s.point_edits.hands = header.point_hands;
+        s.locks_moved = header.locks_moved.unwrap_or(false);
+        s.table_locks_moved = header.table_locks_moved.unwrap_or(false);
         s.hero = header.hero;
         s.pre_hero_frozen = header.pre_hero_frozen;
         if let Some((seat, iteration)) = header.hero_backup {
@@ -416,13 +506,24 @@ impl PreflopSolver {
             let mut regrets = vec![0f32; total];
             let mut sums = vec![0f32; total];
             read_slice(&mut r, &mut regrets)?;
-            read_slice(&mut r, &mut sums)?;
+            read_strategy_sums(&mut r, &mut sums)?;
             s.set_hero_backup(Some(super::HeroBackup {
                 seat,
                 iteration,
                 regrets,
                 sums,
             }));
+        }
+        s.trust = header.trust;
+        if header.free_seats.is_some() {
+            s.sync_pf_free();
+            let f = (s.pf_free.as_deref())
+                .ok_or("save is inconsistent (its adapting players have no seat)")?;
+            // SAFETY: `s` is exclusively ours; nothing else touches its arenas
+            unsafe {
+                read_slice(&mut r, f.regrets.slice_mut())?;
+                read_strategy_sums(&mut r, f.strat.slice_mut())?;
+            }
         }
         // The learned correction is not saved: recompute it from the loaded
         // averages. A solve measures against exactly these values and is
@@ -447,6 +548,7 @@ mod tests {
         let cfg = PreflopConfig {
             bb_ante: 0.0,
             splash: 0.0,
+            side_game: None,
             leaf_net: None,
             leaf_net_3p: None,
             leaf_net_icm: None,
@@ -485,6 +587,34 @@ mod tests {
             EQ.get_or_init(|| Arc::new(EquityTable::build(8))).clone(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn corrupt_binary_strategy_sums_are_rejected_on_load() {
+        let s = fixture();
+        let dir = std::env::temp_dir().join(format!(
+            "gtopen-sums-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("corrupt.gtop");
+        let path = path.to_str().unwrap();
+        s.save_game(path).unwrap();
+        let mut bytes = std::fs::read(path).unwrap();
+        // Without a hero backup the last block is strat_sum.
+        let start = bytes.len() - s.arena_len * 4;
+        for bad in [-0.1f32, f32::NAN, f32::INFINITY] {
+            bytes[start..start + 4].copy_from_slice(&bad.to_le_bytes());
+            std::fs::write(path, &bytes).unwrap();
+            let err = PreflopSolver::load_game(path, s.eq.clone()).err().unwrap();
+            assert!(err.contains("strategy sums"), "{err}");
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     fn rewrite_model(path: &str, model: Option<&str>) {
