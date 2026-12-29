@@ -2,30 +2,84 @@
 // Pure formatting / view-model helpers are exported for Node unit tests.
 
 const MODE_LABELS = {
-  full_resident: 'Full Resident',
-  terminal_scratch: 'Terminal Scratch',
-  turn_grouping: 'Turn Grouping',
-  river_grouping: 'River Grouping',
-  cpu_fallback: 'CPU Fallback',
-  unavailable: 'Unavailable / CPU-only',
+  full_resident: '全量常驻 (Full Resident)',
+  terminal_scratch: '终端暂存 (Terminal Scratch)',
+  turn_grouping: '转牌分组 (Turn Grouping)',
+  river_grouping: '河牌分组 (River Grouping)',
+  cpu_fallback: '回退 CPU (CPU Fallback)',
+  unavailable: '不可用 / 仅 CPU',
 };
 
 const BREAKDOWN_SPEC = [
-  { key: 'regret_strategy', field: 'regret_strategy_bytes', label: 'Regret + Strategy Arenas', color: '#3d86c6' },
-  { key: 'reach', field: 'reach_bytes', label: 'Reach Buffers', color: '#2fc26e' },
-  { key: 'cfv', field: 'cfv_bytes', label: 'CFV Buffers', color: '#d49a3a' },
-  { key: 'tables', field: 'tables_bytes', label: 'Tables', color: '#9b6fd4' },
-  { key: 'read_buffers', field: 'read_buffers_bytes', label: 'Read Buffers', color: '#45b8b8', omitIfZero: true },
-  { key: 'safety_headroom', field: 'safety_headroom_bytes', label: 'Safety Headroom', color: '#6b7280', isHeadroom: true },
+  { key: 'regret_strategy', field: 'regret_strategy_bytes', label: '遗憾值 + 策略区 (Regret + Strategy)', color: '#3d86c6' },
+  { key: 'reach', field: 'reach_bytes', label: '到达概率缓冲 (Reach)', color: '#2fc26e' },
+  { key: 'cfv', field: 'cfv_bytes', label: '反事实价值缓冲 (CFV)', color: '#d49a3a' },
+  { key: 'tables', field: 'tables_bytes', label: '只读查找表 (Tables)', color: '#9b6fd4' },
+  { key: 'read_buffers', field: 'read_buffers_bytes', label: '读取缓冲 (Read Buffers)', color: '#45b8b8', omitIfZero: true },
+  { key: 'safety_headroom', field: 'safety_headroom_bytes', label: '安全预留 (Safety Headroom)', color: '#6b7280', isHeadroom: true },
 ];
 
 const DEFAULT_COMPRESSION_NOTE =
-  'CPU storage (Compressed 16-bit vs FP32) reduces host RAM only; GPU arenas run in FP32. ' +
-  'GPU turn/river grouping reduces device scratch VRAM without changing CFR precision. ' +
-  'Save files use separate disk compression.';
+  'CPU 存储模式（16 位压缩 vs FP32）仅降低主机内存占用，GPU 求解始终使用 FP32。' +
+  'GPU 转牌/河牌分组仅降低设备暂存显存，不影响 CFR 计算精度。' +
+  '存档文件使用独立的磁盘压缩。';
 
 const DEFAULT_OVER_BUDGET_WARNING =
+  '预估显存超出可用预算，实际 GPU 分配可能失败。';
+
+const ENGLISH_OVER_BUDGET_WARNING =
   'Estimated memory exceeds the available budget. Actual GPU allocation may fail.';
+
+const LEGACY_FULL_RESIDENT_WARNING =
+  'Estimated memory exceeds the available budget (legacy Full Resident admission omits read-only tables). Actual GPU allocation may fail.';
+
+function localizeCpuStorageLabel(label, mode) {
+  if (label === 'Compressed 16-bit' || mode === 'compressed_i16') return '16 位压缩 (i16)';
+  if (label === 'FP32' || mode === 'f32') return 'FP32 (32 位浮点)';
+  return label || mode || 'N/A';
+}
+
+function localizeCompressionNote(note) {
+  if (!note) return DEFAULT_COMPRESSION_NOTE;
+  if (
+    note.startsWith('CPU storage (Compressed 16-bit vs FP32)') ||
+    note.startsWith('CPU storage reduces host RAM only') ||
+    note.startsWith('CPU compression is separate')
+  ) {
+    return DEFAULT_COMPRESSION_NOTE;
+  }
+  return note;
+}
+
+function localizeFallbackReason(reason) {
+  if (!reason) return '';
+  switch (reason) {
+    case 'GPU unavailable (CPU-only build or no CUDA device)':
+      return 'GPU 不可用（当前为纯 CPU 构建或未检测到 CUDA 设备）';
+    case 'GPU unavailable (CPU-only build or no CUDA device); PCFR+ runs on CPU':
+      return 'GPU 不可用（纯 CPU 构建或无 CUDA 设备）；PCFR+ 仅在 CPU 运行';
+    case 'GPU disabled (SOLVER_GPU=0)':
+      return '已禁用 GPU（SOLVER_GPU=0）';
+    case 'GPU solver supports DCFR and CFR+ only (PCFR+ runs on CPU)':
+      return 'GPU 求解器仅支持 DCFR 和 CFR+（PCFR+ 仅在 CPU 运行）';
+    case 'No CUDA GPU available in this build.':
+      return '当前构建不包含可用 CUDA GPU。';
+    case 'Minimum GPU memory exceeds available VRAM budget.':
+      return '最低所需 GPU 显存超出当前可用显存预算。';
+    default:
+      return reason;
+  }
+}
+
+function localizeBudgetWarning(warning) {
+  if (!warning || warning === DEFAULT_OVER_BUDGET_WARNING || warning === ENGLISH_OVER_BUDGET_WARNING) {
+    return '';
+  }
+  if (warning === LEGACY_FULL_RESIDENT_WARNING) {
+    return '（传统全量常驻准入估算未计入只读查找表，实际 GPU 分配可能失败。）';
+  }
+  return warning;
+}
 
 const SUIT_GLYPHS = { s: '♠', h: '♥', d: '♦', c: '♣' };
 
@@ -96,18 +150,15 @@ export function analysisTone(data) {
 
 /** Display label for an execution mode. */
 export function modeDisplayLabel(data) {
-  if (data?.mode_label) return String(data.mode_label);
   if (data?.mode && MODE_LABELS[data.mode]) return MODE_LABELS[data.mode];
+  if (data?.mode_label) return String(data.mode_label);
   return MODE_LABELS.unavailable;
 }
 
 /** Whether the GPU Memory Analysis popup should auto-open after a tree build.
- *  ONLY opens when the user explicitly clicked BUILD TREE on a 2-player spot
- *  and the server returned `gpu_memory`. Never opens on SOLVE auto-build. */
-export function shouldAutoOpenGpuModal({ trigger, threeWay, treeInfo } = {}) {
-  if (trigger !== 'build-button') return false;
-  if (threeWay) return false;
-  return Boolean(treeInfo && treeInfo.gpu_memory && typeof treeInfo.gpu_memory === 'object');
+ *  Disabled: the popup opens only when the user clicks the Details button. */
+export function shouldAutoOpenGpuModal() {
+  return false;
 }
 
 /** Whether the "Details" button beside #mem-info should be shown. */
@@ -160,7 +211,7 @@ export function formatGroupingSummary(grouping) {
   const totalGroups = Number(grouping.total_groups) || counts.length || rawGroups.length;
   const totalCards = Number(grouping.total_cards) || counts.reduce((a, b) => a + b, 0);
   const streetRaw = String(grouping.street || '').toLowerCase();
-  const streetLabel = streetRaw === 'river' ? 'River' : streetRaw === 'turn' ? 'Turn' : (grouping.street || 'Street');
+  const streetLabel = streetRaw === 'river' ? '河牌 (River)' : streetRaw === 'turn' ? '转牌 (Turn)' : (grouping.street || '街道');
 
   const groups = rawGroups.map((cards, idx) => {
     const list = Array.isArray(cards) ? cards.map(String) : [];
@@ -204,7 +255,7 @@ export function renderGpuMemoryModalHtml(data, { spotLabel = '' } = {}) {
   const overBudget = isOverBudget(safe);
   const tone = analysisTone(safe);
   const modeLabel = modeDisplayLabel(safe);
-  const gpuName = gpu?.name ? gpu.name : 'GPU unavailable (CPU-only)';
+  const gpuName = gpu?.name ? gpu.name : 'GPU 不可用（仅 CPU 运行）';
 
   const usagePct = safe?.budget_usage_pct;
   const usageValid = usagePct !== null && usagePct !== undefined && Number.isFinite(Number(usagePct));
@@ -233,17 +284,18 @@ export function renderGpuMemoryModalHtml(data, { spotLabel = '' } = {}) {
   const budgetDeltaHtml = gpu
     ? (overBudget
         ? `<div class="gm-kv gm-budget-delta tone-${tone}">
-             <span>Over Budget</span>
+             <span>超出预算</span>
              <span class="mono">+${escapeHtml(formatMemBytes(overBytes))}${overPct != null ? ` (+${escapeHtml(formatPct(overPct))})` : ''}</span>
            </div>`
         : `<div class="gm-kv gm-budget-delta">
-             <span>Remaining Budget</span>
+             <span>剩余预算</span>
              <span class="mono">${escapeHtml(formatMemBytes(remainingBytes))}</span>
            </div>`)
     : '';
 
-  const extraWarningDetail = safe?.budget_warning && safe.budget_warning !== DEFAULT_OVER_BUDGET_WARNING
-    ? `<div class="gm-over-detail">${escapeHtml(safe.budget_warning)}</div>`
+  const localizedWarning = localizeBudgetWarning(safe?.budget_warning);
+  const extraWarningDetail = localizedWarning
+    ? `<div class="gm-over-detail">${escapeHtml(localizedWarning)}</div>`
     : '';
   const overBudgetBannerHtml = overBudget
     ? `<div class="gm-over-banner tone-${tone}" role="alert">
@@ -260,39 +312,40 @@ export function renderGpuMemoryModalHtml(data, { spotLabel = '' } = {}) {
   const grouping = formatGroupingSummary(safe?.grouping);
   const breakdown = computeBreakdownItems(safe);
   const sysRam = safe?.system_ram && typeof safe.system_ram === 'object' ? safe.system_ram : null;
-  const cpuStorageLabel = sysRam?.cpu_storage_label || sysRam?.cpu_storage_mode || 'N/A';
+  const cpuStorageLabel = localizeCpuStorageLabel(sysRam?.cpu_storage_label, sysRam?.cpu_storage_mode);
   const gpuPrecision = sysRam?.gpu_storage_precision || 'FP32';
-  const compressionNote = sysRam?.compression_note || DEFAULT_COMPRESSION_NOTE;
+  const compressionNote = localizeCompressionNote(sysRam?.compression_note);
 
-  const fallbackHtml = safe?.fallback_reason
-    ? `<div class="gm-fallback-note tone-${tone}">${escapeHtml(safe.fallback_reason)}</div>`
+  const fallbackText = localizeFallbackReason(safe?.fallback_reason);
+  const fallbackHtml = fallbackText
+    ? `<div class="gm-fallback-note tone-${tone}">${escapeHtml(fallbackText)}</div>`
     : '';
 
   let groupingHtml = '';
   if (grouping) {
     const groupRows = grouping.groups.map(g => `
       <div class="gm-group-item">
-        <span class="gm-group-idx mono">Group ${g.index} (${g.count})</span>
+        <span class="gm-group-idx mono">第 ${g.index} 组 (${g.count})</span>
         <div class="gm-group-cards mono">${g.cards.map(renderCardChip).join('')}</div>
       </div>
     `).join('');
 
     const beforeAfter = grouping.beforeDeviceBytes != null && grouping.afterDeviceBytes != null
       ? `<div class="gm-kv">
-           <span>Before vs After Grouping</span>
+           <span>分组前后显存对比</span>
            <span class="mono">${escapeHtml(formatMemBytes(grouping.beforeDeviceBytes))} → ${escapeHtml(formatMemBytes(grouping.afterDeviceBytes))}${grouping.savedBytes > 0 ? ` <em class="gm-saved">(-${escapeHtml(formatMemBytes(grouping.savedBytes))}, -${escapeHtml(formatPct(grouping.savedPct))})</em>` : ''}</span>
          </div>`
       : '';
 
     groupingHtml = `
       <div class="gm-grouping-box">
-        <div class="gm-kv"><span>Grouping Street</span><span class="mono">${escapeHtml(grouping.streetLabel)} (${grouping.totalCards} cards)</span></div>
-        <div class="gm-kv"><span>Total Groups</span><span class="mono">${grouping.totalGroups}</span></div>
-        <div class="gm-kv"><span>Cards per Group</span><span class="mono">${escapeHtml(grouping.cardsPerGroupText)}</span></div>
+        <div class="gm-kv"><span>分组街道</span><span class="mono">${escapeHtml(grouping.streetLabel)}（${grouping.totalCards} 张牌）</span></div>
+        <div class="gm-kv"><span>总分组数</span><span class="mono">${grouping.totalGroups}</span></div>
+        <div class="gm-kv"><span>每组牌数</span><span class="mono">${escapeHtml(grouping.cardsPerGroupText)}</span></div>
         ${beforeAfter}
         ${groupRows ? `
           <details class="gm-group-details">
-            <summary>Show exact cards per group (${grouping.totalGroups} groups)</summary>
+            <summary>查看每组具体牌面（共 ${grouping.totalGroups} 组）</summary>
             <div class="gm-group-list">${groupRows}</div>
           </details>
         ` : ''}
@@ -301,7 +354,7 @@ export function renderGpuMemoryModalHtml(data, { spotLabel = '' } = {}) {
   }
 
   const segBarHtml = breakdown.items.length
-    ? `<div class="gm-seg-bar" role="img" aria-label="Memory breakdown composition">
+    ? `<div class="gm-seg-bar" role="img" aria-label="显存占用构成">
         ${breakdown.items
           .filter(it => it.pct > 0)
           .map(it => `<span class="gm-seg" style="width:${it.pct.toFixed(2)}%;background:${it.color}" title="${escapeHtml(it.label)}: ${escapeHtml(formatMemBytes(it.bytes))} (${it.pct.toFixed(1)}%)"></span>`)
@@ -317,32 +370,32 @@ export function renderGpuMemoryModalHtml(data, { spotLabel = '' } = {}) {
           <span class="gm-bd-pct mono dim">${it.pct.toFixed(1)}%</span>
         </div>
       `).join('')
-    : '<div class="dim mono">Breakdown unavailable</div>';
+    : '<div class="dim mono">明细暂不可用</div>';
 
   return `
     <div class="gm-head tone-${tone}">
       <div class="gm-head-left">
         <div class="gm-title-row">
-          <h2 id="gpu-mem-title">GPU Memory Analysis</h2>
-          <span class="gm-est-pill">Estimated</span>
+          <h2 id="gpu-mem-title">GPU 显存分析</h2>
+          <span class="gm-est-pill">预估</span>
         </div>
         <div class="gm-gpu-name mono">${escapeHtml(gpuName)}${spotLabel ? ` · <span class="dim">${escapeHtml(spotLabel)}</span>` : ''}</div>
       </div>
-      <button type="button" class="gm-close-x btn ghost xs" data-gm-close aria-label="Close GPU Memory Analysis">×</button>
+      <button type="button" class="gm-close-x btn ghost xs" data-gm-close aria-label="关闭 GPU 显存分析">×</button>
     </div>
     <div class="gm-est-note">
-      Estimated before solve — actual execution plan depends on free GPU VRAM at Solve start.
+      求解前预估值 — 实际执行方案取决于点击求解时的可用 GPU 显存。
     </div>
     <div class="gm-body">
       <section class="gm-sec">
-        <h3>GPU Basic Info</h3>
+        <h3>GPU 基本信息</h3>
         <div class="gm-grid-3">
-          <div class="gm-stat"><span>Physical Total VRAM</span><strong class="mono">${escapeHtml(formatMemBytes(gpu?.total_bytes ?? null))}</strong></div>
-          <div class="gm-stat"><span>Live Free VRAM</span><strong class="mono">${escapeHtml(formatMemBytes(gpu?.free_bytes ?? null))}</strong></div>
-          <div class="gm-stat"><span>Solver Available Budget</span><strong class="mono">${escapeHtml(formatMemBytes(gpu?.budget_bytes ?? null))}</strong></div>
+          <div class="gm-stat"><span>物理总显存</span><strong class="mono">${escapeHtml(formatMemBytes(gpu?.total_bytes ?? null))}</strong></div>
+          <div class="gm-stat"><span>当前可用显存</span><strong class="mono">${escapeHtml(formatMemBytes(gpu?.free_bytes ?? null))}</strong></div>
+          <div class="gm-stat"><span>求解器可用预算</span><strong class="mono">${escapeHtml(formatMemBytes(gpu?.budget_bytes ?? null))}</strong></div>
         </div>
         <div class="gm-usage-row">
-          <span>Estimated Budget Usage</span>
+          <span>预计预算占用</span>
           <span class="mono gm-usage-val tone-${tone}">${escapeHtml(formatPct(usageNum))}</span>
         </div>
         <div class="gm-prog-track" role="progressbar" aria-valuenow="${usageValid ? Math.round(usageNum) : 0}" aria-valuemin="0" aria-valuemax="100">
@@ -353,19 +406,19 @@ export function renderGpuMemoryModalHtml(data, { spotLabel = '' } = {}) {
       </section>
 
       <section class="gm-sec">
-        <h3>VRAM Estimates <span class="dim">(Device Allocation vs Safety Headroom)</span></h3>
-        <div class="gm-kv"><span>Full Tree Estimate (Full Resident, device)</span><span class="mono">${escapeHtml(formatMemBytes(fullDevice))}</span></div>
-        <div class="gm-kv"><span>Planned Allocation (device)</span><span class="mono">${escapeHtml(formatMemBytes(plannedDevice))}</span></div>
-        <div class="gm-kv"><span>Safety Headroom (separate, counted once)</span><span class="mono">${escapeHtml(formatMemBytes(headroom))}</span></div>
-        <div class="gm-kv gm-kv-total"><span>Planned Total (device + headroom)</span><span class="mono">${escapeHtml(formatMemBytes(plannedTotal))}</span></div>
-        <div class="gm-kv"><span>Minimum VRAM Required (device)</span><span class="mono">${escapeHtml(formatMemBytes(minDevice))}</span></div>
-        <div class="gm-kv"><span>VRAM Saved vs Full Resident</span><span class="mono${hasSavings ? ' gm-saved' : ''}">${escapeHtml(savedText)}</span></div>
+        <h3>显存预估 <span class="dim">（设备分配 vs 安全预留）</span></h3>
+        <div class="gm-kv"><span>完整树预估（全量常驻，设备显存）</span><span class="mono">${escapeHtml(formatMemBytes(fullDevice))}</span></div>
+        <div class="gm-kv"><span>计划分配（设备显存）</span><span class="mono">${escapeHtml(formatMemBytes(plannedDevice))}</span></div>
+        <div class="gm-kv"><span>安全预留（单独计入一次）</span><span class="mono">${escapeHtml(formatMemBytes(headroom))}</span></div>
+        <div class="gm-kv gm-kv-total"><span>计划总计（设备显存 + 安全预留）</span><span class="mono">${escapeHtml(formatMemBytes(plannedTotal))}</span></div>
+        <div class="gm-kv"><span>最低所需显存（设备显存）</span><span class="mono">${escapeHtml(formatMemBytes(minDevice))}</span></div>
+        <div class="gm-kv"><span>相比全量常驻节省显存</span><span class="mono${hasSavings ? ' gm-saved' : ''}">${escapeHtml(savedText)}</span></div>
       </section>
 
       <section class="gm-sec">
-        <h3>Execution Plan</h3>
+        <h3>执行方案</h3>
         <div class="gm-plan-row">
-          <span>Selected Mode</span>
+          <span>所选模式</span>
           <span class="gm-mode-badge tone-${tone}">${escapeHtml(modeLabel)}</span>
         </div>
         ${fallbackHtml}
@@ -373,21 +426,21 @@ export function renderGpuMemoryModalHtml(data, { spotLabel = '' } = {}) {
       </section>
 
       <section class="gm-sec">
-        <h3>Memory Breakdown <span class="dim">(Estimated · ${escapeHtml(formatMemBytes(breakdown.totalBytes))})</span></h3>
+        <h3>显存明细 <span class="dim">（预估 · ${escapeHtml(formatMemBytes(breakdown.totalBytes))}）</span></h3>
         ${segBarHtml}
         <div class="gm-bd-list">${breakdownRowsHtml}</div>
       </section>
 
       <section class="gm-sec">
-        <h3>System RAM &amp; Storage</h3>
-        <div class="gm-kv"><span>Solver Arena RAM Estimate</span><span class="mono">${escapeHtml(formatMemBytes(sysRam?.solver_arena_bytes ?? null))}</span></div>
-        <div class="gm-kv"><span>CPU Storage Mode</span><span class="mono">${escapeHtml(cpuStorageLabel)}</span></div>
-        <div class="gm-kv"><span>GPU Storage Precision</span><span class="mono">${escapeHtml(gpuPrecision)}</span></div>
+        <h3>系统内存与存储</h3>
+        <div class="gm-kv"><span>求解器内存区预估</span><span class="mono">${escapeHtml(formatMemBytes(sysRam?.solver_arena_bytes ?? null))}</span></div>
+        <div class="gm-kv"><span>CPU 存储模式</span><span class="mono">${escapeHtml(cpuStorageLabel)}</span></div>
+        <div class="gm-kv"><span>GPU 存储精度</span><span class="mono">${escapeHtml(gpuPrecision)}</span></div>
         <p class="gm-note">${escapeHtml(compressionNote)}</p>
       </section>
     </div>
     <div class="gm-foot">
-      <button type="button" class="btn sm" data-gm-close>Close</button>
+      <button type="button" class="btn sm" data-gm-close>关闭</button>
     </div>
   `;
 }

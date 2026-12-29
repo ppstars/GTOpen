@@ -55,22 +55,22 @@ const GiB = 1024 * 1024 * 1024;
   assert.equal(modeTone(undefined), 'gray');
   assert.equal(modeTone('unknown_future_mode'), 'gray');
 
-  assert.equal(modeDisplayLabel({ mode: 'full_resident' }), 'Full Resident');
-  assert.equal(modeDisplayLabel({ mode: 'terminal_scratch' }), 'Terminal Scratch');
-  assert.equal(modeDisplayLabel({ mode: 'turn_grouping' }), 'Turn Grouping');
-  assert.equal(modeDisplayLabel({ mode: 'river_grouping' }), 'River Grouping');
-  assert.equal(modeDisplayLabel({ mode: 'cpu_fallback' }), 'CPU Fallback');
-  assert.equal(modeDisplayLabel({ mode: 'unavailable' }), 'Unavailable / CPU-only');
-  assert.equal(modeDisplayLabel({ mode: 'turn_grouping', mode_label: 'Custom Label' }), 'Custom Label');
+  assert.equal(modeDisplayLabel({ mode: 'full_resident' }), '全量常驻 (Full Resident)');
+  assert.equal(modeDisplayLabel({ mode: 'terminal_scratch' }), '终端暂存 (Terminal Scratch)');
+  assert.equal(modeDisplayLabel({ mode: 'turn_grouping' }), '转牌分组 (Turn Grouping)');
+  assert.equal(modeDisplayLabel({ mode: 'river_grouping' }), '河牌分组 (River Grouping)');
+  assert.equal(modeDisplayLabel({ mode: 'cpu_fallback' }), '回退 CPU (CPU Fallback)');
+  assert.equal(modeDisplayLabel({ mode: 'unavailable' }), '不可用 / 仅 CPU');
+  assert.equal(modeDisplayLabel({ mode: 'unknown_future_mode', mode_label: 'Custom Label' }), 'Custom Label');
 }
 
-// 3. Auto-popup vs SOLVE auto-build gating & Details visibility
+// 3. Auto-popup disabled (manual Details click only) & Details visibility
 {
   const withMem = { nodes: 1000, gpu_memory: { mode: 'full_resident' } };
   const olderServer = { nodes: 1000 }; // no gpu_memory
 
-  // ONLY explicit BUILD TREE button on 2-player spot with gpu_memory auto-opens
-  assert.equal(shouldAutoOpenGpuModal({ trigger: 'build-button', threeWay: false, treeInfo: withMem }), true);
+  // Never auto-opens on any trigger; user clicks Details to open
+  assert.equal(shouldAutoOpenGpuModal({ trigger: 'build-button', threeWay: false, treeInfo: withMem }), false);
   assert.equal(shouldAutoOpenGpuModal({ trigger: 'solve-auto', threeWay: false, treeInfo: withMem }), false);
   assert.equal(shouldAutoOpenGpuModal({ trigger: 'auto', threeWay: false, treeInfo: withMem }), false);
   assert.equal(shouldAutoOpenGpuModal({ trigger: 'report-auto', threeWay: false, treeInfo: withMem }), false);
@@ -238,7 +238,7 @@ const unavailablePayload = {
 // 5. Grouping summary & HTML rendering across all states
 {
   const g = formatGroupingSummary(turnGroupingPayload.grouping);
-  assert.equal(g.streetLabel, 'Turn');
+  assert.equal(g.streetLabel, '转牌 (Turn)');
   assert.equal(g.totalGroups, 3);
   assert.equal(g.totalCards, 47);
   assert.equal(g.cardsPerGroupText, '16 / 16 / 15');
@@ -246,37 +246,37 @@ const unavailablePayload = {
   assert.equal(g.groups[0].count, 16);
 
   const htmlGreen = renderGpuMemoryModalHtml(fullResidentPayload, { spotLabel: 'Ks7h2d' });
-  assert.match(htmlGreen, /GPU Memory Analysis/);
-  assert.match(htmlGreen, /Estimated/);
+  assert.match(htmlGreen, /GPU 显存分析/);
+  assert.match(htmlGreen, /预估/);
   assert.match(htmlGreen, /NVIDIA GeForce RTX 3090/);
   assert.match(htmlGreen, /tone-green/);
-  assert.match(htmlGreen, /Full Resident/);
+  assert.match(htmlGreen, /全量常驻 \(Full Resident\)/);
   assert.match(htmlGreen, /24\.00 GB/);
-  assert.match(htmlGreen, /Compressed 16-bit/);
+  assert.match(htmlGreen, /16 位压缩 \(i16\)/);
   assert.match(htmlGreen, /FP32/);
-  assert.doesNotMatch(htmlGreen, /Read Buffers/);
+  assert.doesNotMatch(htmlGreen, /读取缓冲/);
 
   const htmlGroup = renderGpuMemoryModalHtml(turnGroupingPayload);
   assert.match(htmlGroup, /tone-yellow/);
-  assert.match(htmlGroup, /Turn Grouping/);
+  assert.match(htmlGroup, /转牌分组 \(Turn Grouping\)/);
   assert.match(htmlGroup, /16 \/ 16 \/ 15/);
-  assert.match(htmlGroup, /Show exact cards per group \(3 groups\)/);
+  assert.match(htmlGroup, /查看每组具体牌面（共 3 组）/);
   assert.match(htmlGroup, /14\.00 GB → 8\.00 GB/);
-  assert.match(htmlGroup, /Read Buffers/);
+  assert.match(htmlGroup, /读取缓冲/);
   assert.match(htmlGroup, /gm-seg-bar/);
   assert.match(htmlGroup, /A♥/);
 
   const htmlRed = renderGpuMemoryModalHtml(cpuFallbackPayload);
   assert.match(htmlRed, /tone-red/);
-  assert.match(htmlRed, /CPU Fallback/);
+  assert.match(htmlRed, /回退 CPU \(CPU Fallback\)/);
   assert.match(htmlRed, /128\.4%/);
   assert.match(htmlRed, /width:100\.0%/); // progress bar clamped at 100%
-  assert.match(htmlRed, /Minimum GPU memory exceeds available VRAM budget/);
+  assert.match(htmlRed, /最低所需 GPU 显存超出当前可用显存预算/);
 
   const htmlGray = renderGpuMemoryModalHtml(unavailablePayload);
   assert.match(htmlGray, /tone-gray/);
-  assert.match(htmlGray, /GPU unavailable \(CPU-only\)/);
-  assert.match(htmlGray, /Unavailable \/ CPU-only/);
+  assert.match(htmlGray, /GPU 不可用（仅 CPU 运行）/);
+  assert.match(htmlGray, /不可用 \/ 仅 CPU/);
   assert.match(htmlGray, /N\/A/);
 }
 
@@ -320,15 +320,15 @@ const unavailablePayload = {
   assert.doesNotMatch(htmlOver, /tone-green/, 'over-budget Full Resident must NEVER render green');
   assert.match(htmlOver, /102\.6%/);
   assert.match(htmlOver, /width:100\.0%/);
-  assert.match(htmlOver, /Over Budget/);
+  assert.match(htmlOver, /超出预算/);
   assert.match(htmlOver, /\+512\.0 MB \(\+2\.6%\)/);
-  assert.match(htmlOver, /Estimated memory exceeds the available budget\. Actual GPU allocation may fail\./);
-  assert.match(htmlOver, /legacy Full Resident admission omits read-only tables/);
-  assert.match(htmlOver, /Physical Total VRAM/);
-  assert.match(htmlOver, /Live Free VRAM/);
-  assert.match(htmlOver, /Solver Available Budget/);
-  assert.match(htmlOver, /Planned Allocation \(device\)/);
-  assert.match(htmlOver, /Safety Headroom \(separate, counted once\)/);
+  assert.match(htmlOver, /预估显存超出可用预算，实际 GPU 分配可能失败。/);
+  assert.match(htmlOver, /传统全量常驻准入估算未计入只读查找表/);
+  assert.match(htmlOver, /物理总显存/);
+  assert.match(htmlOver, /当前可用显存/);
+  assert.match(htmlOver, /求解器可用预算/);
+  assert.match(htmlOver, /计划分配（设备显存）/);
+  assert.match(htmlOver, /安全预留（单独计入一次）/);
 
   // Verify headroom is counted once (device + headroom === planned_total_bytes)
   const bdOver = computeBreakdownItems(overBudgetFull);
@@ -362,7 +362,7 @@ const unavailablePayload = {
   const htmlExact = renderGpuMemoryModalHtml(exact100);
   assert.match(htmlExact, /tone-green/);
   assert.match(htmlExact, /100\.0%/);
-  assert.match(htmlExact, /Remaining Budget/);
+  assert.match(htmlExact, /剩余预算/);
   assert.match(htmlExact, /0 B/);
   assert.doesNotMatch(htmlExact, /gm-over-banner/);
 
@@ -376,16 +376,16 @@ const unavailablePayload = {
     budget_warning: null,
   };
   const htmlWithin = renderGpuMemoryModalHtml(withinBudget);
-  assert.match(htmlWithin, /Remaining Budget/);
+  assert.match(htmlWithin, /剩余预算/);
   assert.match(htmlWithin, /17\.00 GB/);
-  assert.doesNotMatch(htmlWithin, /Over Budget/);
+  assert.doesNotMatch(htmlWithin, /超出预算/);
 }
 
 // 6. Older-server / missing-field safety (never throws, escapes HTML)
 {
   for (const weird of [null, undefined, {}, { gpu: { name: '<img src=x>' } }]) {
     const html = renderGpuMemoryModalHtml(weird);
-    assert.match(html, /GPU Memory Analysis/);
+    assert.match(html, /GPU 显存分析/);
     assert.ok(!html.includes('<img'), 'HTML must be escaped');
   }
 }
