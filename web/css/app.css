@@ -397,7 +397,73 @@ dialog::backdrop {
 .batch-wide { display: grid; gap: 4px; font-size: 11px; color: var(--ink-dim); }
 .batch-wide input, .batch-wide textarea { width: 100%; box-sizing: border-box; font-family: var(--font-data); font-size: 11px; }
 .batch-status { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
-#batch-summary { font-size: 11px; color: var(--ink); }
+#batch-summary { font-size: 11px; color: var(--ink); display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+#btn-batch-start.is-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+#btn-batch-start.is-busy::before {
+  content: "";
+  width: 11px;
+  height: 11px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: batch-spin .75s linear infinite;
+  flex-shrink: 0;
+}
+.batch-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green, #2fc26e);
+  box-shadow: 0 0 0 0 rgba(47, 194, 110, .65);
+  animation: batch-pulse 1.4s ease-out infinite;
+  flex-shrink: 0;
+}
+#batch-bar.is-active {
+  position: relative;
+  overflow: hidden;
+}
+#batch-bar.is-active::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, .32) 50%, transparent 100%);
+  transform: translateX(-100%);
+  animation: batch-sheen 1.4s ease-in-out infinite;
+}
+#batch-bar.is-indeterminate {
+  width: 35% !important;
+  animation: batch-indeterminate 1.25s ease-in-out infinite;
+}
+.batch-item.st-solving .b-st {
+  color: var(--green, #2fc26e);
+  animation: batch-blink 1.4s ease-in-out infinite;
+}
+@keyframes batch-spin { to { transform: rotate(360deg); } }
+@keyframes batch-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(47, 194, 110, .65); }
+  70% { box-shadow: 0 0 0 6px rgba(47, 194, 110, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(47, 194, 110, 0); }
+}
+@keyframes batch-sheen { to { transform: translateX(100%); } }
+@keyframes batch-indeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(310%); }
+}
+@keyframes batch-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .45; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #btn-batch-start.is-busy::before,
+  .batch-live-dot,
+  #batch-bar.is-active::after,
+  #batch-bar.is-indeterminate,
+  .batch-item.st-solving .b-st { animation: none; }
+}
 .batch-items { max-height: 180px; overflow-y: auto; display: grid; gap: 3px; font-size: 11px; background: var(--bg2); border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; }
 .batch-item { display: flex; justify-content: space-between; gap: 10px; padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,.04); }
 .batch-item:last-child { border-bottom: none; }

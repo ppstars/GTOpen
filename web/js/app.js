@@ -2346,14 +2346,23 @@ function renderBatchStatus(st) {
   if (!box || !st || !st.total) return;
 
   box.classList.remove('hidden');
-  if (btnStart) btnStart.disabled = !!st.running;
+  if (btnStart) {
+    btnStart.disabled = !!st.running;
+    btnStart.classList.toggle('is-busy', !!st.running);
+    btnStart.textContent = st.running ? '批量求解中…' : 'START BATCH';
+  }
   if (btnStop) {
     btnStop.classList.toggle('hidden', !st.running);
     btnStop.disabled = !!st.stopping;
     btnStop.textContent = st.stopping ? 'STOPPING…' : 'STOP BATCH';
   }
   const pct = st.total ? (st.done / st.total) * 100 : 0;
-  if (bar) bar.style.width = `${pct.toFixed(1)}%`;
+  if (bar) {
+    const indet = !!st.running && st.done === 0;
+    bar.classList.toggle('is-indeterminate', indet);
+    bar.classList.toggle('is-active', !!st.running && !indet);
+    bar.style.width = `${pct.toFixed(1)}%`;
+  }
 
   const elapsed = formatDuration(st.elapsed_secs || 0);
   const eta = st.running ? formatEta(st.elapsed_secs || 0, st.done - (st.skipped || 0), st.total - (st.skipped || 0)) : '';
@@ -2373,7 +2382,18 @@ function renderBatchStatus(st) {
     eta && eta !== '—' ? eta : null,
     st.output_dir ? `→ ${st.output_dir}` : null,
   ].filter(Boolean);
-  if (summary) summary.textContent = parts.join(' · ');
+  if (summary) {
+    summary.replaceChildren();
+    if (st.running) {
+      const dot = document.createElement('span');
+      dot.className = 'batch-live-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      summary.append(dot);
+    }
+    const text = document.createElement('span');
+    text.textContent = parts.join(' · ');
+    summary.append(text);
+  }
 
   if (list && Array.isArray(st.items)) {
     list.innerHTML = '';
@@ -2518,15 +2538,53 @@ $('btn-batch-delete-task')?.addEventListener('click', async () => {
 });
 
 $('btn-batch-start')?.addEventListener('click', async () => {
+  const btnStart = $('btn-batch-start');
+  const box = $('batch-status-box');
+  const bar = $('batch-bar');
+  const summary = $('batch-summary');
+  const wasHidden = box?.classList.contains('hidden');
+  const setStarting = (on) => {
+    if (btnStart) {
+      btnStart.disabled = on;
+      btnStart.classList.toggle('is-busy', on);
+      btnStart.textContent = on ? '启动中…' : 'START BATCH';
+    }
+    if (on) {
+      box?.classList.remove('hidden');
+      if (bar) {
+        bar.classList.add('is-indeterminate');
+        bar.classList.remove('is-active');
+      }
+      if (summary) {
+        summary.replaceChildren();
+        const dot = document.createElement('span');
+        dot.className = 'batch-live-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        const text = document.createElement('span');
+        text.textContent = '正在启动批量任务…';
+        summary.append(dot, text);
+      }
+    } else {
+      if (bar) bar.classList.remove('is-indeterminate', 'is-active');
+      if (wasHidden) box?.classList.add('hidden');
+    }
+  };
+  setStarting(true);
   try {
-    if (!await commitRange()) return;
+    if (!await commitRange()) {
+      setStarting(false);
+      return;
+    }
     const req = buildCurrentBatchRequest();
     await api.batchStart(req);
     clearError();
     toast(`Batch started (${req.subset || req.flops.length} flops → ${req.output_dir})`);
     refreshBatchTasks(req.name);
     pollBatchStatus();
-  } catch (e) { reportError(e); }
+  } catch (e) {
+    setStarting(false);
+    reportError(e);
+  }
 });
 
 $('btn-batch-stop')?.addEventListener('click', async () => {
