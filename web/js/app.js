@@ -607,25 +607,18 @@ const lastSpot4 = lastBuilt(4);
 
 // starting ranges: the last-built spot's when present — a rebuild after a
 // reload must solve what the user configured, not the demo — else demo
-// defaults so the app is usable immediately
-const rangesReady = editor.setWeightsFromText(lastSpot && lastSpot.range_oop ? lastSpot.range_oop :
-  '55-22,A8s-A2s,K9s-K6s,Q9s-Q6s,J9s-J7s,T8s+,97s+,86s+,75s+,64s+,54s,AJo-A8o,KTo-K9o,QTo+,JTo,T9o,98o',
-  { saved: !!lastSpot?.range_oop }
-).then(() => {
-  editor.setPlayer(1);
-  document.querySelectorAll('.rtab').forEach(x =>
-    x.classList.toggle('active', x.dataset.player === '1'));
-  return editor.setWeightsFromText(lastSpot && lastSpot.range_ip ? lastSpot.range_ip :
-    '22+,A2s+,K6s+,Q8s+,J8s+,T8s+,97s+,87s,76s,65s,A8o+,KTo+,QTo+,JTo',
-    { saved: !!lastSpot?.range_ip });
-}).then(() => {
-  editor.setPlayer(0);
-  document.querySelectorAll('.rtab').forEach(x =>
-    x.classList.toggle('active', x.dataset.player === '0'));
-  // the three-player ranges: the last-built ones, else the demo defaults
-  return Promise.all([0, 1, 2].map(i =>
-    editor.setRangeText(THREE_SLOT + i, lastSpot3?.ranges?.[i] || THREE_RANGES[i], { saved: !!lastSpot3?.ranges?.[i] }).catch(() => {})));
-}).then(() => {
+// defaults so the app is usable immediately. Parse all initial ranges in
+// parallel (single round-trip instead of three serial waits over remote links).
+const defaultOopText = lastSpot && lastSpot.range_oop ? lastSpot.range_oop :
+  '55-22,A8s-A2s,K9s-K6s,Q9s-Q6s,J9s-J7s,T8s+,97s+,86s+,75s+,64s+,54s,AJo-A8o,KTo-K9o,QTo+,JTo,T9o,98o';
+const defaultIpText = lastSpot && lastSpot.range_ip ? lastSpot.range_ip :
+  '22+,A2s+,K6s+,Q8s+,J8s+,T8s+,97s+,87s,76s,65s,A8o+,KTo+,QTo+,JTo';
+const rangesReady = Promise.all([
+  editor.setRangeText(0, defaultOopText, { saved: !!lastSpot?.range_oop }).catch(() => {}),
+  editor.setRangeText(1, defaultIpText, { saved: !!lastSpot?.range_ip }).catch(() => {}),
+  ...[0, 1, 2].map(i =>
+    editor.setRangeText(THREE_SLOT + i, lastSpot3?.ranges?.[i] || THREE_RANGES[i], { saved: !!lastSpot3?.ranges?.[i] }).catch(() => {})),
+]).then(() => {
   if (setupPlayers > 2 && editor.player < THREE_SLOT) selectRangeTab(firstSlot(setupPlayers));
   refreshSession();
 });
@@ -2134,11 +2127,14 @@ async function captureSetupConfig() {
 async function applyStoredSetup(raw) {
   const cfg = parseTreeConfig(raw);
   const opts = raw.setup_options;
-  await rangesReady;
-  // Validate all ranges before replacing any part of the form.
+  // Validate all ranges in parallel with initial range setup so remote links
+  // don't pay extra serial round-trips.
   const texts = cfg.players === 3 ? cfg.ranges : [cfg.range_oop, cfg.range_ip];
-  const weights = await Promise.all(texts.map(async text => text.trim()
-    ? Float32Array.from((await api.parseRange(text)).weights) : new Float32Array(1326)));
+  const [, weights] = await Promise.all([
+    rangesReady,
+    Promise.all(texts.map(async text => text.trim()
+      ? Float32Array.from((await api.parseRange(text)).weights) : new Float32Array(1326))),
+  ]);
   const first = cfg.players === 3 ? THREE_SLOT : 0;
   commitRange.discard();
   weights.forEach((w, i) => editor.put(first + i, w, { what: 'loading a setup', from: 'the loaded setup' }));

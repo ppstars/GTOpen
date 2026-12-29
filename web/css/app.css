@@ -328,10 +328,11 @@ dialog::backdrop {
 .cfg-dialog {
   width: min(680px, calc(100vw - 32px));
   max-height: calc(100vh - 32px);
+  margin: auto;
   padding: 16px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--bg1);
+  background: var(--bg2);
   color: var(--ink);
   box-shadow: 0 18px 48px rgba(0, 0, 0, .55);
 }

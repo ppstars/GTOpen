@@ -12,25 +12,28 @@ export function initSetupConfigs({ api, serverLevel, capture, apply, toast }) {
     message.toggleAttribute('data-error', error);
   }
 
-  async function perform(action) {
+  async function perform(action, pendingText = '') {
     if (busy) return;
     busy = true;
-    show('');
+    show(pendingText);
     dialog.querySelectorAll('button, input').forEach(el => { el.disabled = true; });
-    try { await action(); }
-    catch (e) { show(e.message, true); }
+    try {
+      await action();
+      if (pendingText && message.textContent === pendingText) show('');
+    }
+    catch (e) { show(e?.message || String(e), true); }
     finally {
       busy = false;
       dialog.querySelectorAll('button, input').forEach(el => { el.disabled = false; });
     }
   }
 
-  function button(label, onClick, style = '') {
+  function button(label, onClick, style = '', pendingText = '') {
     const el = document.createElement('button');
     el.type = 'button';
     el.className = 'btn sm ' + style;
     el.textContent = label;
-    el.onclick = () => perform(onClick);
+    el.onclick = () => perform(onClick, pendingText);
     return el;
   }
 
@@ -48,7 +51,7 @@ export function initSetupConfigs({ api, serverLevel, capture, apply, toast }) {
       nameInput.value = '';
       dialog.close();
       toast('Loaded TT7');
-    }));
+    }, '', '正在加载 TT7…'));
     list.append(preset);
     for (const name of names) {
       const row = document.createElement('div');
@@ -61,12 +64,12 @@ export function initSetupConfigs({ api, serverLevel, capture, apply, toast }) {
         nameInput.value = name;
         dialog.close();
         toast(`Loaded ${name}`);
-      }), button('Delete', async () => {
+      }, '', `正在加载 ${name}…`), button('Delete', async () => {
         if (!confirm(`Delete saved config “${name}”? This leaves the current setup and saved solves unchanged.`)) return;
         await api.deleteSetupConfig(name);
         if (nameInput.value === name) nameInput.value = '';
         await refresh();
-      }, 'ghost danger'));
+      }, 'ghost danger', `正在删除 ${name}…`));
       list.append(row);
     }
   }
@@ -78,7 +81,7 @@ export function initSetupConfigs({ api, serverLevel, capture, apply, toast }) {
     }
     dialog.showModal();
     list.replaceChildren();
-    await perform(refresh);
+    await perform(refresh, '正在读取配置列表…');
     nameInput.focus();
     nameInput.select();
   };
